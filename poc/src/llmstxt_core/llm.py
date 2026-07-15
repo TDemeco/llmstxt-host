@@ -6,6 +6,7 @@ one thing to degrade on for transport errors, HTTP error statuses,
 unparseable bodies, and output that does not match the declared shape.
 """
 import json
+import re
 import time
 from dataclasses import dataclass
 
@@ -24,6 +25,21 @@ class Usage:
 
 
 _COERCE_SUFFIX = "\n\nReturn ONLY valid JSON matching the schema."
+
+_THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL)
+_CODE_FENCE = re.compile(r"^```[^\n]*\n?|\n?```\s*$")
+
+
+def _strip_to_json(content: str) -> object:
+    # Some endpoints prepend reasoning markup or wrap output in code fences.
+    text = _CODE_FENCE.sub("", _THINK_BLOCK.sub("", content)).strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("{")
+        if start == -1:
+            raise
+        return json.JSONDecoder().raw_decode(text, start)[0]
 
 
 def _is_type(value: object, typ: type) -> bool:
@@ -61,10 +77,12 @@ class LLMClient:
         await self._http.aclose()
 
     async def complete_json(
-        self, model: str, system: str, user: str, schema: dict
+        self, model: str, system: str, user: str, schema: dict,
+        *, reasoning_effort: str | None = None,
     ) -> tuple[dict, Usage]:
         prompt = user
         json_mode = True
+        effort = reasoning_effort
         last_error = ""
         for _ in range(3):
             payload: dict = {
@@ -76,12 +94,17 @@ class LLMClient:
             }
             if json_mode:
                 payload["response_format"] = {"type": "json_object"}
+            if effort is not None:
+                payload["reasoning_effort"] = effort
             started = time.monotonic()
             try:
                 resp = await self._http.post("chat/completions", json=payload)
-                if resp.status_code == 400 and json_mode:
-                    # The LLM endpoint rejects response_format so we coerce via prompt instead
+                if resp.status_code == 400 and (json_mode or effort is not None):
+                    # An endpoint that rejects response_format or reasoning_effort
+                    # gets one clean retry without either: drop both, coerce JSON
+                    # through the prompt suffix instead.
                     json_mode = False
+                    effort = None
                     prompt = user + _COERCE_SUFFIX
                     continue
                 resp.raise_for_status()
@@ -105,7 +128,7 @@ class LLMClient:
                 last_error = "Response content was not a string"
                 continue
             try:
-                data = json.loads(content)
+                data = _strip_to_json(content)
                 if not isinstance(data, dict):
                     raise LLMError("Model output was not a JSON object")
                 _check(data, schema)
