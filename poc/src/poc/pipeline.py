@@ -297,9 +297,11 @@ async def _run(settings: Settings, root_url: str, trigger: str,
     descriptions = await _describe(settings, eng, crawl.pages, report)
     manifest = await _synthesize(settings, eng, report.host, crawl.pages, descriptions, report)
     text = render(manifest)
-    lint_errors = validate_generated_output(text)
-    if lint_errors:
-        raise PipelineFailure(f"render_invalid: {lint_errors}", report)
+    lint = validate_generated_output(text)
+    if lint.errors or lint.warnings:
+        # We never emit the tolerated idioms ourselves, so a warning here is as
+        # much a render defect as an error.
+        raise PipelineFailure(f"render_invalid: {lint.errors + lint.warnings}", report)
 
     manifest_json = {
         "site_name": manifest.site_name, "summary": manifest.summary,

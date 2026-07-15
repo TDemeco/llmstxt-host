@@ -3,6 +3,11 @@ from llmstxt_core.linter import validate_generated_output
 from llmstxt_core.models import ManifestEntry, RenderManifest, Section
 
 
+def _lints_clean(text: str) -> bool:
+    report = validate_generated_output(text)
+    return not report.errors and not report.warnings
+
+
 def make_manifest() -> RenderManifest:
     return RenderManifest(
         site_name="Example",
@@ -15,7 +20,7 @@ def make_manifest() -> RenderManifest:
 
 
 def test_render_passes_strict_linter():
-    assert validate_generated_output(render(make_manifest())) == []
+    assert _lints_clean(render(make_manifest()))
 
 
 def test_render_is_deterministic():
@@ -31,7 +36,7 @@ def test_hostile_strings_cannot_break_structure():
     m.sections[1].entries[0].name = "trailing backslash\\"
     m.sections[1].entries[0].note = "autolink <https://attacker.example>"
     out = render(m)
-    assert validate_generated_output(out) == []
+    assert _lints_clean(out)
     assert "attacker.example" not in out.split("\n")[0]
     # Structural safety: the hostile string must not become a real heading line
     assert not any(line.startswith("## Injected") for line in out.splitlines())
@@ -43,7 +48,7 @@ def test_url_whitespace_is_percent_encoded():
     m = make_manifest()
     m.sections[0].entries[0].url = "https://x.com/a\nb"
     out = render(m)
-    assert validate_generated_output(out) == []
+    assert _lints_clean(out)
     assert "%0A" in out
     # The entry stays a single line rather than splitting on the raw newline
     assert sum(1 for ln in out.splitlines() if ln.startswith("- [")) == 2
@@ -53,7 +58,7 @@ def test_empty_note_omits_suffix():
     m = make_manifest()
     m.sections[0].entries[0].note = "\n\r\n"
     out = render(m)
-    assert validate_generated_output(out) == []
+    assert _lints_clean(out)
     assert not any(line.rstrip().endswith(":") for line in out.splitlines())
 
 
@@ -61,7 +66,7 @@ def test_empty_name_falls_back_to_url():
     m = make_manifest()
     m.sections[0].entries[0].name = "\n\r\n"
     out = render(m)
-    assert validate_generated_output(out) == []
+    assert _lints_clean(out)
     assert "[https://example.com/a]" in out
 
 
@@ -74,5 +79,5 @@ def test_parenthesized_url_survives():
     m = make_manifest()
     m.sections[0].entries[0].url = "https://en.wikipedia.org/wiki/Test_(unit)"
     out = render(m)
-    assert validate_generated_output(out) == []
+    assert _lints_clean(out)
     assert "Test_%28unit%29" in out

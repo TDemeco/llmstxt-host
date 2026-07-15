@@ -5,6 +5,7 @@ only requires the H1 (blockquote, free prose, and H2 link lists are all
 optional). We keep a stricter format for consistency.
 """
 import re
+from dataclasses import dataclass, field
 
 # Permissive RE: Any non-empty destination, absolute or relative, is valid markdown
 # and plausibly present in real third-party files.
@@ -12,32 +13,50 @@ LINK_RE = re.compile(r"^- \[[^\]]+\]\(([^)\s]+)\)(: .+)?$", re.IGNORECASE)
 # Stricter RE: our renderer always emits absolute http(s) destinations. IGNORECASE
 # so an uppercase scheme like HTTPS:// (still valid per RFC 3986) isn't rejected.
 STRICT_LINK_RE = re.compile(r"^- \[[^\]]+\]\((https?://[^)\s]+)\)(: .+)?$", re.IGNORECASE)
+# A link followed by a " - " note instead of the grammar's ": ". Spacing around
+# the dash is loose in the wild, so tolerate runs of whitespace on either side.
+DASH_NOTE_RE = re.compile(r"^- \[[^\]]+\]\([^)\s]+\)\s+-\s+\S.*$", re.IGNORECASE)
 
 
-def validate_spec(text: str) -> list[str]:
+@dataclass
+class LintReport:
+    """Errors gate. Warnings flag documented deviations that still parse."""
+
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def validate_spec(text: str) -> LintReport:
     """Permissive, validates only llmstxt.org spec compliance"""
-    errors: list[str] = []
+    report = LintReport()
     lines = text.lstrip("\ufeff").splitlines()
     content = [ln for ln in lines if ln.strip()]
     if not content:
-        return ["Empty file"]
+        report.errors.append("Empty file")
+        return report
     if not content[0].startswith("# "):
-        errors.append("First content line must be the H1 title")
+        report.errors.append("First content line must be the H1 title")
     if sum(1 for ln in lines if ln.startswith("# ")) > 1:
-        errors.append("More than one H1")
+        report.errors.append("More than one H1")
     in_list_section = False
     for ln in lines:
         if ln.startswith("## "):
             in_list_section = True
             continue
         if in_list_section and ln.startswith("- ") and not LINK_RE.match(ln):
-            errors.append(f"Malformed link entry: {ln!r}")
-    return errors
+            if DASH_NOTE_RE.match(ln):
+                report.warnings.append(f"Link entry uses ' - ' note separator instead of ': ': {ln!r}")
+            elif "](" not in ln:
+                report.warnings.append(f"List item without a hyperlink: {ln!r}")
+            else:
+                report.warnings.append(f"List item not in entry form: {ln!r}")
+    return report
 
 
-def validate_generated_output(text: str) -> list[str]:
+def validate_generated_output(text: str) -> LintReport:
     """Strict, validates our canonical shape compliance (H1, blockquote, H2 sections, and link entries)"""
-    errors = validate_spec(text)
+    report = validate_spec(text)
+    errors = report.errors
     lines = text.splitlines()
     content = [ln for ln in lines if ln.strip()]
     if content and not content[0][2:].strip():
@@ -73,4 +92,4 @@ def validate_generated_output(text: str) -> list[str]:
     for ln in lines:
         if ln.startswith("- ") and not STRICT_LINK_RE.match(ln):
             errors.append(f"Malformed link entry: {ln!r}")
-    return errors
+    return report
