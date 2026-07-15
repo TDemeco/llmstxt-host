@@ -8,7 +8,7 @@ PIPELINE_VERSION = 1
 
 
 def site_key(url_or_host: str) -> str:
-    """Identity key for a site, and the future queue's lock key too. Merging
+    """Identity key for a site, and the queue's per-site lock key. Merging
     www and apex after a redirect is a later concern. This just normalizes
     the host we already have.
 
