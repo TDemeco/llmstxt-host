@@ -1,0 +1,15 @@
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: poc
+      POSTGRES_PASSWORD: poc
+      POSTGRES_DB: poc
+    ports:
+      - "5434:5432"
+    volumes:
+      # postgres 18 images moved PGDATA and refuse a mount at the legacy
+      # /var/lib/postgresql/data path, so we mount the parent instead
+      - poc_pgdata:/var/lib/postgresql
+volumes:
+  poc_pgdata:
