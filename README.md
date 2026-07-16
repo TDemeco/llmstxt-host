@@ -51,6 +51,50 @@ The stack has five services:
 The API and worker wait for `migrate` to finish before they start, and `web`
 waits for the API to report healthy.
 
+The published ports above bind to `127.0.0.1` only. A container port published
+on `0.0.0.0` is reachable from the internet even behind a host firewall, since
+Docker writes its own iptables rules, so the dev conveniences stay on loopback.
+
+## Deployment
+
+Production layers a second compose file over the base one. The overlay adds a
+Caddy reverse proxy as the only public service and points the database at a real
+password. Caddy owns ports 80 and 443 (plus 443/udp for HTTP/3) and terminates
+TLS, fetching and renewing certificates automatically for `llmstxt.host`. It
+routes `/api/*` to the API and everything else to the web app, and redirects
+`www.llmstxt.host` to the bare domain. The application services keep their
+loopback publishing from the base file, so nothing but Caddy is exposed.
+
+Work through the prerequisites first, then start the stack. On a clean host,
+top to bottom:
+
+1. Create a `.env` file next to the compose files with `POSTGRES_PASSWORD`. The
+   overlay reads it from there and refuses to start without it. That password is
+   the Postgres superuser password and the credential in every service's
+   `DATABASE_URL`:
+
+        POSTGRES_PASSWORD=<a long random secret>
+
+   Generate a URL-safe value, since it is embedded in a `DATABASE_URL`
+   connection string and URL-reserved characters would break parsing:
+
+        openssl rand -hex 32
+
+   The password takes effect only on the first initialization of an empty
+   database volume. Changing it later requires resetting the volume or altering
+   the role in place.
+
+2. Point the domain's A records at the host. Both the apex `llmstxt.host` and
+   `www.llmstxt.host` need a record: each gets its own certificate, and the www
+   redirect needs one too.
+
+3. Make ports 80 and 443 reachable from the internet. If they are closed, ACME
+   certificate issuance fails and Caddy retries it in a loop.
+
+With those in place, build the images and bring up the stack:
+
+    docker compose -f docker/compose.yml -f docker/compose.prod.yml up -d --build --wait
+
 ## API service
 
 The service exposes a health endpoint at `/api/health`. Its tests exercise the
