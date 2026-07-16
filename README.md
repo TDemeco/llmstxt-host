@@ -14,22 +14,42 @@ still runs through the CLI under `poc/`.
   package (extraction, linting, assembly).
 - `poc` : the CLI generator. Depends on the api project for `llmstxt_core` and
   keeps its own database so its data never mixes with the platform's.
-- `docker/` : the local Postgres service and its seed scripts.
+- `docker/` : the container stack (Postgres, migrations, API, worker) and the
+  seed scripts.
 
 ## Setup
 
-Install everything in the workspace and start Postgres:
+Install the workspace for local development:
 
     uv sync --all-packages
-    docker compose -f docker/compose.yml up -d --wait
 
-Postgres listens on host port 5434. The compose seed creates two databases: the
-platform's `llmstxt` and the CLI's `poc`.
+## Running the stack
+
+One command builds the images and brings up every service, waiting until the
+database and API report healthy and the worker has started. The `--build` flag
+rebuilds after you change source; drop it on a fresh clone if you prefer:
+
+    docker compose -f docker/compose.yml up -d --build --wait
+
+The stack has four services:
+
+- `postgres` : Postgres 18 on host port 5434. The seed creates two databases,
+  the platform's `llmstxt` and the CLI's `poc`.
+- `migrate` : a one-shot job that installs the queue schema on a fresh database
+  and runs `alembic upgrade head`. It is safe to run again: the queue-schema
+  step is skipped once the tables exist, so a re-run is a clean no-op.
+- `api` : the FastAPI service on host port 8000, health endpoint at
+  `/api/health`.
+- `worker` : the queue worker. It runs two periodic maintenance tasks: every ten
+  minutes it requeues jobs whose worker died mid-run, and nightly it deletes old
+  finished jobs so the queue table does not grow without bound.
+
+The API and worker wait for `migrate` to finish before they start.
 
 ## API service
 
 The service exposes a health endpoint at `/api/health`. Its tests exercise the
-routes:
+routes and need the stack's Postgres running on host port 5434:
 
     cd apps/api && uv run pytest
 

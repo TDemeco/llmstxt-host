@@ -21,5 +21,43 @@ services:
       interval: 2s
       timeout: 3s
       retries: 15
+  migrate:
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgresql://llmstxt:llmstxt@postgres:5432/llmstxt
+    depends_on:
+      postgres:
+        condition: service_healthy
+  api:
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    command: ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      DATABASE_URL: postgresql://llmstxt:llmstxt@postgres:5432/llmstxt
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/api/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+  worker:
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    command: ["procrastinate", "--app", "api.tasks.app", "worker"]
+    environment:
+      DATABASE_URL: postgresql://llmstxt:llmstxt@postgres:5432/llmstxt
+      PYTHONUNBUFFERED: "1"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
 volumes:
   pgdata:

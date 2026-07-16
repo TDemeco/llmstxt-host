@@ -12,6 +12,7 @@ dependencies = [
   "httpx>=0.28",
   "selectolax>=0.4",
   "trafilatura>=2.1",
+  "uvicorn>=0.51.0",
 ]
 
 [dependency-groups]
@@ -19,6 +20,7 @@ dev = ["pytest>=9", "pytest-asyncio>=1.4", "respx>=0.23", "ruff>=0.15"]
 
 [project.scripts]
 export-openapi = "api.export_openapi:main"
+migrate = "api.migrate:main"
 
 [build-system]
 requires = ["hatchling"]

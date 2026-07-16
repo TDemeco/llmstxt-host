@@ -14,7 +14,7 @@ def test_app_imports_with_empty_environment():
         if not k.startswith(("DATABASE", "LLM", "API_"))
     }
     result = subprocess.run(
-        [sys.executable, "-c", "import api.main, api.export_openapi"],
+        [sys.executable, "-c", "import api.main, api.export_openapi, api.tasks, api.migrate"],
         env=env,
         capture_output=True,
     )
