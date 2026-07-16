@@ -5,7 +5,7 @@ import pytest
 import respx
 import sqlalchemy as sa
 
-from conftest import TEST_DB_URL, ensure_test_db
+from support import TEST_DB_URL, ensure_test_db
 from poc import db, pipeline
 from poc.config import Settings
 

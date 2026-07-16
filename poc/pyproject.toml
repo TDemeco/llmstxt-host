@@ -1,7 +1,7 @@
 [project]
 name = "llmstxt-poc"
 version = "0.0.1"
-requires-python = ">=3.12"
+requires-python = ">=3.13"
 dependencies = [
   "httpx>=0.28",
   "selectolax>=0.4",
@@ -11,6 +11,7 @@ dependencies = [
   "psycopg[binary]>=3.3",
   "procrastinate>=3.9",
   "typer>=0.26",
+  "llmstxt-api",
 ]
 
 [dependency-groups]
@@ -24,7 +25,10 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/llmstxt_core", "src/poc"]
+packages = ["src/poc"]
+
+[tool.uv.sources]
+llmstxt-api = { workspace = true }
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -1,0 +1,25 @@
+name: llmstxt
+
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: llmstxt
+      POSTGRES_PASSWORD: llmstxt
+      POSTGRES_DB: llmstxt
+    ports:
+      - "5434:5432"
+    volumes:
+      # Postgres 18 images moved PGDATA and refuse a mount at the legacy
+      # /var/lib/postgresql/data path, so mount the parent instead.
+      - pgdata:/var/lib/postgresql
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # TCP, not the default socket: the initdb temp server answers the
+      # socket before the init scripts have run and the real port is open.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U llmstxt"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+volumes:
+  pgdata:

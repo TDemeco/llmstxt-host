@@ -1,7 +1,7 @@
 import httpx
 import respx
 
-from conftest import FIXTURES
+from support import FIXTURES
 from poc.crawl import discover_and_fetch
 
 HTML = "<html><head><title>T</title></head><body><p>hello world content here</p></body></html>"
