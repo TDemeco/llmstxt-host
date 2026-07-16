@@ -16,7 +16,13 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["pytest>=9", "pytest-asyncio>=1.4", "respx>=0.23", "ruff>=0.15"]
+dev = [
+    "mypy>=2.3",
+    "pytest>=9",
+    "pytest-asyncio>=1.4",
+    "respx>=0.23",
+    "ruff>=0.15",
+]
 
 [project.scripts]
 export-openapi = "api.export_openapi:main"
@@ -32,3 +38,11 @@ packages = ["src/api", "src/llmstxt_core"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+[tool.mypy]
+files = ["src"]
+strict = true
+
+[[tool.mypy.overrides]]
+module = ["trafilatura.*", "selectolax.*"]
+ignore_missing_imports = true

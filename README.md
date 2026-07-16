@@ -116,3 +116,8 @@ Each app runs its own suite. Run each from the repo root:
 
     (cd apps/api && uv run pytest)
     (cd poc && uv run pytest)
+
+On pushes to main and on every pull request, GitHub Actions runs both suites against a
+Postgres service and adds a type check, a lint pass, an OpenAPI drift check, a
+web build, and a smoke test that boots the full stack and probes the health
+endpoint through the web proxy.

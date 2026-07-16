@@ -14,6 +14,8 @@ API_DIR = pathlib.Path(__file__).parents[2]
 def queue_schema_missing(conninfo: str) -> bool:
     with psycopg.connect(conninfo) as conn:
         row = conn.execute("select to_regclass('public.procrastinate_jobs')").fetchone()
+        # A scalar select always returns exactly one row.
+        assert row is not None
         return row[0] is None
 
 

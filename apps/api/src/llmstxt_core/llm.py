@@ -9,8 +9,20 @@ import json
 import re
 import time
 from dataclasses import dataclass
+from typing import TypedDict, cast
 
 import httpx
+
+type Json = str | int | float | bool | None | list[Json] | dict[str, Json]
+type JsonObject = dict[str, Json]
+
+
+class Schema(TypedDict, total=False):
+    # Maps each response key to the Python type it must hold. "required"
+    # checks top-level keys, "item_shape" checks the fields of every object
+    # in a list.
+    required: dict[str, type]
+    item_shape: dict[str, dict[str, type]]
 
 
 class LLMError(Exception):
@@ -50,12 +62,15 @@ def _is_type(value: object, typ: type) -> bool:
     return isinstance(value, typ)
 
 
-def _check(data: dict, schema: dict) -> None:
+def _check(data: JsonObject, schema: Schema) -> None:
     for key, typ in schema.get("required", {}).items():
         if key not in data or not _is_type(data[key], typ):
             raise LLMError(f"Missing or mistyped key: {key}")
     for key, shape in schema.get("item_shape", {}).items():
-        for item in data.get(key, []):
+        # By convention callers pair every item_shape key with a "required"
+        # entry typed as list, so the values here are lists of objects to check.
+        # Types don't enforce that pairing, hence the cast.
+        for item in cast(list[Json], data.get(key, [])):
             if not isinstance(item, dict):
                 raise LLMError(f"Non-object item in {key}")
             for sub, styp in shape.items():
@@ -64,7 +79,7 @@ def _check(data: dict, schema: dict) -> None:
 
 
 class LLMClient:
-    def __init__(self, base_url: str, api_key: str, timeout: float = 60.0):
+    def __init__(self, base_url: str, api_key: str, timeout: float = 60.0) -> None:
         # Trailing slash + relative request path: httpx drops the base path
         # ("/api/v1") when the request path starts with "/"
         self._http = httpx.AsyncClient(
@@ -77,15 +92,15 @@ class LLMClient:
         await self._http.aclose()
 
     async def complete_json(
-        self, model: str, system: str, user: str, schema: dict,
+        self, model: str, system: str, user: str, schema: Schema,
         *, reasoning_effort: str | None = None,
-    ) -> tuple[dict, Usage]:
+    ) -> tuple[JsonObject, Usage]:
         prompt = user
         json_mode = True
         effort = reasoning_effort
         last_error = ""
         for _ in range(3):
-            payload: dict = {
+            payload: JsonObject = {
                 "model": model,
                 "messages": [
                     {"role": "system", "content": system},

@@ -48,8 +48,9 @@ def extract_page(url: str, html: str, truncate_chars: int = 5000) -> PageExtract
     meta = ""
     for sel in ('meta[name="description"]', 'meta[property="og:description"]'):
         node = tree.css_first(sel)
-        if node and node.attributes.get("content"):
-            meta = node.attributes["content"].strip()
+        content = node.attributes.get("content") if node else None
+        if content:
+            meta = content.strip()
             break
     headings = [
         n.text(strip=True) for n in tree.css("h1, h2, h3") if n.text(strip=True)
@@ -59,8 +60,9 @@ def extract_page(url: str, html: str, truncate_chars: int = 5000) -> PageExtract
     # values like "alternate canonical". We check membership and keep the first
     for link in tree.css("link[rel]"):
         rel = link.attributes.get("rel") or ""
-        if "canonical" in rel.split() and link.attributes.get("href"):
-            canonical = link.attributes["href"].strip()
+        href = link.attributes.get("href")
+        if "canonical" in rel.split() and href:
+            canonical = href.strip()
             break
     raw = trafilatura.extract(html, url=url) or ""
     # Normalize whitespace up front so both the truncation boundary and the
