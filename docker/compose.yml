@@ -8,7 +8,9 @@ services:
       POSTGRES_PASSWORD: llmstxt
       POSTGRES_DB: llmstxt
     ports:
-      - "5434:5432"
+      # Loopback only. A published container port bypasses the host firewall,
+      # so a dev convenience left on 0.0.0.0 would sit open to the internet.
+      - "127.0.0.1:5434:5432"
     volumes:
       # Postgres 18 images moved PGDATA and refuse a mount at the legacy
       # /var/lib/postgresql/data path, so mount the parent instead.
@@ -39,7 +41,7 @@ services:
     environment:
       DATABASE_URL: postgresql://llmstxt:llmstxt@postgres:5432/llmstxt
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -66,7 +68,7 @@ services:
       args:
         API_ORIGIN: http://api:8000
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       api:
         condition: service_healthy

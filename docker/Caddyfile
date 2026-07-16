@@ -1,0 +1,20 @@
+{
+	# Where the CA sends certificate expiry notices.
+	email tobidemeco@gmail.com
+}
+
+llmstxt.host {
+	# API calls go straight to the service. Everything else is the web app,
+	# which serves its own /api/* proxy for the browser but never sees these.
+	handle /api/* {
+		reverse_proxy api:8000
+	}
+
+	handle {
+		reverse_proxy web:3000
+	}
+}
+
+www.llmstxt.host {
+	redir https://llmstxt.host{uri} permanent
+}
