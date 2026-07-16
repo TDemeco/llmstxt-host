@@ -12,10 +12,12 @@ still runs through the CLI under `poc/`.
 
 - `apps/api` : FastAPI service, database wiring, and the shared `llmstxt_core`
   package (extraction, linting, assembly).
+- `apps/web` : Next.js frontend, talking to the API through a typed client
+  generated from the committed OpenAPI schema.
 - `poc` : the CLI generator. Depends on the api project for `llmstxt_core` and
   keeps its own database so its data never mixes with the platform's.
-- `docker/` : the container stack (Postgres, migrations, API, worker) and the
-  seed scripts.
+- `docker/` : the container stack (Postgres, migrations, API, worker, web) and
+  the seed scripts.
 
 ## Setup
 
@@ -31,7 +33,7 @@ rebuilds after you change source; drop it on a fresh clone if you prefer:
 
     docker compose -f docker/compose.yml up -d --build --wait
 
-The stack has four services:
+The stack has five services:
 
 - `postgres` : Postgres 18 on host port 5434. The seed creates two databases,
   the platform's `llmstxt` and the CLI's `poc`.
@@ -43,8 +45,11 @@ The stack has four services:
 - `worker` : the queue worker. It runs two periodic maintenance tasks: every ten
   minutes it requeues jobs whose worker died mid-run, and nightly it deletes old
   finished jobs so the queue table does not grow without bound.
+- `web` : the Next.js frontend on host port 3000. It reaches the API through a
+  same-origin `/api/*` proxy, so the browser never talks to the API directly.
 
-The API and worker wait for `migrate` to finish before they start.
+The API and worker wait for `migrate` to finish before they start, and `web`
+waits for the API to report healthy.
 
 ## API service
 
@@ -57,6 +62,32 @@ The OpenAPI schema is committed at `apps/api/openapi.json`. Regenerate it after
 changing any route:
 
     cd apps/api && uv run export-openapi
+
+## Web app
+
+The frontend lives in `apps/web`. For local development, bring up just the API
+and its dependencies (compose pulls in `migrate` and `postgres`), then start the
+dev server:
+
+    docker compose -f docker/compose.yml up -d --wait api
+    cd apps/web
+    pnpm install
+    pnpm dev
+
+It serves on http://localhost:3000 and shows the API health status. The browser
+fetches `/api/health`, which a dev proxy forwards to the API. The proxy target
+defaults to http://localhost:8000; override it with the `API_ORIGIN` environment
+variable.
+
+The typed client is generated from the API's OpenAPI schema, not written by
+hand. Regenerate it after any route change:
+
+    (cd apps/web && pnpm generate:client)
+
+That reads `apps/api/openapi.json` and rewrites `src/lib/api/schema.d.ts`. Run
+`uv run export-openapi` first if the schema itself changed, then commit the
+schema and the generated types together so the checked-in client matches the
+API.
 
 ## CLI generator
 
