@@ -194,3 +194,30 @@ RELATIVE_LINK = "# X\n\n> S.\n\n## Docs\n\n- [A](/docs/a)\n"
 def test_relative_destination_permissive_only():
     assert validate_spec(RELATIVE_LINK).errors == []
     assert validate_generated_output(RELATIVE_LINK).errors != []
+
+
+# Snapshot of https://llmstxt.org/llms.txt, fetched 2026-07-16. It's the
+# proposal's own reference file, clean on both layers including the strict
+# one, so it pins the exact shape we render toward.
+def test_calibration_llmstxt_org_is_clean_on_both_layers():
+    text = (FIXTURES / "llmstxt_org_llms.txt").read_text()
+    spec = validate_spec(text)
+    assert (spec.errors, spec.warnings) == ([], [])
+    strict = validate_generated_output(text)
+    assert (strict.errors, strict.warnings) == ([], [])
+
+
+# Snapshot of https://fastht.ml/docs/llms.txt, fetched 2026-07-16. Its plain
+# bullets live in a free prose block before any H2 section, which the
+# published grammar allows, so the permissive layer stays silent. The strict
+# layer rejects that block: one free prose error plus five bullets it cannot
+# read as link entries.
+def test_calibration_fasthtml_spec_clean_strict_rejected():
+    text = (FIXTURES / "fasthtml_llms.txt").read_text()
+    spec = validate_spec(text)
+    assert (spec.errors, spec.warnings) == ([], [])
+    strict = validate_generated_output(text)
+    assert strict.warnings == []
+    assert len(strict.errors) == 6
+    assert strict.errors[0].startswith("Free prose before first section")
+    assert all(e.startswith("Malformed link entry") for e in strict.errors[1:])
