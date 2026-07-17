@@ -253,6 +253,23 @@ async def test_frontier_hard_drops_never_fetch_pagination_or_tags():
     assert "site.test/tag/x" not in fetcher.calls
 
 
+async def test_frontier_keeps_url_with_noise_word_only_in_query():
+    # A /cart living inside a query value is not a cart page, so the frontier
+    # must still fetch it. The hard-drop check reads the path, never the raw URL.
+    links = '<a href="/docs?next=https://other.test/cart">d</a>'
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": _html(links=links),
+        "site.test/docs": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert "https://site.test/docs?next=https://other.test/cart" in {p.url for p in result.pages}
+
+
 async def test_frontier_determinism_pins_url_tiebreak():
     # Equal priority candidates enter in forward order in one run and reversed
     # order in the other, and both must produce the exact same kept list, which
@@ -292,6 +309,19 @@ async def test_nav_link_outranks_content_at_equal_bucket_and_depth():
     kept = {p.url for p in result.pages}
     assert "https://site.test/nav-two" in kept
     assert "https://site.test/content-one" not in kept
+
+
+async def test_frontier_bucket_rank_beats_depth_docs_over_misc():
+    # The frontier now reads real bucket ranks. A docs page one level deeper
+    # than a misc page still wins the single remaining slot on rank alone.
+    links = '<a href="/misc-thing">m</a><a href="/docs/guide">d</a>'
+    routes = {"site.test/robots.txt": httpx.Response(404), "site.test/sitemap.xml": httpx.Response(404)}
+    routes["site.test/"] = _html(links=links)
+    routes["site.test/misc-thing"] = _html()
+    routes["site.test/docs/guide"] = _html()
+    result = await run(routes, limits=CrawlLimits(politeness_delay=0, page_cap=2))
+    # cap 2 is root plus one more, and the deeper docs page still takes it
+    assert "https://site.test/docs/guide" in {p.url for p in result.pages}
 
 
 async def test_per_prefix_cap_under_pagination_flood():

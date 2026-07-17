@@ -16,7 +16,7 @@ from xml.etree import ElementTree
 import tldextract
 from protego import Protego
 
-from llmstxt_core.classify import HARD_DROP_PATTERNS, frontier_prior
+from llmstxt_core.classify import frontier_prior, hard_drop_reason
 from llmstxt_core.extract import (
     PageExtract,
     TaggedLink,
@@ -139,10 +139,6 @@ def _sibling_host(host: str) -> str | None:
     if host == f"www.{apex}":
         return apex
     return None
-
-
-def _hard_dropped(url: str) -> bool:
-    return any(pattern.search(url) for _, pattern in HARD_DROP_PATTERNS)
 
 
 def _looks_gzip(content: bytes) -> bool:
@@ -471,7 +467,7 @@ class _Crawl:
         best: dict[str, datetime | None] = {}
         for loc, lastmod in entries:
             normalized = _safe_normalize(loc)
-            if normalized is None or not self._in_scope(normalized) or _hard_dropped(normalized):
+            if normalized is None or not self._in_scope(normalized) or hard_drop_reason(normalized) is not None:
                 continue
             parsed = _parse_lastmod(lastmod)
             if normalized not in best or _more_recent(parsed, best[normalized]):
@@ -485,7 +481,7 @@ class _Crawl:
 
     def _enqueue(self, url: str) -> None:
         normalized = _safe_normalize(url)
-        if normalized is None or normalized in self.enqueued or not self._in_scope(normalized) or _hard_dropped(normalized):
+        if normalized is None or normalized in self.enqueued or not self._in_scope(normalized) or hard_drop_reason(normalized) is not None:
             return
         if len(self.enqueued) >= self.frontier_cap:
             # The frontier is full. Drop this candidate and count it so one page

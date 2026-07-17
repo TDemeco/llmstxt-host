@@ -1,30 +1,299 @@
-"""Shared URL pattern table read by the frontier and, from the curation step,
-by classification.
+"""Shared URL rules plus the deterministic value score that curation runs on.
 
-One table, two readers: discovery's frontier reads it before fetching a page,
-classification reads it after, and keeping both here is what stops the two from
-drifting. Today it carries only the hard-drop patterns and a flat bucket prior.
-The bucket rules and value score land alongside curation.
+One table, two readers: discovery's frontier reads the bucket rules before
+fetching a page, and classification reads them again after, so the ordering a
+crawl uses and the bucket a page lands in can never drift apart. On top of the
+rules this module scores every crawled page, drops the junk, and always keeps
+something to render. No randomness anywhere: the same crawl classifies the same
+way every time, which is what lets change monitoring trust its own diffs.
 """
-import re
+from __future__ import annotations
 
-# (reason, compiled pattern), matched against the NORMALIZED URL via
-# pattern.search. Pagination and archive floods have to be refused at the
-# frontier, or they fill the page cap with junk before scoring ever runs.
-HARD_DROP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("pagination query", re.compile(r"[?&]page=\d+")),
-    ("pagination segment", re.compile(r"/page/\d+(?:/|$)")),
-    ("tag archive", re.compile(r"/tags?/")),
-    ("category archive", re.compile(r"/categor(?:y|ies)/")),
-    ("dated archive", re.compile(r"/archives?/")),
+import math
+import re
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
+
+if TYPE_CHECKING:
+    from llmstxt_core.discover import CrawledPage, CrawlResult
+
+# Two kinds of worthless URL feed the shared hard drop check below. Noise pages
+# (auth, search, cart, feed, print) are junk only when they ARE the page, not
+# when a docs or api page is written about them, so each matches the opening
+# path segment alone: /checkout drops but /docs/checkout stays. Listing pages
+# (tag, category, dated archive) are structural noise wherever they sit, so each
+# matches any full path segment: /tag and /blog/category/python both drop.
+# Refusing all of these before scoring keeps the page cap free of junk the
+# frontier already knows is worthless.
+_NOISE_FIRST_SEGMENT: tuple[tuple[str, frozenset[str]], ...] = (
+    ("auth or account", frozenset({"login", "signin", "signup", "register", "account"})),
+    ("search results", frozenset({"search"})),
+    ("cart or checkout", frozenset({"cart", "checkout", "basket"})),
+    ("feed or print", frozenset({"feed", "rss", "atom", "print"})),
 )
+_LISTING_SEGMENT: tuple[tuple[str, frozenset[str]], ...] = (
+    ("tag archive", frozenset({"tag", "tags"})),
+    ("category archive", frozenset({"category", "categories"})),
+    ("dated archive", frozenset({"archive", "archives"})),
+)
+# Pagination shows up either as a /page/<n> path segment or a page=<n> query,
+# so the query form gets its own anchored match while the segment form is read
+# straight off the split path.
+_PAGINATION_QUERY = re.compile(r"(?:^|&)page=\d+(?:&|$)", re.IGNORECASE)
+
+# (bucket, set of path segments, title/heading keyword set). First matching
+# row wins. Segments match on path boundaries, never as substrings, so
+# /docs/authentication is docs and not an auth page. The keyword set only
+# breaks ties when no segment matches. misc is the default when nothing does.
+BUCKET_RULES: tuple[tuple[str, frozenset[str], frozenset[str]], ...] = (
+    ("docs", frozenset({"docs", "documentation", "guide", "guides", "manual"}), frozenset({"documentation", "guide", "reference"})),
+    ("api", frozenset({"api", "apis", "reference"}), frozenset({"api", "endpoint"})),
+    ("blog", frozenset({"blog", "news", "posts", "articles"}), frozenset({"blog", "article"})),
+    ("product", frozenset({"product", "products", "features", "solutions"}), frozenset({"product", "feature"})),
+    ("pricing", frozenset({"pricing", "plans", "price"}), frozenset({"pricing", "plan"})),
+    ("legal", frozenset({"legal", "privacy", "terms", "tos", "cookie", "cookies", "gdpr"}), frozenset({"privacy", "terms"})),
+)
+
+# The sections assembly renders, in order. legal is not here: legal pages route
+# to the Optional section instead of a section of their own.
+SECTION_BUCKETS = ("docs", "api", "blog", "product", "pricing", "misc")
+
+# Lower rank sorts earlier in the frontier and scores higher in the value sum.
+# misc is the fallback bucket, so it ranks last among real pages.
+_BUCKET_RANK = {"docs": 0, "api": 1, "product": 2, "pricing": 3, "blog": 4, "legal": 5, "misc": 6}
+_MAX_RANK = max(_BUCKET_RANK.values())
+
+# Five weights behind the value score. They sum to 1.0 and every signal
+# normalizes to 0..1, so the score itself lands in 0..1. Starting values, tuned
+# against the fixture corpus only, so treat any change here as worth flagging,
+# not a silent tweak.
+_WEIGHTS = {"bucket": 0.30, "depth": 0.20, "density": 0.20, "content_share": 0.15, "presence": 0.15}
+
+_KEEP_THRESHOLD = 0.55
+_OPTIONAL_THRESHOLD = 0.35
+
+# Thin means all three hold at once. That is what separates an SPA shell that
+# is empty until its JS runs from an index page thick with links that also
+# reads thin on density alone.
+_THIN_DENSITY = 0.05
+_THIN_MAX_OUTBOUND = 2
+_THIN_MAX_TEXT_CHARS = 200
+
+_DESCRIPTION_MIN_CHARS = 40
+_BOILERPLATE_REPEAT = 3
+
+# Curation never ships fewer pages than this while dropped pages remain to
+# promote. Small sites and harsh scoring both leave a file too thin to be
+# useful, so the best of the dropped pages fill the gap as optional entries.
+_CURATION_MIN_PAGES = 10
+
+
+@dataclass
+class PageDecision:
+    bucket: str
+    disposition: str  # "keep", "optional", or "drop"
+    score: float | None
+    drop_reason: str | None
+    description_ok: bool
+
+
+@dataclass
+class ClassifyResult:
+    decisions: dict[str, PageDecision]
+    boilerplate_descriptions: set[str]
+    thin_pages: list[str]
+
+
+def _disposition(score: float) -> str:
+    if score >= _KEEP_THRESHOLD:
+        return "keep"
+    if score >= _OPTIONAL_THRESHOLD:
+        return "optional"
+    return "drop"
+
+
+def _path_depth(url: str) -> int:
+    return len([seg for seg in urlsplit(url).path.split("/") if seg])
+
+
+def _segments(url: str) -> set[str]:
+    return {seg.lower() for seg in urlsplit(url).path.split("/") if seg}
+
+
+def _segment_bucket(url: str) -> str | None:
+    segments = _segments(url)
+    for bucket, seg_set, _ in BUCKET_RULES:
+        if segments & seg_set:
+            return bucket
+    return None
+
+
+def _keyword_bucket(page: CrawledPage) -> str | None:
+    # Only consulted when the URL path said nothing. The title and headings are
+    # the next best hint at what a page is about. Match whole words, never
+    # substrings, so "api" does not fire on "Rapid" and "plan" not on
+    # "explanation".
+    text = " ".join([page.extract.title, *page.extract.headings]).lower()
+    tokens = set(re.split(r"[^a-z0-9]+", text))
+    for bucket, _, keywords in BUCKET_RULES:
+        if tokens & keywords:
+            return bucket
+    return None
+
+
+def _bucket_for_url(url: str, page: CrawledPage | None = None) -> str:
+    segment = _segment_bucket(url)
+    if segment is not None:
+        return segment
+    if page is not None:
+        keyword = _keyword_bucket(page)
+        if keyword is not None:
+            return keyword
+    return "misc"
 
 
 def frontier_prior(url: str, nav_urls: frozenset[str]) -> tuple[int, bool]:
     """Priority read of the shared table before the fetch: (bucket rank, nav member).
 
-    Lower rank sorts first. No bucket rules exist yet, so every URL gets rank 0
-    and ordering falls to nav membership, then depth, then the URL. Curation
-    replaces the flat 0 with the real rank for each bucket.
+    Lower rank sorts first. Only the URL path is known here, so bucketing runs
+    on path segments alone. Nav membership breaks ties between equal ranks.
     """
-    return (0, url in nav_urls)
+    return (_BUCKET_RANK[_bucket_for_url(url)], url in nav_urls)
+
+
+def hard_drop_reason(url: str) -> str | None:
+    """Why the crawl should skip this URL, or None to keep it in play.
+
+    The frontier and curation both call this, so a URL the crawler refuses to
+    fetch and a page classification would discard are judged the same way. The
+    URL is split first, so a /cart sitting inside a query value never counts:
+    only the real path, and for pagination the real query, is read.
+    """
+    parts = urlsplit(url)
+    segments = [seg.lower() for seg in parts.path.split("/") if seg]
+    for index, segment in enumerate(segments[:-1]):
+        if segment == "page" and segments[index + 1].isdigit():
+            return "pagination segment"
+    if _PAGINATION_QUERY.search(parts.query):
+        return "pagination query"
+    for reason, listing in _LISTING_SEGMENT:
+        if any(segment in listing for segment in segments):
+            return reason
+    if segments:
+        for reason, noise in _NOISE_FIRST_SEGMENT:
+            if segments[0] in noise:
+                return reason
+    return None
+
+
+def _collapse(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _boilerplate_descriptions(pages: list[CrawledPage]) -> set[str]:
+    # A meta description stamped onto page after page is sitewide chrome, not a
+    # real summary. Collapse the whitespace before counting so spacing noise
+    # cannot hide a repeat, and never count an empty description.
+    counts: dict[str, int] = {}
+    for page in pages:
+        collapsed = _collapse(page.extract.meta_description)
+        if collapsed:
+            counts[collapsed] = counts.get(collapsed, 0) + 1
+    return {text for text, count in counts.items() if count >= _BOILERPLATE_REPEAT}
+
+
+def _description_ok(page: CrawledPage, boilerplate: set[str]) -> bool:
+    collapsed = _collapse(page.extract.meta_description)
+    if len(collapsed) <= _DESCRIPTION_MIN_CHARS:
+        return False
+    return collapsed not in boilerplate
+
+
+def _is_thin(page: CrawledPage) -> bool:
+    return (
+        page.extract.extraction_density < _THIN_DENSITY
+        and page.outbound_count <= _THIN_MAX_OUTBOUND
+        and len(page.extract.truncated_text) < _THIN_MAX_TEXT_CHARS
+    )
+
+
+def _value_score(page: CrawledPage, bucket: str, description_ok: bool) -> float:
+    extract = page.extract
+    bucket_signal = 1 - _BUCKET_RANK[bucket] / _MAX_RANK
+    depth_signal = 1 / (1 + _path_depth(page.url))
+    density_signal = min(max(extract.extraction_density, 0.0), 1.0)
+    outbound = page.outbound_count
+    content_share = page.content_link_count / outbound if outbound else 0.0
+    presence_signal = (bool(extract.title) + description_ok) / 2
+    # fsum over the weighted parts, not a running +. A page whose signals sum to
+    # exactly a threshold lands one ULP low under naive addition and slips the
+    # wrong side of keep or optional. fsum keeps the total exact.
+    return math.fsum((
+        _WEIGHTS["bucket"] * bucket_signal,
+        _WEIGHTS["depth"] * depth_signal,
+        _WEIGHTS["density"] * density_signal,
+        _WEIGHTS["content_share"] * content_share,
+        _WEIGHTS["presence"] * presence_signal,
+    ))
+
+
+def _decide(page: CrawledPage, boilerplate: set[str]) -> PageDecision:
+    url = page.url
+    bucket = _bucket_for_url(url, page)
+    reason = hard_drop_reason(url)
+    if reason is not None:
+        # A hard drop keeps its bucket for the record but never scores, and its
+        # description never gets a say.
+        return PageDecision(bucket=bucket, disposition="drop", score=None, drop_reason=reason, description_ok=False)
+    description_ok = _description_ok(page, boilerplate)
+    score = _value_score(page, bucket, description_ok)
+    disposition = _disposition(score)
+    if bucket == "legal" and disposition != "drop":
+        # Privacy and terms pages are exactly the skippable context Optional
+        # exists for, so a surviving legal page never claims a keep slot.
+        disposition = "optional"
+    return PageDecision(bucket=bucket, disposition=disposition, score=score, drop_reason=None, description_ok=description_ok)
+
+
+def _floor_order(decisions: dict[str, PageDecision], root_url: str) -> list[str]:
+    # Pages that scored but still dropped come first, best score leading. Hard
+    # drops have no score, so they fall to the back ordered by URL for a
+    # stable result. The root always rides along, even when it was itself a
+    # hard drop.
+    scored = sorted(
+        (url for url, d in decisions.items() if d.score is not None),
+        key=lambda url: (-_score_of(decisions[url]), url),
+    )
+    dropped = sorted(url for url, d in decisions.items() if d.score is None)
+    ordered = scored + dropped
+    if root_url in decisions:
+        ordered = [root_url] + [url for url in ordered if url != root_url]
+    return ordered
+
+
+def _score_of(decision: PageDecision) -> float:
+    assert decision.score is not None  # only called on scored decisions
+    return decision.score
+
+
+def classify(result: CrawlResult) -> ClassifyResult:
+    pages = result.pages
+    boilerplate = _boilerplate_descriptions(pages)
+    thin_pages = [page.url for page in pages if _is_thin(page)]
+    decisions = {page.url: _decide(page, boilerplate) for page in pages}
+    surviving = sum(d.disposition in ("keep", "optional") for d in decisions.values())
+    if surviving < _CURATION_MIN_PAGES:
+        # Too few survivors means the thresholds cut too deep on this site,
+        # not that the site is empty. Top up with the best of the dropped
+        # pages, root first, until the file reaches the minimum or the drops
+        # run out. A promoted page ships as optional but keeps its drop_reason
+        # and its score, so the record still says what curation thought of it.
+        for url in _floor_order(decisions, result.root_url):
+            if surviving >= _CURATION_MIN_PAGES:
+                break
+            if decisions[url].disposition != "drop":
+                continue
+            decisions[url] = replace(decisions[url], disposition="optional")
+            surviving += 1
+    return ClassifyResult(decisions=decisions, boilerplate_descriptions=boilerplate, thin_pages=thin_pages)
