@@ -152,7 +152,7 @@ def _inflate_member(wbits: int, data: bytes | bytearray, out: bytearray, cap: in
     return obj.unused_data, obj.eof
 
 
-def _bounded_inflate(raw: bytes | bytearray, cap: int) -> bytes | None:
+def bounded_inflate(raw: bytes | bytearray, cap: int) -> bytes | None:
     """Inflate a gzip, zlib, or raw deflate body without ever letting the output
     grow past cap. Returns None when the decoded size would exceed cap. Raises
     zlib.error when the first member is broken or arrives truncated.
@@ -213,7 +213,7 @@ def _decode_body(url: str, encoding: str, raw: bytes | bytearray, cap: int) -> b
         return bytes(raw)
     if encoding in ("gzip", "x-gzip", "deflate"):
         try:
-            inflated = _bounded_inflate(raw, cap)
+            inflated = bounded_inflate(raw, cap)
         except zlib.error as exc:
             return FetchFailure(url=url, kind="transport", detail=f"corrupt {encoding} body: {exc}")
         if inflated is None:
@@ -315,6 +315,7 @@ class Fetcher:
         allow_url: AllowUrl | None = None,
         max_hops: int | None = None,
         politeness: bool = True,
+        body_cap: int | None = None,
     ) -> FetchOutcome:
         hops = self.limits.redirect_hops if max_hops is None else max_hops
         chain: list[str] = []
@@ -330,7 +331,7 @@ class Fetcher:
                 return FetchFailure(
                     url=str(logical), kind="disallowed", detail="vetoed by allow_url", redirect_chain=chain
                 )
-            outcome = await self._polite_round(logical, politeness)
+            outcome = await self._polite_round(logical, politeness, body_cap)
             if isinstance(outcome, FetchFailure):
                 outcome.redirect_chain = chain
                 return outcome
@@ -393,22 +394,22 @@ class Fetcher:
         return None
 
     async def _polite_round(
-        self, logical: httpx.URL, politeness: bool
+        self, logical: httpx.URL, politeness: bool, body_cap: int | None
     ) -> tuple[httpx.Response, bytes | None, bool] | FetchFailure:
         # raw_host is the ASCII/punycode authority. The decoded .host would be
         # Unicode for an IDN, and that cannot go in a Host header or SNI. This
         # single value feeds DNS, politeness, the Host header, and SNI.
         host = logical.raw_host.decode("ascii").lower()
         if not politeness:
-            return await self._round_with_retry(logical, host, wait=False)
+            return await self._round_with_retry(logical, host, body_cap, wait=False)
         lock = self._host_locks.setdefault(host, asyncio.Lock())
         async with lock:
-            return await self._round_with_retry(logical, host, wait=True)
+            return await self._round_with_retry(logical, host, body_cap, wait=True)
 
     async def _round_with_retry(
-        self, logical: httpx.URL, host: str, *, wait: bool
+        self, logical: httpx.URL, host: str, body_cap: int | None, *, wait: bool
     ) -> tuple[httpx.Response, bytes | None, bool] | FetchFailure:
-        outcome = await self._one_round(logical, host, wait=wait)
+        outcome = await self._one_round(logical, host, body_cap, wait=wait)
         retryable = (
             outcome.kind == "transport"
             if isinstance(outcome, FetchFailure)
@@ -422,10 +423,10 @@ class Fetcher:
             return outcome
         # One retry: the politeness delay is re-waited and resolution plus
         # validation re-run from scratch. A second failure is final.
-        return await self._one_round(logical, host, wait=wait)
+        return await self._one_round(logical, host, body_cap, wait=wait)
 
     async def _one_round(
-        self, logical: httpx.URL, host: str, *, wait: bool
+        self, logical: httpx.URL, host: str, body_cap: int | None, *, wait: bool
     ) -> tuple[httpx.Response, bytes | None, bool] | FetchFailure:
         attempt_cap = self.limits.attempt_cap
         assert attempt_cap is not None  # __post_init__ resolves it from page_cap
@@ -516,7 +517,7 @@ class Fetcher:
                     return FetchFailure(
                         url=str(logical), kind="encoding", detail=f"unsupported content-encoding {encoding!r}"
                     )
-                cap = self.limits.body_cap
+                cap = body_cap if body_cap is not None else self.limits.body_cap
                 truncated = False
                 raw = bytearray()
                 # aiter_raw yields the undecoded wire bytes, so this cap bounds

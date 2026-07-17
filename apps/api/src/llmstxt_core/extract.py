@@ -6,6 +6,7 @@ regeneration considers.
 """
 import hashlib
 from dataclasses import dataclass
+from urllib.parse import urldefrag, urljoin, urlsplit
 
 import trafilatura
 from selectolax.parser import HTMLParser
@@ -81,3 +82,40 @@ def extract_page(url: str, html: str, truncate_chars: int = 5000) -> PageExtract
         generation_input_hash=_sha(title, meta, "\x00".join(headings), truncated),
         extraction_density=density,
     )
+
+
+@dataclass
+class TaggedLink:
+    url: str
+    region: str  # "nav" or "content"
+
+
+_NAV_ANCESTORS = frozenset({"nav", "header", "footer"})
+
+
+def extract_links(base_url: str, html: str) -> list[TaggedLink]:
+    """Outbound links with a region tag. A link under nav, header, or footer is
+    nav, everything else is content. Nav presence feeds the frontier and the
+    content share feeds the value score. Fragments are dropped and the results
+    deduped in first seen order, so only http and https survive."""
+    tree = HTMLParser(html)
+    seen: set[str] = set()
+    links: list[TaggedLink] = []
+    for anchor in tree.css("a[href]"):
+        href = anchor.attributes.get("href")
+        if not href:
+            continue
+        resolved, _ = urldefrag(urljoin(base_url, href.strip()))
+        if urlsplit(resolved).scheme not in ("http", "https"):
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        node, region = anchor.parent, "content"
+        while node is not None:
+            if node.tag in _NAV_ANCESTORS:
+                region = "nav"
+                break
+            node = node.parent
+        links.append(TaggedLink(url=resolved, region=region))
+    return links

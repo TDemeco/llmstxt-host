@@ -1,0 +1,708 @@
+"""Crawl discovery: robots, sitemaps, a deterministic priority frontier,
+and a BFS fallback. Owns the crawl loop that drives the fetcher.
+
+The frontier order matters: under a binding page cap, two crawls of an
+unchanged site must return the same pages, or monitoring mints phantom
+versions from ordering noise alone. Every ordering key is deterministic and
+ties break on the normalized URL.
+"""
+import heapq
+import zlib
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
+from xml.etree import ElementTree
+
+import tldextract
+from protego import Protego
+
+from llmstxt_core.classify import HARD_DROP_PATTERNS, frontier_prior
+from llmstxt_core.extract import (
+    PageExtract,
+    TaggedLink,
+    extract_links,
+    extract_page,
+)
+from llmstxt_core.fetch import (
+    USER_AGENT,
+    CrawlLimits,
+    FetchedResponse,
+    FetchFailure,
+    Fetcher,
+    bounded_inflate,
+)
+
+_SITEMAP_NS = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+_GZIP_MAGIC = b"\x1f\x8b"
+PREFIX_DEQUEUE_CAP = 20
+_SIBLING_PROBE_BUDGET = 3
+_SITEMAP_CHILD_CAP = 20
+_DECLARED_SITEMAP_CAP = 10
+
+# The cap for each prefix bounds how many URLs get dequeued, not how many get
+# enqueued, so one page linking tens of thousands of URLs could still pile its
+# whole link list onto the heap. Bound the frontier at a generous multiple of
+# the page cap: far more than a real crawl ever needs, small enough that no
+# single page can grow the heap without limit.
+_FRONTIER_MIN = 2000
+_FRONTIER_PER_PAGE = 50
+
+# Sitemaps are the primary URL source, and each fetch passes this cap in place
+# of the page body cap so a large sitemap is never truncated mid-XML with every
+# URL past the cut silently dropped. A maximally conformant sitemap holds the
+# protocol's 50k URL limit in one file, roughly 6 MB of XML, so 10 MB keeps
+# essentially every real sitemap whole. The bound also caps the parse memory:
+# ElementTree builds a DOM a few times the input size, so the worst case across
+# a crawl is this cap times the concurrency. A rarer sitemap past the cap gets
+# truncated, and since truncated XML does not parse it is dropped and discovery
+# falls back to BFS. This trades streaming the parse for a simpler read, revisit
+# if very large sitemaps start mattering.
+# The same bound also caps a gzipped sitemap's decoded size, so a hostile
+# sitemap.xml.gz cannot inflate past it.
+_SITEMAP_BODY_CAP = 10 * 1024 * 1024
+
+
+def _netloc(parts: SplitResult) -> str:
+    # Lowercase the host, restore the IPv6 brackets urlsplit strips (without them
+    # the rebuilt netloc turns invalid and the colons read as a host and port
+    # split), and append a non-default port. Shared by URL normalization and the
+    # robots origin key so the two never drift on how they spell an authority.
+    host = (parts.hostname or "").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    port = parts.port
+    if port is not None and port != _DEFAULT_PORTS.get(parts.scheme):
+        host = f"{host}:{port}"
+    return host
+
+
+def _normalize(url: str) -> str:
+    parts = urlsplit(url)
+    host = _netloc(parts)
+    path = parts.path or "/"
+    # Drop tracking params, keep the rest in stable order.
+    query = "&".join(
+        q for q in parts.query.split("&") if q and not q.split("=")[0].lower().startswith(("utm_", "fbclid", "gclid"))
+    )
+    return urlunsplit((parts.scheme, host, path, query, ""))
+
+
+def _safe_normalize(url: str) -> str | None:
+    # A candidate URL with a bad port (site.test:bad) makes urlsplit raise when
+    # the port is read. Skip it rather than let one malformed entry end the crawl.
+    try:
+        return _normalize(url)
+    except ValueError:
+        return None
+
+
+def _host(url: str) -> str:
+    return (urlsplit(url).hostname or "").lower()
+
+
+def _origin(url: str) -> str:
+    # Key the robots cache by the logical origin, not the raw netloc. A redirect
+    # Location that spells out the default port (site.test:443) names the same
+    # origin as site.test, so dropping the default port keeps both from minting
+    # separate robots fetches.
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{_netloc(parts)}"
+
+
+def _path_depth(url: str) -> int:
+    return len([seg for seg in urlsplit(url).path.split("/") if seg])
+
+
+def _first_segment(url: str) -> str:
+    segments = [seg for seg in urlsplit(url).path.split("/") if seg]
+    return segments[0] if segments else ""
+
+
+_TLD = tldextract.TLDExtract(suffix_list_urls=(), extra_suffixes=("test",))
+
+
+def _sibling_host(host: str) -> str | None:
+    # Scope stretches to one sibling: a registrable apex and its www form,
+    # paired by adding or dropping a leading www. The Public Suffix List splits
+    # the apex from its suffix, so a suffix spanning several labels like
+    # site.co.uk still pairs with www.site.co.uk. A host carrying any other
+    # subdomain such as docs.site.test, or no suffix at all (an IP literal or a
+    # bare name), gets no sibling. The reserved .test TLD is registered as a
+    # suffix so the offline suite keeps pairing its fixtures.
+    ext = _TLD(host)
+    if not ext.suffix:
+        return None
+    apex = f"{ext.domain}.{ext.suffix}"
+    if host == apex:
+        return "www." + apex
+    if host == f"www.{apex}":
+        return apex
+    return None
+
+
+def _hard_dropped(url: str) -> bool:
+    return any(pattern.search(url) for _, pattern in HARD_DROP_PATTERNS)
+
+
+def _looks_gzip(content: bytes) -> bool:
+    # A sitemap.xml.gz served as application/gzip arrives as raw gzip bytes, so
+    # discovery inflates it here. Detect it by the two-byte gzip signature, not
+    # the URL suffix: a .gz served with Content-Encoding: gzip is already
+    # inflated by the fetcher, and re-inflating that would lose the sitemap.
+    return content[:2] == _GZIP_MAGIC
+
+
+def _parse_lastmod(raw: str | None) -> datetime | None:
+    # Sitemap lastmod is a W3C datetime: a date, or a date and time with an
+    # optional zone. Attach UTC to a naive value and normalize an aware one to
+    # UTC, so a later .timestamp() never drifts with the machine timezone.
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _recency_rank(parsed: datetime | None) -> float:
+    # Recent first: a real stamp sorts by negative epoch so newer wins, and
+    # anything missing or unparseable sorts last.
+    if parsed is None:
+        return float("inf")
+    return -parsed.timestamp()
+
+
+def _more_recent(candidate: datetime | None, current: datetime | None) -> bool:
+    if candidate is None:
+        return False
+    if current is None:
+        return True
+    return candidate > current
+
+
+def _bound_entries(entries: list[tuple[str, str | None]], limit: int) -> list[tuple[str, str | None]]:
+    # A sitemap index can point at many child sitemaps, so trim the running
+    # pile to the shallowest, most recent `limit` entries before it grows
+    # without bound. Duplicate locs collapse to their most recent lastmod.
+    best: dict[str, str | None] = {}
+    for loc, lastmod in entries:
+        if loc not in best or _more_recent(_parse_lastmod(lastmod), _parse_lastmod(best[loc])):
+            best[loc] = lastmod
+    ranked = sorted(
+        best.items(), key=lambda item: (_path_depth(item[0]), _recency_rank(_parse_lastmod(item[1])), item[0])
+    )
+    return [(loc, lastmod) for loc, lastmod in ranked[:limit]]
+
+
+@dataclass
+class CrawledPage:
+    extract: PageExtract
+    content_type: str
+    etag: str | None
+    last_modified: str | None
+    redirect_chain: list[str]
+    links: list[TaggedLink]
+
+    @property
+    def url(self) -> str:
+        return self.extract.url
+
+    @property
+    def nav_links(self) -> list[str]:
+        return [link.url for link in self.links if link.region == "nav"]
+
+    @property
+    def content_link_count(self) -> int:
+        return sum(1 for link in self.links if link.region == "content")
+
+    @property
+    def outbound_count(self) -> int:
+        return len(self.links)
+
+
+@dataclass
+class CrawlResult:
+    pages: list[CrawledPage]
+    root_url: str
+    discovery: str
+    discovered: int
+    attempted: int
+    fetched: int
+    kept: int
+    non_html: list[tuple[str, str]]
+    errors: list[tuple[str, str]]
+    root_error: bool
+    robots_denied: bool
+    limit_hit: str | None
+
+
+class _Crawl:
+    """Holds the mutable state for one crawl and drives the fetcher over the
+    frontier. One instance per call to `crawl`."""
+
+    def __init__(self, root_url: str, limits: CrawlLimits, fetcher: Fetcher) -> None:
+        if "://" not in root_url:
+            root_url = "https://" + root_url
+        self.limits = limits
+        self.fetcher = fetcher
+        normalized_root = _safe_normalize(root_url)
+        self.root_invalid = normalized_root is None
+        self.root_input = normalized_root if normalized_root is not None else root_url
+        self.root_url = self.root_input
+        self.primary_host = _host(self.root_input)
+        self.sibling_host: str | None = _sibling_host(self.primary_host)
+        self.nav_urls: frozenset[str] = frozenset()
+        self.pages: list[CrawledPage] = []
+        self.provisional_pages: list[CrawledPage] = []
+        self.frontier: list[tuple[int, int, int, str]] = []
+        self.enqueued: set[str] = set()
+        self.frontier_cap = max(_FRONTIER_MIN, _FRONTIER_PER_PAGE * limits.page_cap)
+        self.frontier_dropped = 0
+        self.final_seen: set[str] = set()
+        # Canonical identities already claimed by a kept page. A second URL that
+        # names the same in-scope canonical folds into the first.
+        self.identities: set[str] = set()
+        self.prefix_counts: dict[str, int] = {}
+        self.robots: dict[str, Protego] = {}
+        self.errors: list[tuple[str, str]] = []
+        self.non_html: list[tuple[str, str]] = []
+        self.discovered = 0
+        self.fetched = 0
+        self.discovery = "bfs"
+        self.robots_denied = False
+        self.root_error = False
+        self.limit_hit: str | None = None
+        self.sibling_probes = 0
+        self.sibling_confirmed = False
+        self.sibling_dropped = False
+
+    async def run(self) -> CrawlResult:
+        if self.root_invalid:
+            self.root_error = True
+            self.errors.append((self.root_input, "invalid root URL"))
+            return self._result()
+        root_outcome = await self.fetcher.fetch(self.root_input, allow_url=self._allow_robots)
+        if isinstance(root_outcome, FetchFailure):
+            if root_outcome.kind == "disallowed":
+                self.robots_denied = True
+            elif root_outcome.kind in ("deadline", "attempt_cap"):
+                self.limit_hit = root_outcome.kind
+            else:
+                self.root_error = True
+                self.errors.append((self.root_input, root_outcome.detail))
+            return self._result()
+
+        final = _normalize(root_outcome.url)
+        self.root_url = final
+        self.primary_host = _host(final)
+        self.sibling_host = _sibling_host(self.primary_host)
+        if 200 <= root_outcome.status < 300:
+            self.fetched += 1
+        if root_outcome.status >= 400:
+            self.root_error = True
+            self.errors.append((final, f"HTTP {root_outcome.status}"))
+            return self._result()
+        if "html" not in root_outcome.content_type.lower():
+            self.non_html.append((final, root_outcome.content_type))
+            return self._result()
+
+        root_page = self._build_page(final, root_outcome)
+        self.pages.append(root_page)
+        self.final_seen.add(final)
+        self.enqueued.add(final)
+        # The root claims its own URL as an identity, so a later page that
+        # canonicalizes to the root folds into it rather than duplicating it.
+        self.identities.add(final)
+        self.nav_urls = frozenset(
+            n for n in (_safe_normalize(link.url) for link in root_page.links if link.region == "nav") if n is not None
+        )
+
+        robots = await self._robots_for(_origin(final))
+        candidates = await self._gather_sitemap(robots, final)
+        if candidates:
+            self.discovery = "sitemap"
+            for url in candidates:
+                self._enqueue(url)
+        elif self.limit_hit is None:
+            # No usable sitemap and budget left, so fall back to the root's links.
+            for link in root_page.links:
+                self._enqueue(link.url)
+
+        await self._loop()
+        return self._result()
+
+    async def _allow_robots(self, url: str) -> bool:
+        robots = await self._robots_for(_origin(url))
+        can_fetch: bool = robots.can_fetch(url, USER_AGENT)
+        return can_fetch
+
+    async def _allow_scoped(self, url: str) -> bool:
+        # Scope gate before robots: never fetch a foreign host's robots or
+        # follow a redirect off the submitted site. The apex and its www sibling
+        # stay in scope, everything else is refused here.
+        if not self._in_scope(url):
+            return False
+        return await self._allow_robots(url)
+
+    async def _robots_for(self, origin: str) -> Protego:
+        cached = self.robots.get(origin)
+        if cached is not None:
+            return cached
+        outcome = await self.fetcher.fetch(urljoin(origin, "/robots.txt"), politeness=False, max_hops=1)
+        if isinstance(outcome, FetchedResponse) and outcome.status == 200:
+            parsed = Protego.parse(outcome.text)
+        else:
+            # A missing, errored, or non-200 robots means no restrictions.
+            parsed = Protego.parse("")
+        self.robots[origin] = parsed
+        return parsed
+
+    async def _gather_sitemap(self, robots: Protego, root_final: str) -> list[str]:
+        declared = [urljoin(root_final, str(s)) for s in robots.sitemaps]
+        if len(declared) > _DECLARED_SITEMAP_CAP:
+            # A hostile robots.txt can list thousands of Sitemap lines and drain
+            # the whole attempt budget before any BFS runs. Try only the first
+            # few and record that the rest were left alone.
+            self.errors.append(
+                (root_final, f"robots declared {len(declared)} sitemaps, only first {_DECLARED_SITEMAP_CAP} tried")
+            )
+            declared = declared[:_DECLARED_SITEMAP_CAP]
+        candidates = declared + [urljoin(root_final, "/sitemap.xml")]
+        tried: set[str] = set()
+        for sitemap_url in candidates:
+            if sitemap_url in tried:
+                continue
+            tried.add(sitemap_url)
+            if not self._in_scope(sitemap_url):
+                # A robots.txt on the submitted host can declare a Sitemap on
+                # any host. Fetching one off the submitted site leaks our
+                # address to an arbitrary host and reaches past the crawl's
+                # scope. The sitemaps protocol only honors a cross-host sitemap
+                # under cross-submission verification, which we do not do, so
+                # drop it and record the skip.
+                self.errors.append((sitemap_url, "out of scope sitemap skipped"))
+                continue
+            entries = await self._read_sitemap(sitemap_url, depth=0)
+            if self.limit_hit is not None:
+                # A sitemap fetch drained the shared budget, so stop discovery.
+                return []
+            selected = self._select_candidates(entries)
+            # A sitemap that yields only the root (or nothing) is no better than
+            # no sitemap, so keep looking and let BFS take over if none help.
+            if any(url != root_final for url in selected):
+                return selected
+        return []
+
+    async def _read_sitemap(self, sitemap_url: str, depth: int) -> list[tuple[str, str | None]]:
+        # Scope gate the sitemap fetch, same as a page. This stops a sitemap
+        # redirect from following a 301 off the submitted site, and an index's
+        # child loc from pulling a sitemap on another host into our request.
+        outcome = await self.fetcher.fetch(sitemap_url, allow_url=self._allow_scoped, body_cap=_SITEMAP_BODY_CAP)
+        if isinstance(outcome, FetchFailure):
+            if outcome.kind in ("deadline", "attempt_cap"):
+                # Sitemap work hit the shared deadline or attempt cap. Surface it
+                # as the terminal limit so the crawl reports a partial run rather
+                # than a clean success, and stop reading sitemaps.
+                self.limit_hit = outcome.kind
+                return []
+            if depth > 0:
+                # A child sitemap that fails records its error and the sweep
+                # rolls on. A failed top-level sitemap is not an error on its
+                # own, discovery just falls back to the next candidate.
+                self.errors.append((sitemap_url, f"sitemap unavailable: {outcome.detail}"))
+            return []
+        if outcome.status != 200:
+            if depth > 0:
+                self.errors.append((sitemap_url, f"sitemap unavailable: HTTP {outcome.status}"))
+            return []
+        content = outcome.content
+        if _looks_gzip(content):
+            # Inflate through the same bounded decoder the fetcher uses. A
+            # gzipped sitemap can inflate roughly a thousandfold, so decoding it
+            # unbounded would let a small .gz balloon into tens of gigabytes.
+            try:
+                decoded = bounded_inflate(content, _SITEMAP_BODY_CAP)
+            except zlib.error as exc:
+                if depth > 0:
+                    self.errors.append((sitemap_url, f"gzip error: {exc}"))
+                return []
+            if decoded is None:
+                if depth > 0:
+                    self.errors.append((sitemap_url, f"gzip over {_SITEMAP_BODY_CAP} bytes"))
+                return []
+            content = decoded
+        try:
+            tree = ElementTree.fromstring(content)
+        except ElementTree.ParseError as exc:
+            if depth > 0:
+                self.errors.append((sitemap_url, f"sitemap parse error: {exc}"))
+            return []
+        if tree.tag == f"{_SITEMAP_NS}sitemapindex" and depth == 0:
+            child_locs = [
+                loc.text.strip()
+                for loc in tree.findall(f"{_SITEMAP_NS}sitemap/{_SITEMAP_NS}loc")
+                if loc.text
+            ]
+            entries: list[tuple[str, str | None]] = []
+            bound = 5 * self.limits.page_cap
+            for child in child_locs[:_SITEMAP_CHILD_CAP]:
+                entries.extend(await self._read_sitemap(child, depth=1))
+                if self.limit_hit is not None:
+                    # A child drained the budget, so stop sweeping the rest.
+                    break
+                if len(entries) > bound:
+                    # Keep the accumulation near the same 5x cut the selection
+                    # applies, so an index of huge children cannot pile URLs in
+                    # memory before the cut runs.
+                    entries = _bound_entries(entries, bound)
+            return entries
+        return _urlset_entries(tree)
+
+    def _select_candidates(self, entries: list[tuple[str, str | None]]) -> list[str]:
+        # Normalize, keep in-scope URLs that pass the hard-drop filter, collapse
+        # duplicates to their most recent lastmod, and preselect by depth then
+        # recency then URL up to 5x the page cap, so a giant sitemap cannot seed
+        # an unbounded frontier. Lastmod steers only this bounded cut, never the
+        # frontier order.
+        best: dict[str, datetime | None] = {}
+        for loc, lastmod in entries:
+            normalized = _safe_normalize(loc)
+            if normalized is None or not self._in_scope(normalized) or _hard_dropped(normalized):
+                continue
+            parsed = _parse_lastmod(lastmod)
+            if normalized not in best or _more_recent(parsed, best[normalized]):
+                best[normalized] = parsed
+        scored = sorted((_path_depth(url), _recency_rank(dt), url) for url, dt in best.items())
+        return [url for _, _, url in scored[: 5 * self.limits.page_cap]]
+
+    def _in_scope(self, url: str) -> bool:
+        host = _host(url)
+        return host == self.primary_host or host == self.sibling_host
+
+    def _enqueue(self, url: str) -> None:
+        normalized = _safe_normalize(url)
+        if normalized is None or normalized in self.enqueued or not self._in_scope(normalized) or _hard_dropped(normalized):
+            return
+        if len(self.enqueued) >= self.frontier_cap:
+            # The frontier is full. Drop this candidate and count it so one page
+            # cannot inject links without bound. Priority order still governs
+            # what gets processed, only the tail past the cap is lost.
+            self.frontier_dropped += 1
+            return
+        self.enqueued.add(normalized)
+        self.discovered += 1
+        rank, is_nav = frontier_prior(normalized, self.nav_urls)
+        heapq.heappush(self.frontier, (rank, 0 if is_nav else 1, _path_depth(normalized), normalized))
+
+    async def _loop(self) -> None:
+        while self.frontier and len(self.pages) < self.limits.page_cap:
+            _, _, _, url = heapq.heappop(self.frontier)
+            if url in self.final_seen:
+                continue
+            is_sibling = _host(url) == self.sibling_host and not self.sibling_confirmed
+            if is_sibling and self.sibling_dropped:
+                continue
+            prefix = _first_segment(url)
+            if self.prefix_counts.get(prefix, 0) >= PREFIX_DEQUEUE_CAP:
+                continue
+            # Count the pop once the candidate is eligible. There is no refund
+            # later, so a flooded prefix cannot buy extra slots through pages
+            # that collapse or fail.
+            self.prefix_counts[prefix] = self.prefix_counts.get(prefix, 0) + 1
+            if is_sibling:
+                await self._probe_sibling(url)
+            else:
+                await self._crawl_primary(url)
+
+    async def _crawl_primary(self, url: str) -> None:
+        outcome = await self._raw_fetch(url)
+        if isinstance(outcome, str):
+            if outcome in ("deadline", "attempt_cap"):
+                self.limit_hit = outcome
+                self.frontier.clear()
+            return
+        if outcome is None:
+            return
+        page = self._keep(outcome)
+        if page is None:
+            return
+        self.pages.append(page)
+        if self.discovery == "bfs":
+            for link in page.links:
+                self._enqueue(link.url)
+
+    async def _probe_sibling(self, url: str) -> None:
+        outcome = await self._raw_fetch(url)
+        if isinstance(outcome, str):
+            if outcome in ("deadline", "attempt_cap"):
+                self.limit_hit = outcome
+                self.frontier.clear()
+            # A probe denied by robots made no page request, so it costs no probe
+            # budget: return before counting it.
+            return
+        self.sibling_probes += 1
+        confirmed = False
+        page: CrawledPage | None = None
+        if outcome is not None:
+            final = _normalize(outcome.url)
+            # A redirect that lands back on the primary host proves the sibling
+            # is the same site.
+            confirmed = _host(final) == self.primary_host
+            page = self._keep(outcome)
+            if not confirmed and page is not None:
+                canonical = self._canonical_of(page, final)
+                confirmed = canonical is not None and _host(canonical) == self.primary_host
+        if confirmed:
+            self.sibling_confirmed = True
+            self._commit_confirmed(page)
+        else:
+            if page is not None:
+                self.provisional_pages.append(page)
+            if self.sibling_probes >= _SIBLING_PROBE_BUDGET:
+                self._give_up_siblings()
+
+    def _commit_confirmed(self, page: CrawledPage | None) -> None:
+        # Fold the confirmed sibling in through one commit that respects the cap, in frontier
+        # order: the provisionals held earlier first, then the page that
+        # confirmed the pair. Never append past the cap, or a crawl could keep
+        # page_cap + 1 pages.
+        pending = list(self.provisional_pages)
+        self.provisional_pages = []
+        if page is not None:
+            pending.append(page)
+        for candidate in pending:
+            if len(self.pages) >= self.limits.page_cap:
+                break
+            self.pages.append(candidate)
+
+    def _give_up_siblings(self) -> None:
+        # The probe budget ran out with no confirmation, so the sibling is a
+        # different site. Drop everything held for it and record one line.
+        self.sibling_dropped = True
+        self.provisional_pages = []
+        assert self.sibling_host is not None  # only reached after probing a sibling
+        self.errors.append((self.sibling_host, "sibling equivalence unconfirmed, dropped"))
+
+    async def _raw_fetch(self, url: str) -> FetchedResponse | str | None:
+        outcome = await self.fetcher.fetch(url, allow_url=self._allow_scoped)
+        if isinstance(outcome, FetchFailure):
+            if outcome.kind in ("deadline", "attempt_cap"):
+                return outcome.kind
+            if outcome.kind == "disallowed":
+                if not self._in_scope(outcome.url):
+                    # In scope at enqueue time but redirected to a foreign host,
+                    # so the scope gate refused the hop. Record the drop.
+                    self.errors.append((outcome.url, "redirected out of scope"))
+                # Robots or scope gated this URL, which is expected, not a failure.
+                return "disallowed"
+            self.errors.append((url, outcome.detail))
+            return None
+        if 200 <= outcome.status < 300:
+            self.fetched += 1
+        return outcome
+
+    def _keep(self, response: FetchedResponse) -> CrawledPage | None:
+        final = _normalize(response.url)
+        if response.status >= 400:
+            self.errors.append((final, f"HTTP {response.status}"))
+            return None
+        if "html" not in response.content_type.lower():
+            self.non_html.append((final, response.content_type))
+            return None
+        if not self._in_scope(final):
+            # Backstop for a redirect that slips the scope gate: never keep a
+            # page off the submitted site, and never expand its links.
+            self.errors.append((final, "redirected out of scope"))
+            return None
+        if final in self.final_seen:
+            return None
+        page = self._build_page(final, response)
+        identity = self._identity(page, final)
+        if identity in self.identities:
+            # Same content already kept under another URL, whether or not that
+            # canonical target was itself fetched.
+            return None
+        self.final_seen.add(final)
+        self.identities.add(identity)
+        return page
+
+    def _build_page(self, url: str, response: FetchedResponse) -> CrawledPage:
+        return CrawledPage(
+            extract=extract_page(url, response.text),
+            content_type=response.content_type,
+            etag=response.etag,
+            last_modified=response.last_modified,
+            redirect_chain=response.redirect_chain,
+            links=extract_links(url, response.text),
+        )
+
+    def _identity(self, page: CrawledPage, final: str) -> str:
+        # Two URLs that name the same in-scope canonical are one page. Fall back
+        # to the URL itself when there is no usable in-scope canonical.
+        canonical = self._canonical_of(page, final)
+        if canonical is not None and self._in_scope(canonical):
+            return canonical
+        return final
+
+    def _canonical_of(self, page: CrawledPage, base: str) -> str | None:
+        raw = page.extract.canonical
+        if not raw:
+            return None
+        return _safe_normalize(urljoin(base, raw))
+
+    def _result(self) -> CrawlResult:
+        if self.frontier_dropped:
+            self.errors.append(
+                (self.root_url, f"frontier candidate cap reached, {self.frontier_dropped} links dropped")
+            )
+        if self.limit_hit is None and len(self.pages) >= self.limits.page_cap:
+            self.limit_hit = "page_cap"
+        return CrawlResult(
+            pages=self.pages,
+            root_url=self.root_url,
+            discovery=self.discovery,
+            discovered=self.discovered,
+            attempted=self.fetcher.attempts,
+            fetched=self.fetched,
+            kept=len(self.pages),
+            non_html=self.non_html,
+            errors=self.errors,
+            root_error=self.root_error,
+            robots_denied=self.robots_denied,
+            limit_hit=self.limit_hit,
+        )
+
+
+def _urlset_entries(tree: ElementTree.Element) -> list[tuple[str, str | None]]:
+    entries: list[tuple[str, str | None]] = []
+    for url_el in tree.findall(f"{_SITEMAP_NS}url"):
+        loc_el = url_el.find(f"{_SITEMAP_NS}loc")
+        if loc_el is None or not loc_el.text:
+            continue
+        lastmod_el = url_el.find(f"{_SITEMAP_NS}lastmod")
+        lastmod = lastmod_el.text.strip() if lastmod_el is not None and lastmod_el.text else None
+        entries.append((loc_el.text.strip(), lastmod))
+    return entries
+
+
+async def crawl(root_url: str, limits: CrawlLimits, *, fetcher: Fetcher | None = None) -> CrawlResult:
+    """Discover and fetch a site into a `CrawlResult`. Robots first, sitemap
+    if it yields in-scope URLs, BFS otherwise, all over one deterministic
+    frontier under the caps in `limits`.
+
+    One fetcher drives the whole crawl. Sitemap fetches pass a larger body cap
+    scoped to that one request, so a big sitemap is never truncated, while
+    sharing the deadline, attempt budget, and politeness with every other fetch.
+    """
+    owns_fetcher = fetcher is None
+    if fetcher is None:
+        fetcher = Fetcher(limits)
+    try:
+        return await _Crawl(root_url, limits, fetcher).run()
+    finally:
+        if owns_fetcher:
+            await fetcher.aclose()

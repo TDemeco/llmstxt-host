@@ -17,8 +17,8 @@ from llmstxt_core.fetch import (
     FetchedResponse,
     Fetcher,
     FetchFailure,
-    _bounded_inflate,
     _decode_body,
+    bounded_inflate,
     address_allowed,
 )
 from loopback import LoopbackServer, Route
@@ -526,14 +526,14 @@ def test_raw_deflate_followed_by_gzip_returns_only_deflate():
     # not a second member, so only the deflate bytes come back.
     obj = zlib.compressobj(wbits=-15)
     body = obj.compress(b"12345") + obj.flush() + gzip.compress(b"")
-    assert _bounded_inflate(body, cap=5) == b"12345"
+    assert bounded_inflate(body, cap=5) == b"12345"
 
 
 def test_gzip_member_count_cap_keeps_first_members():
     # Many gzip members glued end to end. Past the count cap the rest is trailing
     # junk we stop reading, so a body of 65 members decodes to the first 64.
     body = b"".join(gzip.compress(b"ab") for _ in range(65))
-    assert _bounded_inflate(body, cap=1_000_000) == b"ab" * 64
+    assert bounded_inflate(body, cap=1_000_000) == b"ab" * 64
 
 
 async def test_trailing_bytes_with_gzip_magic_after_stream_are_ignored():
@@ -912,15 +912,16 @@ async def test_politeness_wait_past_deadline_fails_without_sleeping():
 # --- IPv6 wire path: real socket, bracketed Host header ---
 
 def _can_bind_ipv6_loopback() -> bool:
-    sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    # Runs at collection time, so it must never raise. WSL2 and some CI images
+    # cannot assign ::1 (errno 99), and a locked sandbox can deny the AF_INET6
+    # socket outright. Both cases skip the test rather than abort collection, so
+    # the create and bind pair sits fully inside the guard.
     try:
-        sock.bind(("::1", 0))
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+            sock.bind(("::1", 0))
         return True
     except OSError:
-        # WSL2 and some CI images cannot assign ::1 (errno 99). Skip there.
         return False
-    finally:
-        sock.close()
 
 
 @pytest.mark.skipif(not _can_bind_ipv6_loopback(), reason="cannot bind ::1 on this host")
