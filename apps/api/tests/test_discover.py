@@ -1,0 +1,980 @@
+import gzip
+import time
+
+import httpx
+import pytest
+
+from llmstxt_core.discover import (
+    _normalize,
+    _parse_lastmod,
+    _recency_rank,
+    _sibling_host,
+    crawl,
+)
+from llmstxt_core.fetch import CrawlLimits, Fetcher
+
+HTML = "<html><head><title>{t}</title></head><body><p>hello world content here</p>{links}</body></html>"
+
+_Route = httpx.Response | list[httpx.Response] | Exception
+
+
+def _html(title: str = "T", links: str = "") -> httpx.Response:
+    return httpx.Response(200, text=HTML.format(t=title, links=links), headers={"content-type": "text/html"})
+
+
+def sitemap(*locs: str) -> str:
+    body = "".join(f"<url><loc>{u}</loc></url>" for u in locs)
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        f"{body}</urlset>"
+    )
+
+
+def sitemap_lastmod(entries: list[tuple[str, str]]) -> str:
+    body = "".join(f"<url><loc>{u}</loc><lastmod>{m}</lastmod></url>" for u, m in entries)
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        f"{body}</urlset>"
+    )
+
+
+def _streamed(response: httpx.Response) -> httpx.Response:
+    # The real fetcher reads the body with aiter_raw over a live stream. A
+    # MockTransport response built from text= or content= arrives with its body
+    # already materialized, which aiter_raw refuses, so hand back a fresh
+    # single chunk stream carrying the same bytes and headers each call.
+    body = response.content
+
+    async def chunks():
+        yield body
+
+    return httpx.Response(response.status_code, headers=response.headers, content=chunks())
+
+
+def routed_fetcher(routes: dict[str, _Route], limits: CrawlLimits) -> Fetcher:
+    # Route on the Host header plus path: the pinning path swaps the URL host
+    # to an IP, so the original host only lives in the Host header. Every
+    # requested "host+path" key lands on fetcher.calls so a test can assert a
+    # URL was never fetched or fetched exactly N times. An Exception route
+    # value is raised to stand in for a transport error.
+    counters: dict[str, int] = {}
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        key = request.headers["host"].split(":")[0] + request.url.path
+        calls.append(key)
+        entry = routes.get(key)
+        if entry is None:
+            return _streamed(httpx.Response(404))
+        if isinstance(entry, Exception):
+            raise entry
+        if isinstance(entry, list):
+            i = min(counters.get(key, 0), len(entry) - 1)
+            counters[key] = i + 1
+            return _streamed(entry[i])
+        return _streamed(entry)
+
+    async def resolver(host: str, port: int) -> list[str]:
+        return ["93.184.216.34"]
+
+    fetcher = Fetcher(limits, resolver=resolver, address_policy=lambda ip: True, transport=httpx.MockTransport(handler))
+    fetcher.calls = calls  # test seam: requested host+path keys, in order
+    return fetcher
+
+
+async def run(routes, root="https://site.test/", limits=None):
+    limits = limits or CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    try:
+        return await crawl(root, limits, fetcher=fetcher)
+    finally:
+        await fetcher.aclose()
+
+
+# --- normalization (the frontier and the nav set share this exact function) ---
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("http://Example.COM/Path", "http://example.com/Path"),          # host lowercased, path case kept
+        ("https://example.com:443/a", "https://example.com/a"),          # default https port dropped
+        ("http://example.com:80/a", "http://example.com/a"),             # default http port dropped
+        ("https://example.com:8443/a", "https://example.com:8443/a"),    # non-default port kept
+        ("https://example.com/a#frag", "https://example.com/a"),         # fragment dropped
+        ("https://example.com/a?utm_source=x&id=7", "https://example.com/a?id=7"),  # tracking param dropped
+        ("https://example.com", "https://example.com/"),                 # empty path becomes /
+        ("http://93.184.216.34/a", "http://93.184.216.34/a"),            # IPv4 literal untouched
+        (
+            "http://[2606:2800:220:1:248:1893:25c8:1946]/a",
+            "http://[2606:2800:220:1:248:1893:25c8:1946]/a",
+        ),  # IPv6 literal re-bracketed after hostname strips brackets
+        (
+            "http://[2606:2800:220:1:248:1893:25c8:1946]:8080/a",
+            "http://[2606:2800:220:1:248:1893:25c8:1946]:8080/a",
+        ),
+    ],
+)
+def test_normalize_canonicalizes_url(raw, expected):
+    assert _normalize(raw) == expected
+
+
+# --- ported PoC scenarios ---
+
+async def test_sitemap_first():
+    routes = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(200, text=sitemap("https://site.test/a", "https://site.test/b")),
+        "site.test/a": _html(),
+        "site.test/b": _html(),
+    }
+    result = await run(routes)
+    assert result.discovery == "sitemap"
+    assert {p.url for p in result.pages} == {"https://site.test/", "https://site.test/a", "https://site.test/b"}
+
+
+async def test_robots_denied_root_never_requested():
+    routes = {
+        "site.test/robots.txt": httpx.Response(200, text="User-agent: *\nDisallow: /"),
+        "site.test/": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert result.robots_denied
+    assert "site.test/" not in fetcher.calls  # root never fetched under a full disallow
+
+
+async def test_redirect_collapse_by_final_url():
+    routes = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(
+            200, text=sitemap("https://site.test/page", "https://site.test/page/")
+        ),
+        "site.test/page": httpx.Response(301, headers={"location": "https://site.test/page/"}),
+        "site.test/page/": _html(),
+    }
+    result = await run(routes)
+    assert [p.url for p in result.pages].count("https://site.test/page/") == 1
+
+
+async def test_per_url_robots_gate_never_fetches_disallowed():
+    routes = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(200, text="User-agent: *\nDisallow: /private"),
+        "site.test/sitemap.xml": httpx.Response(
+            200, text=sitemap("https://site.test/a", "https://site.test/private")
+        ),
+        "site.test/a": _html(),
+        "site.test/private": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    kept = {p.url for p in result.pages}
+    assert "https://site.test/private" not in kept
+    assert "https://site.test/a" in kept
+    assert "site.test/private" not in fetcher.calls  # gated before any fetch
+
+
+async def test_root_500_is_a_root_error():
+    # A 4xx/5xx status on the root is a root error (nothing to crawl). The same
+    # status on a discovered page is only that page's error.
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/": httpx.Response(500),
+    }
+    result = await run(routes)
+    assert result.root_error
+    assert not result.pages
+
+
+async def test_connect_error_root_is_a_root_error():
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/": httpx.ConnectError("connection refused"),
+    }
+    result = await run(routes)
+    assert result.root_error
+    assert not result.pages
+
+
+async def test_page_error_does_not_kill_crawl():
+    routes = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(200, text=sitemap("https://site.test/a", "https://site.test/bad")),
+        "site.test/a": _html(),
+        "site.test/bad": httpx.Response(503),
+    }
+    result = await run(routes)
+    assert "https://site.test/a" in {p.url for p in result.pages}
+    assert any("bad" in url for url, _ in result.errors)
+    assert not result.root_error
+
+
+async def test_connect_error_on_page_is_recorded_not_fatal():
+    routes = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(200, text=sitemap("https://site.test/a", "https://site.test/bad")),
+        "site.test/a": _html(),
+        "site.test/bad": httpx.ConnectError("boom"),
+    }
+    result = await run(routes)
+    assert "https://site.test/a" in {p.url for p in result.pages}
+    assert any("bad" in url for url, _ in result.errors)
+    assert not result.root_error
+
+
+# --- frontier: hard drops, determinism, nav priority, prefix cap ---
+
+async def test_frontier_hard_drops_never_fetch_pagination_or_tags():
+    # Pagination and archive URLs are refused at the frontier, before any
+    # fetch, so they cost no cap slot, and a real docs page still gets fetched.
+    links = '<a href="/blog?page=2">p</a><a href="/tag/x">t</a><a href="/docs/ok">d</a>'
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": _html(links=links),
+        "site.test/docs/ok": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert "https://site.test/docs/ok" in {p.url for p in result.pages}
+    assert "site.test/blog" not in fetcher.calls  # ?page= hard-dropped before the fetch
+    assert "site.test/tag/x" not in fetcher.calls
+
+
+async def test_frontier_determinism_pins_url_tiebreak():
+    # Equal priority candidates enter in forward order in one run and reversed
+    # order in the other, and both must produce the exact same kept list, which
+    # pins the normalized URL tie-break (FIFO order alone would pass either).
+    def routes_with(order: list[int]) -> dict[str, httpx.Response]:
+        links = "".join(f'<a href="/p{i}">p{i}</a>' for i in order)
+        routes = {
+            "site.test/robots.txt": httpx.Response(404),
+            "site.test/sitemap.xml": httpx.Response(404),
+            "site.test/": _html(links=links),
+        }
+        for i in range(10):
+            routes[f"site.test/p{i}"] = _html(title=f"p{i}")
+        return routes
+
+    limits = CrawlLimits(politeness_delay=0, page_cap=5)
+    first = await run(routes_with(list(range(10))), limits=limits)
+    second = await run(routes_with(list(reversed(range(10)))), limits=limits)
+    expected = ["https://site.test/"] + [f"https://site.test/p{i}" for i in range(4)]
+    assert [p.url for p in first.pages] == expected
+    assert [p.url for p in second.pages] == expected
+    assert first.discovery == "bfs"
+
+
+async def test_nav_link_outranks_content_at_equal_bucket_and_depth():
+    # A link tagged as nav and a content link at the same depth and bucket: the
+    # nav one takes the single remaining slot, even though its URL sorts later.
+    links = '<main><a href="/content-one">c</a></main><nav><a href="/nav-two">n</a></nav>'
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": _html(links=links),
+        "site.test/content-one": _html(),
+        "site.test/nav-two": _html(),
+    }
+    result = await run(routes, limits=CrawlLimits(politeness_delay=0, page_cap=2))
+    kept = {p.url for p in result.pages}
+    assert "https://site.test/nav-two" in kept
+    assert "https://site.test/content-one" not in kept
+
+
+async def test_per_prefix_cap_under_pagination_flood():
+    # 40 /blog/ children plus 3 /docs/ children, and the dequeue cap for each prefix
+    # stops /blog/ at exactly 20 fetched, so it cannot starve /docs/.
+    blog = "".join(f'<a href="/blog/{i}">b{i}</a>' for i in range(40))
+    docs = "".join(f'<a href="/docs/{i}">d{i}</a>' for i in range(3))
+    routes = {"site.test/robots.txt": httpx.Response(404), "site.test/sitemap.xml": httpx.Response(404),
+              "site.test/": _html(links=blog + docs)}
+    for i in range(40):
+        routes[f"site.test/blog/{i}"] = _html()
+    for i in range(3):
+        routes[f"site.test/docs/{i}"] = _html()
+    limits = CrawlLimits(politeness_delay=0, page_cap=100)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert sum(1 for c in fetcher.calls if c.startswith("site.test/blog/")) == 20
+    kept = {p.url for p in result.pages}
+    assert all(f"https://site.test/docs/{i}" in kept for i in range(3))
+
+
+# --- sitemap index sweep ---
+
+async def test_bounded_index_sweep_caps_children_and_prefers_recent():
+    # 25 child sitemaps but only the first 20 are swept. The 20 swept children
+    # carry 40 same-depth pages: p00-p19 old, p20-p39 recent. Preselection
+    # keeps the 20 most recent, so the frontier (which orders by depth then
+    # URL, never lastmod) picks from those. A page low in URL order but old loses its slot.
+    children = "".join(f"<sitemap><loc>https://site.test/sm-{i}.xml</loc></sitemap>" for i in range(25))
+    index = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        f"{children}</sitemapindex>"
+    )
+    routes: dict[str, _Route] = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(200, text=index),
+    }
+    for i in range(20):
+        entries = []
+        for j in (2 * i, 2 * i + 1):
+            loc = f"https://site.test/s/p{j:02d}"
+            entries.append((loc, "2020-01-01" if j < 20 else "2026-06-01"))
+            routes[f"site.test/s/p{j:02d}"] = _html()
+        routes[f"site.test/sm-{i}.xml"] = httpx.Response(200, text=sitemap_lastmod(entries))
+    for i in range(20, 25):
+        routes[f"site.test/sm-{i}.xml"] = httpx.Response(200, text=sitemap(f"https://site.test/over-{i}"))
+        routes[f"site.test/over-{i}"] = _html()
+    # attempt_cap pinned high so the sweep of twenty children is not cut off by the
+    # default 3x page_cap budget (page_cap here is deliberately tiny).
+    limits = CrawlLimits(politeness_delay=0, page_cap=4, attempt_cap=100)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert sum(1 for c in fetcher.calls if c.startswith("site.test/sm-")) == 20  # child cap
+    assert not any(c.startswith("site.test/over-") for c in fetcher.calls)  # past the cap, never swept
+    kept = {p.url for p in result.pages}
+    assert "https://site.test/s/p20" in kept   # recent, survives preselection
+    assert "https://site.test/s/p00" not in kept  # lowest URL but old, dropped in preselection
+
+
+# --- provisional sibling admission ---
+
+async def test_provisional_sibling_admission_www_sitemap_on_apex():
+    routes = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(200, text=sitemap("https://www.site.test/a")),
+        "www.site.test/robots.txt": httpx.Response(404),
+        "www.site.test/a": httpx.Response(301, headers={"location": "https://site.test/a"}),
+        "site.test/a": _html(),
+    }
+    result = await run(routes)
+    # The www URL redirects into the apex, confirming equivalence, so /a is kept.
+    assert "https://site.test/a" in {p.url for p in result.pages}
+
+
+async def test_provisional_sibling_admission_apex_sitemap_on_www():
+    # The other direction: submit www, sitemap lists apex URLs, and an apex page
+    # that redirects into www confirms the pair.
+    routes = {
+        "www.site.test/": _html(),
+        "www.site.test/robots.txt": httpx.Response(404),
+        "www.site.test/sitemap.xml": httpx.Response(200, text=sitemap("https://site.test/a")),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/a": httpx.Response(301, headers={"location": "https://www.site.test/a"}),
+        "www.site.test/a": _html(),
+    }
+    result = await run(routes, root="https://www.site.test/")
+    assert "https://www.site.test/a" in {p.url for p in result.pages}
+
+
+async def test_sibling_confirmed_by_cross_host_canonical():
+    canonical = '<link rel="canonical" href="https://site.test/a"/>'
+    body = f'<html><head>{canonical}<title>T</title></head><body><p>hello world content ok</p></body></html>'
+    routes = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(200, text=sitemap("https://www.site.test/a")),
+        "www.site.test/robots.txt": httpx.Response(404),
+        "www.site.test/a": httpx.Response(200, text=body, headers={"content-type": "text/html"}),
+    }
+    result = await run(routes)
+    # A cross-host canonical to the apex confirms the pair, so no sibling drop.
+    assert not any("sibling" in detail.lower() for _, detail in result.errors)
+    assert any(p.url.endswith("/a") for p in result.pages)
+
+
+async def test_unconfirmed_sibling_dropped_and_recorded():
+    routes = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(
+            200, text=sitemap(*[f"https://www.site.test/{i}" for i in range(5)])
+        ),
+        "www.site.test/robots.txt": httpx.Response(404),
+    }
+    for i in range(5):
+        routes[f"www.site.test/{i}"] = _html()  # 200, never redirects or canonicals to apex
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert all(not p.url.startswith("https://www.site.test/") for p in result.pages)
+    assert any("sibling" in detail.lower() for _, detail in result.errors)
+    probes = [c for c in fetcher.calls if c.startswith("www.site.test/") and not c.endswith("robots.txt")]
+    assert len(probes) == 3  # the probe budget, so probes 4 and 5 are never fetched
+    assert "www.site.test/3" not in fetcher.calls and "www.site.test/4" not in fetcher.calls
+
+
+async def test_sibling_eviction_refunds_slots_for_primary_pages():
+    # Submit www, and the apex siblings sort ahead of the www primaries and get
+    # probed first. None confirm, so they are evicted and the provisional slots
+    # they held never block the primaries that follow.
+    apex = [f"https://site.test/{i}" for i in range(3)]          # siblings, sort first
+    primary = [f"https://www.site.test/p{i}" for i in range(5)]
+    routes: dict[str, _Route] = {
+        "www.site.test/": _html(),
+        "www.site.test/robots.txt": httpx.Response(404),
+        "www.site.test/sitemap.xml": httpx.Response(200, text=sitemap(*apex, *primary)),
+        "site.test/robots.txt": httpx.Response(404),
+    }
+    for i in range(3):
+        routes[f"site.test/{i}"] = _html()  # 200, never confirms equivalence
+    for i in range(5):
+        routes[f"www.site.test/p{i}"] = _html()
+    # attempt_cap pinned high so sibling probes plus primaries are not cut off
+    # by the default 3x page_cap budget (page_cap here is deliberately tiny).
+    result = await run(routes, root="https://www.site.test/",
+                       limits=CrawlLimits(politeness_delay=0, page_cap=4, attempt_cap=100))
+    kept = {p.url for p in result.pages}
+    assert all(not u.startswith("https://site.test/") for u in kept)
+    assert sum(u.startswith("https://www.site.test/p") for u in kept) == 3  # root + 3 fills cap 4
+
+
+async def test_canonical_collapse_refunds_cap_slot():
+    # Bind the cap at 3 (root plus two pages). /x and /y both canonicalize to
+    # /x, so /y collapses and its slot must go to /z, a distinct later page that
+    # can only be kept if the collapse refunded the slot rather than spending it.
+    canonical = '<link rel="canonical" href="https://site.test/x"/>'
+    dup = f"<html><head>{canonical}<title>T</title></head><body><p>hi there ok</p></body></html>"
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/": _html(),
+        "site.test/sitemap.xml": httpx.Response(
+            200, text=sitemap("https://site.test/x", "https://site.test/y", "https://site.test/z")
+        ),
+        "site.test/x": httpx.Response(200, text=dup, headers={"content-type": "text/html"}),
+        "site.test/y": httpx.Response(200, text=dup, headers={"content-type": "text/html"}),
+        "site.test/z": _html(),
+    }
+    result = await run(routes, limits=CrawlLimits(politeness_delay=0, page_cap=3))
+    urls = [p.url for p in result.pages]
+    assert urls.count("https://site.test/x") == 1
+    assert "https://site.test/y" not in urls
+    assert "https://site.test/z" in urls  # /y collapsing refunded the slot /z fills
+    assert len(urls) == 3
+
+
+async def test_canonical_collapse_to_unfetched_target():
+    # /a and /b both canonicalize to /z, which is never fetched (not in the
+    # sitemap). They are the same content under two URLs, so only the first
+    # survives even though the canonical target was never seen on its own.
+    canonical = '<link rel="canonical" href="https://site.test/z"/>'
+    dup = f"<html><head>{canonical}<title>T</title></head><body><p>hi there ok</p></body></html>"
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/": _html(),
+        "site.test/sitemap.xml": httpx.Response(200, text=sitemap("https://site.test/a", "https://site.test/b")),
+        "site.test/a": httpx.Response(200, text=dup, headers={"content-type": "text/html"}),
+        "site.test/b": httpx.Response(200, text=dup, headers={"content-type": "text/html"}),
+    }
+    result = await run(routes)
+    urls = [p.url for p in result.pages]
+    assert (urls.count("https://site.test/a") + urls.count("https://site.test/b")) == 1
+
+
+# --- caps and terminations ---
+
+async def test_bfs_page_cap_fills_exactly():
+    # A BFS site with more pages than the cap fills exactly page_cap and
+    # reports page_cap as the limit hit (routine success, not degradation).
+    links = "".join(f'<a href="/p{i}">p{i}</a>' for i in range(30))
+    routes = {"site.test/robots.txt": httpx.Response(404), "site.test/sitemap.xml": httpx.Response(404),
+              "site.test/": _html(links=links)}
+    for i in range(30):
+        routes[f"site.test/p{i}"] = _html()
+    result = await run(routes, limits=CrawlLimits(politeness_delay=0, page_cap=10))
+    assert len(result.pages) == 10
+    assert result.limit_hit == "page_cap"
+
+
+async def test_attempt_cap_truncates_with_partial_flag():
+    links = "".join(f'<a href="/p{i}">p{i}</a>' for i in range(30))
+    routes = {"site.test/robots.txt": httpx.Response(404), "site.test/sitemap.xml": httpx.Response(404)}
+    routes["site.test/"] = _html(links=links)
+    for i in range(30):
+        routes[f"site.test/p{i}"] = _html()
+    result = await run(routes, limits=CrawlLimits(politeness_delay=0, page_cap=100, attempt_cap=5))
+    assert result.limit_hit == "attempt_cap"
+    # Degraded but partial: the root plus the pages fetched before the cap fired,
+    # not a clean full crawl and not an empty failure.
+    assert 1 < len(result.pages) < 30
+    assert not result.root_error
+    assert result.kept == len(result.pages)
+
+
+async def test_attempt_cap_during_sitemap_is_not_a_clean_success():
+    # The attempt budget runs out on the sitemap fetch itself. That terminal
+    # outcome must surface as limit_hit, not be swallowed into a root only crawl
+    # that looks like a clean success.
+    routes = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(200, text=sitemap("https://site.test/a")),
+        "site.test/a": _html(),
+    }
+    result = await run(routes, limits=CrawlLimits(politeness_delay=0, page_cap=10, attempt_cap=2))
+    assert result.limit_hit == "attempt_cap"
+    assert {p.url for p in result.pages} == {"https://site.test/"}
+    assert not result.root_error
+
+
+async def test_deadline_killing_root_is_not_a_root_error():
+    # A deadline that fires on the root fetch is a budget outcome, not an
+    # unreachable root error: root_error stays false, limit_hit is "deadline",
+    # zero pages kept. The offline layer maps that to timeout_budget.
+    routes = {"site.test/robots.txt": httpx.Response(404), "site.test/sitemap.xml": httpx.Response(404), "site.test/": _html()}
+    result = await run(routes, limits=CrawlLimits(politeness_delay=0, crawl_deadline=0))
+    assert result.limit_hit == "deadline"
+    assert not result.root_error
+    assert not result.pages
+
+
+async def test_non_html_root_recorded_not_parsed():
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": httpx.Response(200, text="{}", headers={"content-type": "application/json"}),
+    }
+    result = await run(routes)
+    assert not result.pages
+    assert ("https://site.test/", "application/json") in result.non_html
+
+
+async def test_root_page_present_in_sitemap_mode():
+    routes = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(200, text=sitemap("https://site.test/a")),
+        "site.test/a": _html(),
+    }
+    result = await run(routes)
+    assert "https://site.test/" in {p.url for p in result.pages}
+    assert result.root_url == "https://site.test/"
+    assert result.pages[0].url == "https://site.test/"  # the served root leads the inventory
+
+
+# --- sitemaps are the primary URL source, so they must survive intact ---
+
+async def test_large_sitemap_is_not_truncated_by_the_page_body_cap():
+    # The page body cap is tiny here, but a sitemap listing more URLs than fit
+    # in that cap must still parse whole, because each sitemap fetch passes a
+    # larger cap for its own request set to the sitemap protocol's bound. If the page
+    # cap governed sitemap fetches, the XML would truncate mid-element and every
+    # URL past the cut would silently vanish.
+    locs = [f"https://site.test/p{i:03d}" for i in range(60)]
+    routes: dict[str, _Route] = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(200, text=sitemap(*locs)),
+    }
+    for loc in locs:
+        routes[loc.replace("https://", "")] = _html()
+    limits = CrawlLimits(politeness_delay=0, page_cap=100, body_cap=2000)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert result.discovery == "sitemap"
+    kept = {p.url for p in result.pages}
+    for loc in locs:
+        assert loc in kept  # nothing dropped past the page body cap
+
+
+async def test_gzipped_sitemap_is_gunzipped_before_parse():
+    # A sitemap.xml.gz declared in robots arrives as raw gzip bytes under an
+    # identity content-encoding, so discovery inflates it itself before parsing.
+    body = sitemap("https://site.test/a", "https://site.test/b").encode()
+    routes = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(
+            200, text="User-agent: *\nSitemap: https://site.test/sitemap.xml.gz"
+        ),
+        "site.test/sitemap.xml.gz": httpx.Response(
+            200, content=gzip.compress(body), headers={"content-type": "application/gzip"}
+        ),
+        "site.test/a": _html(),
+        "site.test/b": _html(),
+    }
+    result = await run(routes)
+    assert result.discovery == "sitemap"
+    kept = {p.url for p in result.pages}
+    assert "https://site.test/a" in kept
+    assert "https://site.test/b" in kept
+
+
+async def test_gzipped_sitemap_over_cap_is_skipped_not_inflated(monkeypatch):
+    # A .gz whose DECODED size blows the sitemap cap must be dropped whole,
+    # never expanded into memory. The payload is a valid sitemap listing pages
+    # with real routes, so an unbounded decode would parse it and keep those
+    # pages. Bounding the decode returns nothing, falls back to BFS, and none of
+    # those URLs over the cap appear. The wire body stays under the cap, so only
+    # bounding the decoded size catches it.
+    monkeypatch.setattr("llmstxt_core.discover._SITEMAP_BODY_CAP", 2000)
+    locs = [f"https://site.test/p{i:03d}" for i in range(100)]
+    xml = sitemap(*locs)
+    assert len(xml) > 2000  # decoded XML blows the shrunk cap
+    bomb = gzip.compress(xml.encode())
+    assert len(bomb) < 2000  # the wire body slips under the cap
+    routes: dict[str, _Route] = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(
+            200, text="User-agent: *\nSitemap: https://site.test/sitemap.xml.gz"
+        ),
+        "site.test/sitemap.xml.gz": httpx.Response(
+            200, content=bomb, headers={"content-type": "application/gzip"}
+        ),
+        "site.test/sitemap.xml": httpx.Response(404),
+    }
+    for loc in locs:
+        routes[loc.replace("https://", "")] = _html()
+    result = await run(routes)
+    kept = {p.url for p in result.pages}
+    assert result.discovery == "bfs"
+    assert kept == {"https://site.test/"}
+    assert "https://site.test/p000" not in kept  # an unbounded decode would keep it
+
+
+async def test_declared_sitemap_cap_limits_candidates_and_records():
+    # A robots.txt listing far more Sitemap lines than the cap must try only the
+    # first few, so a flood cannot drain the attempt budget before BFS runs.
+    declared = "".join(f"Sitemap: https://site.test/sm-{i}.xml\n" for i in range(15))
+    routes: dict[str, _Route] = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(200, text="User-agent: *\n" + declared),
+        "site.test/sitemap.xml": httpx.Response(404),
+    }
+    for i in range(15):
+        routes[f"site.test/sm-{i}.xml"] = httpx.Response(404)
+    limits = CrawlLimits(politeness_delay=0, page_cap=20, attempt_cap=100)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    tried = [c for c in fetcher.calls if c.startswith("site.test/sm-")]
+    assert len(tried) == 10  # only the first ten declared sitemaps are tried
+    assert any("15 sitemaps" in detail for _, detail in result.errors)
+
+
+async def test_robots_origin_key_ignores_default_port():
+    # A redirect Location that spells out :443 names the same origin as the bare
+    # host, so it must reuse the cached robots rather than fetch it a second time.
+    routes = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(200, text=sitemap("https://site.test/a")),
+        "site.test/a": httpx.Response(301, headers={"location": "https://site.test:443/b"}),
+        "site.test/b": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert fetcher.calls.count("site.test/robots.txt") == 1  # the :443 hop reuses the cache
+    assert "https://site.test/b" in {p.url for p in result.pages}
+
+
+# --- scope, robustness, and ordering guards ---
+
+def test_sibling_host_pairs_apex_and_www_across_suffixes():
+    # The apex and its www twin pair up through the Public Suffix List, so a
+    # suffix spanning several labels like site.co.uk pairs too. A deeper
+    # subdomain and an IP literal get no sibling.
+    assert _sibling_host("site.test") == "www.site.test"
+    assert _sibling_host("www.site.test") == "site.test"
+    assert _sibling_host("docs.site.test") is None
+    assert _sibling_host("www.docs.site.test") is None
+    assert _sibling_host("93.184.216.34") is None
+    assert _sibling_host("site.co.uk") == "www.site.co.uk"
+    assert _sibling_host("www.site.co.uk") == "site.co.uk"
+    assert _sibling_host("blog.example.co.uk") is None
+
+
+def test_lastmod_ordering_is_timezone_independent(monkeypatch):
+    # Two naive lastmod stamps must order the same under any machine timezone.
+    # A naive .timestamp() would read local time and flip the order across zones.
+    older, newer = "2020-01-01T00:00:00", "2026-01-01T00:00:00"
+    ranks = []
+    for tz in ("UTC", "Asia/Kolkata", "America/Los_Angeles"):
+        monkeypatch.setenv("TZ", tz)
+        time.tzset()
+        ranks.append((_recency_rank(_parse_lastmod(older)), _recency_rank(_parse_lastmod(newer))))
+    monkeypatch.delenv("TZ", raising=False)
+    time.tzset()
+    assert all(pair == ranks[0] for pair in ranks)  # identical in every zone
+    assert ranks[0][1] < ranks[0][0]  # newer sorts first
+
+
+async def test_page_cap_not_exceeded_by_sibling_confirmation():
+    # cap=2 holds one provisional sibling, then a confirming sibling promotes it.
+    # The confirming page cannot push the kept count to 3.
+    routes = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(
+            200, text=sitemap("https://www.site.test/a", "https://www.site.test/b")
+        ),
+        "www.site.test/robots.txt": httpx.Response(404),
+        "www.site.test/a": _html(),  # 200, never confirms: held as provisional
+        "www.site.test/b": httpx.Response(301, headers={"location": "https://site.test/b"}),
+        "site.test/b": _html(),  # the redirect target confirms the pair
+    }
+    # attempt_cap pinned high so the probes plus the confirming redirect are not
+    # cut off by the default 3x page_cap budget (page_cap here is deliberately tiny).
+    result = await run(routes, limits=CrawlLimits(politeness_delay=0, page_cap=2, attempt_cap=100))
+    assert len(result.pages) == 2  # exactly the cap, never cap + 1
+
+
+async def test_off_scope_redirect_is_dropped_and_links_not_expanded():
+    # A same-host page that redirects to a foreign host must not be kept, and its
+    # links must never be expanded into the frontier.
+    other_links = '<a href="https://jobs.other.example/deep">d</a>'
+    routes = {
+        "site.test/": _html(links='<a href="/careers">c</a>'),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/careers": httpx.Response(301, headers={"location": "https://jobs.other.example/x"}),
+        "jobs.other.example/x": _html(links=other_links),
+        "jobs.other.example/deep": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    kept = {p.url for p in result.pages}
+    assert kept == {"https://site.test/"}
+    assert "jobs.other.example/x" not in fetcher.calls  # the out of scope hop is refused
+    assert "jobs.other.example/deep" not in fetcher.calls  # its links never expand
+    assert any("out of scope" in detail for _, detail in result.errors)
+
+
+async def test_off_host_declared_sitemap_is_not_fetched():
+    # A robots.txt on the submitted host can point Sitemap at any host. Fetching
+    # that URL on another host leaks our address and reaches past scope, so discovery
+    # drops it, records the skip, and falls back to BFS over the root's links.
+    routes = {
+        "site.test/": _html(links='<a href="/a">a</a>'),
+        "site.test/robots.txt": httpx.Response(
+            200, text="User-agent: *\nSitemap: https://evil.test/sitemap.xml"
+        ),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/a": _html(),
+        "evil.test/sitemap.xml": httpx.Response(200, text=sitemap("https://site.test/leak")),
+        "site.test/leak": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert "evil.test/sitemap.xml" not in fetcher.calls  # sitemap on another host never fetched
+    assert result.discovery == "bfs"  # falls back over the root's links
+    assert "https://site.test/a" in {p.url for p in result.pages}
+    assert any("out of scope sitemap skipped" in detail for _, detail in result.errors)
+
+
+async def test_in_scope_declared_sitemap_still_fetched():
+    # The www sibling stays in scope, so a Sitemap declared on it is fetched
+    # normally: the scope gate blocks foreign hosts, not the apex/www twin.
+    routes = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(
+            200, text="User-agent: *\nSitemap: https://www.site.test/sitemap.xml"
+        ),
+        "www.site.test/robots.txt": httpx.Response(404),
+        "www.site.test/sitemap.xml": httpx.Response(200, text=sitemap("https://site.test/a")),
+        "site.test/a": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert result.discovery == "sitemap"
+    assert "https://site.test/a" in {p.url for p in result.pages}
+
+
+async def test_sitemap_redirect_to_another_host_is_refused_and_falls_back_to_bfs():
+    # An in-scope /sitemap.xml that 301s to another host must not be followed.
+    # The scope gate refuses the redirect hop, so the foreign sitemap is never
+    # fetched, its address never leaks, and discovery falls back to BFS.
+    routes = {
+        "site.test/": _html(links='<a href="/a">a</a>'),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(301, headers={"location": "https://evil.test/sm.xml"}),
+        "site.test/a": _html(),
+        "evil.test/sm.xml": httpx.Response(200, text=sitemap("https://site.test/leak")),
+        "site.test/leak": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert "evil.test/sm.xml" not in fetcher.calls  # the redirect hop is refused
+    kept = {p.url for p in result.pages}
+    assert result.discovery == "bfs"  # falls back over the root's links
+    assert "https://site.test/a" in kept
+    assert "https://site.test/leak" not in kept  # the foreign sitemap seeds nothing
+
+
+async def test_sitemap_index_child_on_another_host_is_refused():
+    # A sitemap index on the submitted host can list child locs on any host.
+    # Each child fetch is scope gated the same as a page, so a child on another
+    # host is never fetched and discovery falls back to BFS.
+    index = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        "<sitemap><loc>https://evil.test/child.xml</loc></sitemap>"
+        "</sitemapindex>"
+    )
+    routes = {
+        "site.test/": _html(links='<a href="/a">a</a>'),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(200, text=index),
+        "site.test/a": _html(),
+        "evil.test/child.xml": httpx.Response(200, text=sitemap("https://site.test/leak")),
+        "site.test/leak": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert "evil.test/child.xml" not in fetcher.calls  # the index child is refused
+    kept = {p.url for p in result.pages}
+    assert result.discovery == "bfs"
+    assert "https://site.test/a" in kept
+    assert "https://site.test/leak" not in kept
+
+
+async def test_frontier_cap_bounds_links_admitted_from_one_page():
+    # With page_cap=1 the frontier cap is max(2000, 50) = 2000, and one slot is
+    # the root, so a page linking far more than that admits at most 1999. The
+    # cap for each prefix only bounds dequeues, so without the frontier cap the whole
+    # link list would land on the heap. Two runs with the links in opposite DOM
+    # order admit the same count, so the bound is deterministic.
+    count = 2500
+
+    async def discovered_for(order: range | list[int]) -> int:
+        links = "".join(f'<a href="/p{i:04d}">p{i}</a>' for i in order)
+        routes = {
+            "site.test/robots.txt": httpx.Response(404),
+            "site.test/sitemap.xml": httpx.Response(404),
+            "site.test/": _html(links=links),
+        }
+        limits = CrawlLimits(politeness_delay=0, page_cap=1)
+        fetcher = routed_fetcher(routes, limits)
+        result = await crawl("https://site.test/", limits, fetcher=fetcher)
+        await fetcher.aclose()
+        assert result.discovered == 1999  # 2000 cap minus the root's own slot
+        assert result.discovered < count
+        assert [p.url for p in result.pages] == ["https://site.test/"]
+        assert any("frontier candidate cap" in detail for _, detail in result.errors)
+        return result.discovered
+
+    forward = await discovered_for(range(count))
+    reverse = await discovered_for(list(reversed(range(count))))
+    assert forward == reverse  # the bound does not depend on link order
+
+
+async def test_malformed_candidate_url_does_not_crash_crawl():
+    # A sitemap listing a URL with a bad port must not end the crawl. The
+    # malformed entry is skipped and the valid pages still come through.
+    routes = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(
+            200, text=sitemap("https://site.test/a", "https://site.test:bad/x")
+        ),
+        "site.test/a": _html(),
+    }
+    result = await run(routes)
+    kept = {p.url for p in result.pages}
+    assert "https://site.test/a" in kept
+    assert "https://site.test/" in kept
+
+
+async def test_duplicate_sitemap_entry_keeps_the_newer_lastmod():
+    # /aaa appears first with an old stamp, then again with a recent one. The
+    # recent stamp must win so /aaa survives the 5x recency cut, where the old
+    # stamp would drop it behind the middling filler entries.
+    entries = [("https://site.test/aaa", "2000-01-01")]
+    entries += [(f"https://site.test/o{i:02d}", "2015-01-01") for i in range(11)]
+    entries += [("https://site.test/aaa", "2030-01-01")]
+    routes: dict[str, _Route] = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(200, text=sitemap_lastmod(entries)),
+        "site.test/aaa": _html(),
+    }
+    for i in range(11):
+        routes[f"site.test/o{i:02d}"] = _html()
+    # cap=2 makes the 5x cut ten entries, fewer than the twelve distinct URLs,
+    # so recency decides whether /aaa is even a candidate.
+    result = await run(routes, limits=CrawlLimits(politeness_delay=0, page_cap=2))
+    assert "https://site.test/aaa" in {p.url for p in result.pages}
+
+
+async def test_fetched_counts_only_2xx_responses():
+    # /a returns 200 and counts, /b returns 304 and must not. fetched stays at
+    # the root plus /a, never the 304.
+    routes = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(200, text=sitemap("https://site.test/a", "https://site.test/b")),
+        "site.test/a": _html(),
+        "site.test/b": httpx.Response(304),
+    }
+    result = await run(routes)
+    assert result.fetched == 2  # root and /a only, the 304 is not counted
+
+
+async def test_gzip_detected_by_magic_not_suffix():
+    # A .gz URL served with Content-Encoding: gzip is already inflated by the
+    # fetcher, so the bytes discovery sees are plain XML. Detection by magic
+    # bytes leaves that XML alone. Keying off the .gz suffix instead would try
+    # to inflate plain XML, raise, and lose the whole sitemap.
+    routes = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(
+            200, text="User-agent: *\nSitemap: https://site.test/sitemap.xml.gz"
+        ),
+        "site.test/sitemap.xml.gz": httpx.Response(
+            200, text=sitemap("https://site.test/a", "https://site.test/b"),
+            headers={"content-type": "application/xml"},
+        ),
+        "site.test/a": _html(),
+        "site.test/b": _html(),
+    }
+    result = await run(routes)
+    assert result.discovery == "sitemap"
+    kept = {p.url for p in result.pages}
+    assert "https://site.test/a" in kept and "https://site.test/b" in kept
+
+
+async def test_sitemap_with_only_root_falls_back_to_bfs():
+    # A sitemap that lists just the root offers no new URLs, so discovery must
+    # fall back to BFS over the root's links rather than report a one page
+    # sitemap crawl.
+    routes = {
+        "site.test/": _html(links='<a href="/a">a</a>'),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(200, text=sitemap("https://site.test/")),
+        "site.test/a": _html(),
+    }
+    result = await run(routes)
+    assert result.discovery == "bfs"
+    assert "https://site.test/a" in {p.url for p in result.pages}

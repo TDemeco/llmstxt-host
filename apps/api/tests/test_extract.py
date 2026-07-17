@@ -1,4 +1,4 @@
-from llmstxt_core.extract import extract_page
+from llmstxt_core.extract import extract_links, extract_page
 
 
 # blog_post.html saved from https://go.dev/blog/slices-intro on 2026-07-15
@@ -76,3 +76,27 @@ def test_canonical_matches_rel_token_set():
     )
     page = extract_page("https://x.com/p", html)
     assert page.canonical == "https://x.com/canonical"
+
+
+def test_extract_links_tags_region_and_resolves_relative():
+    html = (
+        "<html><body>"
+        '<nav><a href="/docs">Docs</a></nav>'
+        '<header><a href="https://site.test/api">API</a></header>'
+        '<main><a href="/guide">Guide</a><a href="mailto:x@y.z">mail</a></main>'
+        '<footer><a href="/legal">Legal</a></footer>'
+        "</body></html>"
+    )
+    links = extract_links("https://site.test/", html)
+    by_url = {link.url: link.region for link in links}
+    assert by_url["https://site.test/docs"] == "nav"
+    assert by_url["https://site.test/api"] == "nav"
+    assert by_url["https://site.test/guide"] == "content"
+    assert by_url["https://site.test/legal"] == "nav"
+    assert not any(link.url.startswith("mailto:") for link in links)
+
+
+def test_extract_links_drops_fragments_and_dedupes():
+    html = '<a href="/a#one">1</a><a href="/a#two">2</a><a href="/a">3</a>'
+    links = extract_links("https://site.test/", html)
+    assert [link.url for link in links] == ["https://site.test/a"]
