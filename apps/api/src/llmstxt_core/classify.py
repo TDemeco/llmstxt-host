@@ -256,20 +256,16 @@ def _decide(page: CrawledPage, boilerplate: set[str]) -> PageDecision:
     return PageDecision(bucket=bucket, disposition=disposition, score=score, drop_reason=None, description_ok=description_ok)
 
 
-def _floor_order(decisions: dict[str, PageDecision], root_url: str) -> list[str]:
+def _floor_order(decisions: dict[str, PageDecision]) -> list[str]:
     # Pages that scored but still dropped come first, best score leading. Hard
     # drops have no score, so they fall to the back ordered by URL for a
-    # stable result. The root always rides along, even when it was itself a
-    # hard drop.
+    # stable result.
     scored = sorted(
         (url for url, d in decisions.items() if d.score is not None),
         key=lambda url: (-_score_of(decisions[url]), url),
     )
     dropped = sorted(url for url, d in decisions.items() if d.score is None)
-    ordered = scored + dropped
-    if root_url in decisions:
-        ordered = [root_url] + [url for url in ordered if url != root_url]
-    return ordered
+    return scored + dropped
 
 
 def _score_of(decision: PageDecision) -> float:
@@ -282,14 +278,20 @@ def classify(result: CrawlResult) -> ClassifyResult:
     boilerplate = _boilerplate_descriptions(pages)
     thin_pages = [page.url for page in pages if _is_thin(page)]
     decisions = {page.url: _decide(page, boilerplate) for page in pages}
+    root_decision = decisions.get(result.root_url)
+    if root_decision is not None and root_decision.disposition == "drop":
+        # The root is the front door of the site, so it ships no matter how it
+        # scored. Promotion keeps its drop_reason and score untouched, the
+        # same record a floor promotion leaves.
+        decisions[result.root_url] = replace(root_decision, disposition="optional")
     surviving = sum(d.disposition in ("keep", "optional") for d in decisions.values())
     if surviving < _CURATION_MIN_PAGES:
         # Too few survivors means the thresholds cut too deep on this site,
         # not that the site is empty. Top up with the best of the dropped
-        # pages, root first, until the file reaches the minimum or the drops
-        # run out. A promoted page ships as optional but keeps its drop_reason
-        # and its score, so the record still says what curation thought of it.
-        for url in _floor_order(decisions, result.root_url):
+        # pages until the file reaches the minimum or the drops run out. A
+        # promoted page ships as optional but keeps its drop_reason and its
+        # score, so the record still says what curation thought of it.
+        for url in _floor_order(decisions):
             if surviving >= _CURATION_MIN_PAGES:
                 break
             if decisions[url].disposition != "drop":

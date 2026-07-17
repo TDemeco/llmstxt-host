@@ -323,3 +323,25 @@ def test_top_up_ships_the_root_even_when_it_scores_worst():
     assert len(kept) == _CURATION_MIN_PAGES
     dropped = {u for u, d in r.decisions.items() if d.disposition == "drop"}
     assert dropped == {f"https://s.test/p{i:02d}" for i in range(3)}
+
+
+def test_soft_dropped_root_ships_optional_with_enough_survivors():
+    # Ten pages already survive, so the floor never fires, yet the root still
+    # ships. Its promotion does not depend on the survivor count.
+    root = page("https://s.test/", title="", meta="", text="", headings=(), density=0.0)
+    r = classify(result_of(root, *filler()))
+    d = r.decisions["https://s.test/"]
+    assert d.disposition == "optional"
+    assert d.score is not None and d.drop_reason is None  # the soft drop record stays
+    kept = [u for u, dec in r.decisions.items() if dec.disposition in ("keep", "optional")]
+    assert len(kept) == _CURATION_MIN_PAGES + 1
+
+
+def test_hard_dropped_root_ships_optional_with_enough_survivors():
+    root = page("https://s.test/tag")
+    r = classify(result_of(root, *filler(), root_url="https://s.test/tag"))
+    d = r.decisions["https://s.test/tag"]
+    assert d.disposition == "optional"
+    assert d.score is None and d.drop_reason == "tag archive"  # the hard drop record stays
+    kept = [u for u, dec in r.decisions.items() if dec.disposition in ("keep", "optional")]
+    assert len(kept) == _CURATION_MIN_PAGES + 1
