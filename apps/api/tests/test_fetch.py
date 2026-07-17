@@ -4,6 +4,7 @@ import ipaddress
 import socket
 import ssl
 import time
+import zlib
 
 import httpx
 import pytest
@@ -353,13 +354,12 @@ async def test_deadline_bounds_a_trickling_response():
     assert elapsed < 2.0  # unbounded this dribbles for ~6s, the deadline caps it
 
 
-# --- content-encoding decode still obeys the decoded body cap ---
+# --- content-encoding decode is bounded and honors the decoded body cap ---
 
-async def test_declared_gzip_body_still_aborts_at_decoded_cap():
-    # A server may ignore Accept-Encoding: identity and gzip the body anyway.
-    # The wire body here is compressible to well under the cap, so counting raw
-    # wire bytes would never trip it. Only counting DECODED bytes aborts, which
-    # is what aiter_bytes yields.
+async def test_gzip_body_over_decoded_cap_aborts():
+    # A server may ignore Accept-Encoding: identity and gzip anyway. The wire
+    # body compresses to well under the cap, so counting raw bytes alone would
+    # never trip it. Only bounding the DECODED size aborts, which is the point.
     body_cap = 10_000
     raw = b"a" * (1024 * 1024)
     gz = gzip.compress(raw)
@@ -370,6 +370,97 @@ async def test_declared_gzip_body_still_aborts_at_decoded_cap():
         outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
         await fetcher.aclose()
     assert isinstance(outcome, FetchFailure) and outcome.kind == "body_cap"
+
+
+async def test_small_gzip_body_decodes_to_text():
+    original = b"<html><body><p>hello gzip world</p></body></html>"
+    gz = gzip.compress(original)
+    headers = {"content-encoding": "gzip", "content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=gz)}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchedResponse)
+    assert outcome.content == original
+    assert "hello gzip world" in outcome.text
+
+
+@pytest.mark.parametrize(
+    "compress",
+    [
+        zlib.compress,  # zlib-wrapped deflate, taken by the auto-header path
+        lambda data: (lambda c: c.compress(data) + c.flush())(zlib.compressobj(wbits=-15)),  # raw deflate
+    ],
+)
+async def test_deflate_body_decodes_to_text(compress):
+    original = b"<html><body><p>hello deflate world</p></body></html>"
+    headers = {"content-encoding": "deflate", "content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=compress(original))}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchedResponse)
+    assert outcome.content == original
+    assert "hello deflate world" in outcome.text
+
+
+async def test_corrupt_gzip_body_is_transport():
+    headers = {"content-encoding": "gzip", "content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=b"not really gzip")}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "transport"
+
+
+async def test_brotli_content_encoding_is_refused():
+    # We never installed a brotli decoder and will not hand untrusted bytes to
+    # one. An unsupported encoding is refused by name, not silently decoded.
+    headers = {"content-encoding": "br", "content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=b"whatever")}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "body_cap"
+    assert "br" in outcome.detail
+
+
+async def test_content_holds_raw_bytes_and_text_the_decoded_string():
+    # An identity response: content is the exact wire body, text is its decode.
+    body = b"<html><body><p>caf\xc3\xa9</p></body></html>"
+    headers = {"content-type": "text/html; charset=utf-8"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=body)}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchedResponse)
+    assert outcome.content == body
+    assert "café" in outcome.text
+
+
+# --- userinfo in the URL is refused, on the first URL and on a redirect ---
+
+async def test_userinfo_in_initial_url_is_blocked():
+    fetcher = Fetcher(CrawlLimits(politeness_delay=0), resolver=identity_resolver)
+    outcome = await fetcher.fetch("http://user@evil.test/")
+    await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "blocked"
+    assert "userinfo" in outcome.detail
+    assert fetcher.attempts == 0
+
+
+async def test_redirect_location_with_userinfo_is_blocked():
+    # The port is allowed and the address passes policy, so only the userinfo
+    # can block this hop. Asserting the detail pins that reason.
+    async with LoopbackServer(
+        routes={"/a": Route(status=302, headers={"location": "http://user@site.test/"})}
+    ) as server:
+        fetcher = loopback_fetcher(server, allowed_ports=frozenset({server.port, 80}))
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/a")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "blocked"
+    assert "userinfo" in outcome.detail
+    assert len(server.exchanges) == 1
 
 
 # --- malformed charset falls back instead of crashing ---

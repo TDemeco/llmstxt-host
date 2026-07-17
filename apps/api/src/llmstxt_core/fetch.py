@@ -16,9 +16,10 @@ import ipaddress
 import socket
 import ssl
 import time
+import zlib
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -45,6 +46,10 @@ _DENIED_NETWORKS = (
     ipaddress.ip_network("100.100.100.200/32"),
     ipaddress.ip_network("169.254.169.254/32"),
 )
+
+FetchKind = Literal[
+    "blocked", "disallowed", "transport", "body_cap", "redirect", "attempt_cap", "deadline"
+]
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 AddressPolicy = Callable[[IPAddress], bool]
@@ -77,7 +82,7 @@ class CrawlLimits:
     attempt_cap: int | None = None
     crawl_deadline: float = 300.0
     politeness_delay: float = 0.3
-    body_cap: int = 2 * 1024 * 1024
+    body_cap: int = 5 * 1024 * 1024
     connect_timeout: float = 10.0
     read_timeout: float = 15.0
     write_timeout: float = 10.0
@@ -99,6 +104,7 @@ class FetchedResponse:
     content_type: str
     etag: str | None
     last_modified: str | None
+    content: bytes
     text: str
     redirect_chain: list[str] = field(default_factory=list)
 
@@ -106,12 +112,64 @@ class FetchedResponse:
 @dataclass
 class FetchFailure:
     url: str
-    kind: str
+    kind: FetchKind
     detail: str
     redirect_chain: list[str] = field(default_factory=list)
 
 
 FetchOutcome = FetchedResponse | FetchFailure
+
+
+def _bounded_inflate(raw: bytes, cap: int) -> bytes | None:
+    """Inflate a gzip, zlib, or raw deflate body without ever letting the output
+    grow past cap. Returns None when the decoded size would exceed cap. Raises
+    zlib.error when the compressed data is broken.
+
+    wbits=47 auto-detects a gzip or zlib header. Raw deflate carries no header,
+    so a stream that the first pass rejects is retried with wbits=-15.
+    """
+    for wbits in (47, -15):
+        obj = zlib.decompressobj(wbits)
+        out = bytearray()
+        remaining = raw
+        try:
+            while True:
+                budget = cap + 1 - len(out)
+                if budget <= 0:
+                    break
+                out.extend(obj.decompress(remaining, budget))
+                remaining = obj.unconsumed_tail
+                if not remaining:
+                    break
+        except zlib.error:
+            if wbits == -15:
+                raise
+            continue
+        return None if len(out) > cap else bytes(out)
+    raise zlib.error("no decoder accepted the stream")
+
+
+def _decode_body(url: str, encoding: str, raw: bytes, cap: int) -> bytes | FetchFailure:
+    """Turn wire bytes into content bytes, honoring content-encoding ourselves.
+
+    Reading raw bytes and decoding here on purpose bypasses httpx's automatic
+    decoders. If a brotli or zstd library gets installed later, httpx would
+    otherwise start decoding those transparently with a worse expansion ratio
+    than the cases handled below, past the reach of the raw cap.
+    """
+    if encoding in ("", "identity"):
+        return raw
+    if encoding in ("gzip", "x-gzip", "deflate"):
+        try:
+            inflated = _bounded_inflate(raw, cap)
+        except zlib.error as exc:
+            return FetchFailure(url=url, kind="transport", detail=f"corrupt {encoding} body: {exc}")
+        if inflated is None:
+            return FetchFailure(url=url, kind="body_cap", detail=f"decoded body over {cap} bytes")
+        return inflated
+    # We requested identity and will not hand untrusted bytes to an unbounded
+    # external decoder, so brotli, zstd, and anything unknown are refused.
+    return FetchFailure(url=url, kind="body_cap", detail=f"unsupported content-encoding {encoding!r}")
 
 
 async def _system_resolve(host: str, port: int) -> list[str]:
@@ -234,6 +292,7 @@ class Fetcher:
                 content_type=response.headers.get("content-type", ""),
                 etag=response.headers.get("etag"),
                 last_modified=response.headers.get("last-modified"),
+                content=body,
                 text=text,
                 redirect_chain=chain,
             )
@@ -246,6 +305,11 @@ class Fetcher:
             return f"scheme {logical.scheme!r} not allowed"
         if not logical.host:
             return "URL has no host"
+        if logical.username or logical.password:
+            # A crawler never needs credentials in the URL. Refusing them here
+            # keeps an authority like http://real.site@evil.test/ from slipping
+            # past a later scope check that reads the host.
+            return "userinfo not allowed in URL"
         # port 0 is a real port on the wire, not "unset", so keep it distinct
         # from a missing port. Only a truly absent port falls back to the default.
         port = logical.port if logical.port is not None else _DEFAULT_PORTS[logical.scheme]
@@ -342,17 +406,22 @@ class Fetcher:
                 response = await self._client.send(request, stream=True)
                 if response.status_code in _REDIRECT_STATUSES:
                     return response, None
-                body = bytearray()
-                # aiter_bytes yields content-decoded bytes, so the cap counts
-                # decoded size and a server that compresses despite our
-                # identity request still aborts at the cap.
-                async for chunk in response.aiter_bytes():
-                    body.extend(chunk)
-                    if len(body) > self.limits.body_cap:
+                raw = bytearray()
+                # aiter_raw yields the undecoded wire bytes, so this cap bounds
+                # real memory. A compression bomb cannot inflate before the
+                # check the way httpx's own decoder would. Peak per fetch is raw
+                # (<= body_cap) plus decoded output (also <= body_cap).
+                async for chunk in response.aiter_raw():
+                    raw.extend(chunk)
+                    if len(raw) > self.limits.body_cap:
                         return FetchFailure(
-                            url=str(logical), kind="body_cap", detail=f"decoded body over {self.limits.body_cap} bytes"
+                            url=str(logical), kind="body_cap", detail=f"body over {self.limits.body_cap} bytes"
                         )
-                return response, bytes(body)
+                encoding = response.headers.get("content-encoding", "").strip().lower()
+                body = _decode_body(str(logical), encoding, bytes(raw), self.limits.body_cap)
+                if isinstance(body, FetchFailure):
+                    return body
+                return response, body
         except TimeoutError:
             return FetchFailure(url=str(logical), kind="deadline", detail="crawl deadline expired mid-response")
         except httpx.RemoteProtocolError as exc:
