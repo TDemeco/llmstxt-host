@@ -1,6 +1,7 @@
 import asyncio
 import gzip
 import ipaddress
+import os
 import socket
 import ssl
 import time
@@ -211,15 +212,32 @@ async def test_environment_proxy_never_contacted(monkeypatch):
 
 # --- body cap ---
 
-async def test_body_cap_aborts_mid_stream():
+async def test_oversized_uncompressed_body_is_truncated_and_kept():
+    # A giant docs page like the ECMAScript or HTML spec blows past the cap,
+    # but its title, meta, and top headings all live near the top. Keep the
+    # first cap bytes rather than dropping the page, and stop reading there.
+    body_cap = 10_000
     big = b"x" * (32 * 1024 * 1024)
     async with LoopbackServer(routes={"/": Route(body=big)}) as server:
+        fetcher = loopback_fetcher(server, CrawlLimits(politeness_delay=0, body_cap=body_cap))
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchedResponse)
+    assert outcome.truncated is True
+    assert len(outcome.content) == body_cap
+    assert server.bytes_sent < len(big)  # the early break still holds
+    assert fetcher.attempts == 1
+
+
+async def test_under_cap_uncompressed_body_is_not_truncated():
+    body = b"<html><body><p>small</p></body></html>"
+    async with LoopbackServer(routes={"/": Route(body=body)}) as server:
         fetcher = loopback_fetcher(server, CrawlLimits(politeness_delay=0, body_cap=10_000))
         outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
         await fetcher.aclose()
-    assert isinstance(outcome, FetchFailure) and outcome.kind == "body_cap"
-    assert server.bytes_sent < len(big)  # the source was not consumed
-    assert fetcher.attempts == 1  # a body-cap abort is terminal, never retried
+    assert isinstance(outcome, FetchedResponse)
+    assert outcome.truncated is False
+    assert outcome.content == body
 
 
 # --- retry ---
@@ -364,6 +382,21 @@ async def test_gzip_body_over_decoded_cap_aborts():
     raw = b"a" * (1024 * 1024)
     gz = gzip.compress(raw)
     assert len(gz) < body_cap < len(raw)  # the whole wire body fits under the cap
+    headers = {"content-encoding": "gzip", "content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=gz)}) as server:
+        fetcher = loopback_fetcher(server, CrawlLimits(politeness_delay=0, body_cap=body_cap))
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "body_cap"
+
+
+async def test_compressed_body_over_raw_cap_aborts():
+    # An incompressible blob keeps the gzip wire body larger than the raw cap,
+    # so the accumulation loop trips before any decode. A compressed body that
+    # blows the raw cap is the bomb or misbehaving case, dropped not truncated.
+    body_cap = 100
+    gz = gzip.compress(os.urandom(10_000))
+    assert len(gz) > body_cap
     headers = {"content-encoding": "gzip", "content-type": "text/html"}
     async with LoopbackServer(routes={"/": Route(headers=headers, body=gz)}) as server:
         fetcher = loopback_fetcher(server, CrawlLimits(politeness_delay=0, body_cap=body_cap))

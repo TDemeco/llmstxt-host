@@ -107,6 +107,7 @@ class FetchedResponse:
     content: bytes
     text: str
     redirect_chain: list[str] = field(default_factory=list)
+    truncated: bool = False
 
 
 @dataclass
@@ -260,7 +261,7 @@ class Fetcher:
             if isinstance(outcome, FetchFailure):
                 outcome.redirect_chain = chain
                 return outcome
-            response, body = outcome
+            response, body, truncated = outcome
             if response.status_code in _REDIRECT_STATUSES:
                 location = response.headers.get("location", "").strip()
                 if not location:
@@ -295,6 +296,7 @@ class Fetcher:
                 content=body,
                 text=text,
                 redirect_chain=chain,
+                truncated=truncated,
             )
         return FetchFailure(
             url=str(logical), kind="redirect", detail=f"more than {hops} redirects", redirect_chain=chain
@@ -319,7 +321,7 @@ class Fetcher:
 
     async def _polite_round(
         self, logical: httpx.URL, politeness: bool
-    ) -> tuple[httpx.Response, bytes | None] | FetchFailure:
+    ) -> tuple[httpx.Response, bytes | None, bool] | FetchFailure:
         # raw_host is the ASCII/punycode authority. The decoded .host would be
         # Unicode for an IDN, and that cannot go in a Host header or SNI. This
         # single value feeds DNS, politeness, the Host header, and SNI.
@@ -332,7 +334,7 @@ class Fetcher:
 
     async def _round_with_retry(
         self, logical: httpx.URL, host: str, *, wait: bool
-    ) -> tuple[httpx.Response, bytes | None] | FetchFailure:
+    ) -> tuple[httpx.Response, bytes | None, bool] | FetchFailure:
         outcome = await self._one_round(logical, host, wait=wait)
         retryable = (
             outcome.kind == "transport"
@@ -351,7 +353,7 @@ class Fetcher:
 
     async def _one_round(
         self, logical: httpx.URL, host: str, *, wait: bool
-    ) -> tuple[httpx.Response, bytes | None] | FetchFailure:
+    ) -> tuple[httpx.Response, bytes | None, bool] | FetchFailure:
         attempt_cap = self.limits.attempt_cap
         assert attempt_cap is not None  # __post_init__ resolves it from page_cap
         if self.attempts >= attempt_cap:
@@ -405,7 +407,10 @@ class Fetcher:
             async with asyncio.timeout(max(self.remaining_time(), 0.0)):
                 response = await self._client.send(request, stream=True)
                 if response.status_code in _REDIRECT_STATUSES:
-                    return response, None
+                    return response, None, False
+                encoding = response.headers.get("content-encoding", "").strip().lower()
+                cap = self.limits.body_cap
+                truncated = False
                 raw = bytearray()
                 # aiter_raw yields the undecoded wire bytes, so this cap bounds
                 # real memory. A compression bomb cannot inflate before the
@@ -413,15 +418,24 @@ class Fetcher:
                 # (<= body_cap) plus decoded output (also <= body_cap).
                 async for chunk in response.aiter_raw():
                     raw.extend(chunk)
-                    if len(raw) > self.limits.body_cap:
-                        return FetchFailure(
-                            url=str(logical), kind="body_cap", detail=f"body over {self.limits.body_cap} bytes"
-                        )
-                encoding = response.headers.get("content-encoding", "").strip().lower()
-                body = _decode_body(str(logical), encoding, bytes(raw), self.limits.body_cap)
+                    if len(raw) > cap:
+                        # A real large page arrives uncompressed under our
+                        # identity request. The docs specs that blow the cap
+                        # (ECMAScript, WHATWG HTML) carry everything llms.txt
+                        # needs at the top, so keep the first cap bytes and
+                        # stop reading. A body that claims compression here is
+                        # the bomb or misbehaving case and is dropped instead.
+                        if encoding not in ("", "identity"):
+                            return FetchFailure(
+                                url=str(logical), kind="body_cap", detail=f"body over {cap} bytes"
+                            )
+                        del raw[cap:]
+                        truncated = True
+                        break
+                body = _decode_body(str(logical), encoding, bytes(raw), cap)
                 if isinstance(body, FetchFailure):
                     return body
-                return response, body
+                return response, body, truncated
         except TimeoutError:
             return FetchFailure(url=str(logical), kind="deadline", detail="crawl deadline expired mid-response")
         except httpx.RemoteProtocolError as exc:
