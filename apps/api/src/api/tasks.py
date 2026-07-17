@@ -1,7 +1,11 @@
+import logging
+
 import procrastinate
 from procrastinate import JobContext
 
 from api.config import Settings
+
+logger = logging.getLogger(__name__)
 
 app = procrastinate.App(
     connector=procrastinate.PsycopgConnector(conninfo=Settings().database_url)
@@ -16,7 +20,13 @@ async def retry_stalled_jobs(context: JobContext, timestamp: int) -> None:
     back in the queue."""
     manager = context.app.job_manager
     for job in await manager.get_stalled_jobs():
-        await manager.retry_job(job)
+        try:
+            await manager.retry_job(job)
+        except Exception:
+            # A queued twin holding this job's queueing lock makes the retry
+            # raise. Swallowing it lets the sweep finish, and the next run
+            # retries the rest.
+            logger.exception("could not retry stalled job %s", job.id)
 
 
 @app.periodic(cron="30 3 * * *")
