@@ -28,7 +28,7 @@ def result_of(*pages, root_url="https://s.test/"):
     return CrawlResult(
         pages=list(pages), root_url=root_url, discovery="bfs", discovered=len(pages),
         attempted=len(pages), fetched=len(pages), kept=len(pages), non_html=[], errors=[],
-        root_error=False, robots_denied=False, limit_hit=None,
+        diagnostics=[], root_error=False, robots_denied=False, limit_hit=None,
     )
 
 

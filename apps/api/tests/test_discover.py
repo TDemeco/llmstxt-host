@@ -428,7 +428,7 @@ async def test_sibling_confirmed_by_cross_host_canonical():
     }
     result = await run(routes)
     # A cross-host canonical to the apex confirms the pair, so no sibling drop.
-    assert not any("sibling" in detail.lower() for _, detail in result.errors)
+    assert not any("sibling" in detail.lower() for _, detail in result.diagnostics)
     assert any(p.url.endswith("/a") for p in result.pages)
 
 
@@ -448,7 +448,7 @@ async def test_unconfirmed_sibling_dropped_and_recorded():
     result = await crawl("https://site.test/", limits, fetcher=fetcher)
     await fetcher.aclose()
     assert all(not p.url.startswith("https://www.site.test/") for p in result.pages)
-    assert any("sibling" in detail.lower() for _, detail in result.errors)
+    assert any("sibling" in detail.lower() for _, detail in result.diagnostics)
     probes = [c for c in fetcher.calls if c.startswith("www.site.test/") and not c.endswith("robots.txt")]
     assert len(probes) == 3  # the probe budget, so probes 4 and 5 are never fetched
     assert "www.site.test/3" not in fetcher.calls and "www.site.test/4" not in fetcher.calls
@@ -549,6 +549,20 @@ async def test_attempt_cap_truncates_with_partial_flag():
     assert 1 < len(result.pages) < 30
     assert not result.root_error
     assert result.kept == len(result.pages)
+
+
+async def test_kept_page_over_body_cap_lands_in_truncated_pages():
+    # A body cut at the fetch cap still yields a kept page, and the crawl
+    # names it so the caller can say the entry came from incomplete content.
+    big = _html(links="<p>" + "filler words here " * 40 + "</p>")
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": _html(links='<a href="/big">big</a>'),
+        "site.test/big": big,
+    }
+    result = await run(routes, limits=CrawlLimits(politeness_delay=0, page_cap=20, body_cap=200))
+    assert result.truncated_pages == ["https://site.test/big"]
 
 
 async def test_attempt_cap_during_sitemap_is_not_a_clean_success():
@@ -815,7 +829,7 @@ async def test_off_host_declared_sitemap_is_not_fetched():
     assert "evil.test/sitemap.xml" not in fetcher.calls  # sitemap on another host never fetched
     assert result.discovery == "bfs"  # falls back over the root's links
     assert "https://site.test/a" in {p.url for p in result.pages}
-    assert any("out of scope sitemap skipped" in detail for _, detail in result.errors)
+    assert any("out of scope sitemap skipped" in detail for _, detail in result.diagnostics)
 
 
 async def test_in_scope_declared_sitemap_still_fetched():

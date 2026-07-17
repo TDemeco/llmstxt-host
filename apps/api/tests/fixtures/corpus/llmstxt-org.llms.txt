@@ -1,0 +1,16 @@
+# llms-txt
+
+> A proposal to standardise on using an /llms.txt file to provide information to help LLMs use a website at inference time.
+
+## Documentation
+
+- [How to help LLMs understand your nbdev project – llms-txt](https://llmstxt.org/nbdev.html): A practical guide to making your nbdev library LLM-friendly using llms.txt, with automation techniques and implementation examples.
+
+## Optional
+
+- [The /llms.txt file – llms-txt](https://llmstxt.org/): A proposal to standardise on using an /llms.txt file to provide information to help LLMs use a website at inference time.
+- [The /llms.txt file – llms-txt](https://llmstxt.org/index.html): A proposal to standardise on using an /llms.txt file to provide information to help LLMs use a website at inference time.
+- [ed – llms-txt](https://llmstxt.org/ed.html): The /llms.txt file, helping language models use your website
+- [domains – llms-txt](https://llmstxt.org/domains.html): The /llms.txt file, helping language models use your website
+- [Python source – llms-txt](https://llmstxt.org/core.html): Source code for llms_txt Python module, containing helpers to create and use llms.txt files
+- [Python module & CLI – llms-txt](https://llmstxt.org/intro.html): Read llms.txt files and create XML context documents for LLMs

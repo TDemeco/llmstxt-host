@@ -1,20 +1,25 @@
 # llms.txt platform
 
-Generates a spec conformant llms.txt for a website, with change detection that
-regenerates only when output-relevant inputs change. The project is growing
-into a platform: a monorepo with a FastAPI service, and the original
-end-to-end generator living on as a CLI until the service absorbs its work.
+Generates a curated, spec conformant llms.txt for a website, with change
+detection that regenerates only when output-relevant inputs change. The
+project is growing into a platform: a monorepo with a FastAPI service, and the
+original end-to-end generator living on as a CLI until the service absorbs its
+work.
 
-Right now the API serves a health endpoint, and the full generation flow
-still runs through the CLI under `poc/`.
+Right now the API serves a health endpoint, the crawl and generation pipeline
+runs from the command line through `crawl-preview`, and the original
+generation flow still runs through the CLI under `poc/`.
 
 ## Layout
 
 - `apps/api` : FastAPI service, database wiring, and the shared `llmstxt_core`
-  package (extraction, linting, assembly).
+  package: the SSRF hardened fetcher (`fetch`), crawl discovery (`discover`),
+  extraction, classification (`classify`), assembly, linting, and the
+  `pipeline` module that ties them together.
 - `apps/web` : Next.js frontend, talking to the API through a typed client
   generated from the committed OpenAPI schema.
-- `poc` : the CLI generator. Depends on the api project for `llmstxt_core` and
+- `poc` : the original CLI generator, kept as the prototype path while the
+  platform absorbs its work. Depends on the api project for `llmstxt_core` and
   keeps its own database so its data never mixes with the platform's.
 - `docker/` : the container stack (Postgres, migrations, API, worker, web) and
   the seed scripts.
@@ -108,6 +113,28 @@ The OpenAPI schema is committed at `apps/api/openapi.json`. Regenerate it after
 changing any route:
 
     cd apps/api && uv run export-openapi
+
+## CLI generator preview
+
+`crawl-preview` runs the whole generation pipeline against a live site and
+prints the resulting llms.txt to stdout, with counters and diagnostics on
+stderr. It never touches the database, so it doubles as a quick probe of what
+the platform would ship for a site. Unlike the generator under `poc/` it calls
+no model: entry names and notes come straight from each page's extracted
+metadata.
+
+    cd apps/api && uv run crawl-preview https://example.com
+
+`--max-pages N` caps the crawl, and `--json` prints the full result (outcome,
+discovery mode, manifest, lint report, counters) as JSON instead of the file
+body.
+
+The exit code says how the run ended: 0 for a rendered file (including a
+degraded one from a partial crawl or from a page cut at the fetch size cap),
+3 when robots.txt disallows the crawl, 4
+when the site is unreachable, 5 when it returned no usable HTML, 6 when the
+crawl budget expired before any page was kept, and 7 when the rendered output
+failed validation. argparse keeps its own 2 for usage errors.
 
 ## Web app
 

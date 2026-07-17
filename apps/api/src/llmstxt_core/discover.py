@@ -8,7 +8,7 @@ ties break on the normalized URL.
 """
 import heapq
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree
@@ -202,6 +202,9 @@ class CrawledPage:
     last_modified: str | None
     redirect_chain: list[str]
     links: list[TaggedLink]
+    # The body was cut at the fetch cap, so the extract covers only the top
+    # of the page.
+    truncated: bool = False
 
     @property
     def url(self) -> str:
@@ -230,10 +233,17 @@ class CrawlResult:
     fetched: int
     kept: int
     non_html: list[tuple[str, str]]
+    # Fetch failures and truncation, the signals that pages may be missing.
     errors: list[tuple[str, str]]
+    # Policy notes on things deliberately not crawled. The crawl is still
+    # complete, so these never mark a run as partial.
+    diagnostics: list[tuple[str, str]]
     root_error: bool
     robots_denied: bool
     limit_hit: str | None
+    # Kept pages whose bodies were cut at the fetch cap. The file still
+    # renders, but these entries were generated from incomplete content.
+    truncated_pages: list[str] = field(default_factory=list)
 
 
 class _Crawl:
@@ -265,6 +275,7 @@ class _Crawl:
         self.prefix_counts: dict[str, int] = {}
         self.robots: dict[str, Protego] = {}
         self.errors: list[tuple[str, str]] = []
+        self.diagnostics: list[tuple[str, str]] = []
         self.non_html: list[tuple[str, str]] = []
         self.discovered = 0
         self.fetched = 0
@@ -380,7 +391,7 @@ class _Crawl:
                 # scope. The sitemaps protocol only honors a cross-host sitemap
                 # under cross-submission verification, which we do not do, so
                 # drop it and record the skip.
-                self.errors.append((sitemap_url, "out of scope sitemap skipped"))
+                self.diagnostics.append((sitemap_url, "out of scope sitemap skipped"))
                 continue
             entries = await self._read_sitemap(sitemap_url, depth=0)
             if self.limit_hit is not None:
@@ -581,7 +592,7 @@ class _Crawl:
         self.sibling_dropped = True
         self.provisional_pages = []
         assert self.sibling_host is not None  # only reached after probing a sibling
-        self.errors.append((self.sibling_host, "sibling equivalence unconfirmed, dropped"))
+        self.diagnostics.append((self.sibling_host, "sibling equivalence unconfirmed, dropped"))
 
     async def _raw_fetch(self, url: str) -> FetchedResponse | str | None:
         outcome = await self.fetcher.fetch(url, allow_url=self._allow_scoped)
@@ -634,6 +645,7 @@ class _Crawl:
             last_modified=response.last_modified,
             redirect_chain=response.redirect_chain,
             links=extract_links(url, response.text),
+            truncated=response.truncated,
         )
 
     def _identity(self, page: CrawledPage, final: str) -> str:
@@ -667,9 +679,13 @@ class _Crawl:
             kept=len(self.pages),
             non_html=self.non_html,
             errors=self.errors,
+            diagnostics=self.diagnostics,
             root_error=self.root_error,
             robots_denied=self.robots_denied,
             limit_hit=self.limit_hit,
+            # Read off the kept pages at the end, so a provisional sibling
+            # page that got dropped never counts.
+            truncated_pages=[page.url for page in self.pages if page.truncated],
         )
 
 

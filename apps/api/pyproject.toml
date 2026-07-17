@@ -30,6 +30,7 @@ dev = [
 [project.scripts]
 export-openapi = "api.export_openapi:main"
 migrate = "api.migrate:main"
+crawl-preview = "llmstxt_core.pipeline:main"
 
 [build-system]
 requires = ["hatchling"]

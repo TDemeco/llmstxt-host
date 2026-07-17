@@ -16,6 +16,10 @@ STRICT_LINK_RE = re.compile(r"^- \[[^\]]+\]\((https?://[^)\s]+)\)(: .+)?$", re.I
 # A link followed by a " - " note instead of the grammar's ": ". Spacing around
 # the dash is loose in the wild, so tolerate runs of whitespace on either side.
 DASH_NOTE_RE = re.compile(r"^- \[[^\]]+\]\([^)\s]+\)\s+-\s+\S.*$", re.IGNORECASE)
+# Terminal controls (C0 except tab/LF/CR, DEL, C1) and Unicode bidi controls:
+# invisible on the page but able to run escape sequences or reorder rendered
+# text, so the strict layer refuses them.
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f\u202a-\u202e\u2066-\u2069]")
 
 
 @dataclass
@@ -92,4 +96,7 @@ def validate_generated_output(text: str) -> LintReport:
     for ln in lines:
         if ln.startswith("- ") and not STRICT_LINK_RE.match(ln):
             errors.append(f"Malformed link entry: {ln!r}")
+    match = _CONTROL_RE.search(text)
+    if match:
+        errors.append(f"Control or bidi character U+{ord(match.group()):04X} in output")
     return report

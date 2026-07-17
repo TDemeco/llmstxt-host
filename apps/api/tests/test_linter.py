@@ -221,3 +221,10 @@ def test_calibration_fasthtml_spec_clean_strict_rejected():
     assert len(strict.errors) == 6
     assert strict.errors[0].startswith("Free prose before first section")
     assert all(e.startswith("Malformed link entry") for e in strict.errors[1:])
+
+
+def test_control_and_bidi_characters_are_errors():
+    for bad in ("\x1b[31m", "\u202e"):
+        text = f"# Example\n\n> Summary.\n\n## Docs\n\n- [A{bad}](https://example.com/a)\n"
+        report = validate_generated_output(text)
+        assert any("Control or bidi" in e for e in report.errors)

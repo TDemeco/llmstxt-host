@@ -5,11 +5,13 @@ answers "is the stored description still valid", which is the only hash
 regeneration considers.
 """
 import hashlib
+import unicodedata
 from dataclasses import dataclass
 from urllib.parse import urldefrag, urljoin, urlsplit
 
 import trafilatura
 from selectolax.parser import HTMLParser
+from trafilatura.settings import Document
 
 
 @dataclass
@@ -65,10 +67,22 @@ def extract_page(url: str, html: str, truncate_chars: int = 5000) -> PageExtract
         if "canonical" in rel.split() and href:
             canonical = href.strip()
             break
-    raw = trafilatura.extract(html, url=url) or ""
-    # Normalize whitespace up front so both the truncation boundary and the
-    # generation hash stay stable on otherwise unchanged text
-    main_text = " ".join(raw.split())
+    # trafilatura's plain text serializer glues words together where element
+    # boundaries carry no whitespace (adjacent list items come out as
+    # "propertiesbody element"), so take the extraction tree and flatten it
+    # here: every text node joined with a space, then whitespace collapsed.
+    # NFC matches what the serializer applied, keeping hashes stable.
+    document = trafilatura.bare_extraction(html, url=url)
+    parts: list[str] = []
+    # bare_extraction only returns a dict when asked to, so the isinstance
+    # check is here to narrow the type, not to handle a real case.
+    if isinstance(document, Document):
+        for subtree in (document.body, document.commentsbody):
+            if subtree is not None:
+                parts.extend(subtree.itertext())
+    # Collapsing whitespace up front keeps both the truncation boundary and
+    # the generation hash stable on otherwise unchanged text
+    main_text = unicodedata.normalize("NFC", " ".join(" ".join(parts).split()))
     truncated = _truncate(main_text, truncate_chars)
     density = len(main_text) / max(len(html), 1)
     return PageExtract(
