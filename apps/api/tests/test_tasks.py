@@ -1,5 +1,9 @@
 from types import SimpleNamespace
 
+import procrastinate.exceptions
+import psycopg
+import pytest
+
 from api import tasks
 
 
@@ -56,3 +60,33 @@ async def test_retention_deletes_terminal_states():
     assert kwargs_seen["include_failed"] is True
     assert kwargs_seen["include_cancelled"] is True
     assert kwargs_seen["include_aborted"] is True
+
+
+@pytest.mark.parametrize(
+    "boom",
+    [
+        procrastinate.exceptions.UniqueViolation(
+            constraint_name="procrastinate_jobs_queueing_lock_idx",
+            queueing_lock="retry_stalled_jobs",
+        ),
+        psycopg.errors.UniqueViolation(),
+        RuntimeError("worker exploded"),
+    ],
+    ids=["procrastinate-queueing-lock", "psycopg-unique-violation", "generic-failure"],
+)
+async def test_stalled_sweep_survives_one_bad_job(boom):
+    stalled = [SimpleNamespace(id=1), SimpleNamespace(id=2)]
+    retried = []
+
+    class FakeManager:
+        async def get_stalled_jobs(self):
+            return stalled
+
+        async def retry_job(self, job):
+            if job.id == 1:
+                raise boom
+            retried.append(job)
+
+    context = SimpleNamespace(app=SimpleNamespace(job_manager=FakeManager()))
+    await tasks.app.tasks["api.tasks.retry_stalled_jobs"].func(context, timestamp=0)
+    assert retried == [stalled[1]]
