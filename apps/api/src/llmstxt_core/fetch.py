@@ -29,6 +29,20 @@ DEFAULT_ALLOWED_PORTS = frozenset({80, 443})
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
+# The two bytes every gzip member opens with (RFC 1952). Leftover bytes that
+# begin with them mark another member to inflate.
+_GZIP_MAGIC = b"\x1f\x8b"
+
+# gzip members can be glued end to end. Each member boundary hands the whole
+# remaining tail back through unused_data, so walking them is quadratic in the
+# count. Cap how many we honor: a real concatenated body carries a handful, and
+# a body claiming thousands is junk we stop reading rather than pay for.
+_MAX_MEMBERS = 64
+
+# Content encodings we decode ourselves. Anything else (brotli, zstd, or a comma
+# list) is refused by name rather than handed to an unbounded external decoder.
+_SUPPORTED_ENCODINGS = frozenset({"", "identity", "gzip", "x-gzip", "deflate"})
+
 # NAT64 maps its low 32 bits onto IPv4, so 64:ff9b::7f00:1 reaches 127.0.0.1
 # on a dual-stack host while is_global still reports True. That is the one
 # range here the flag genuinely gets wrong, so CIDR membership must deny it.
@@ -48,7 +62,7 @@ _DENIED_NETWORKS = (
 )
 
 FetchKind = Literal[
-    "blocked", "disallowed", "transport", "body_cap", "redirect", "attempt_cap", "deadline"
+    "blocked", "disallowed", "transport", "body_cap", "encoding", "redirect", "attempt_cap", "deadline"
 ]
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
@@ -121,36 +135,73 @@ class FetchFailure:
 FetchOutcome = FetchedResponse | FetchFailure
 
 
-def _bounded_inflate(raw: bytes, cap: int) -> bytes | None:
+def _inflate_member(wbits: int, data: bytes | bytearray, out: bytearray, cap: int) -> tuple[bytes, bool]:
+    """Inflate one member into out, stopping once out would pass cap. Returns
+    the bytes left after this member and whether the member reached its end.
+    Raises zlib.error only when the compressed data itself is broken."""
+    obj = zlib.decompressobj(wbits)
+    remaining: bytes | bytearray = data
+    while True:
+        budget = cap + 1 - len(out)
+        if budget <= 0:
+            break
+        out.extend(obj.decompress(remaining, budget))
+        remaining = obj.unconsumed_tail
+        if not remaining:
+            break
+    return obj.unused_data, obj.eof
+
+
+def _bounded_inflate(raw: bytes | bytearray, cap: int) -> bytes | None:
     """Inflate a gzip, zlib, or raw deflate body without ever letting the output
     grow past cap. Returns None when the decoded size would exceed cap. Raises
-    zlib.error when the compressed data is broken.
+    zlib.error when the first member is broken or arrives truncated.
 
     wbits=47 auto-detects a gzip or zlib header. Raw deflate carries no header,
-    so a stream that the first pass rejects is retried with wbits=-15.
+    so a body the header pass cannot decompress at all is retried once as raw
+    deflate. A body that decompresses but ends early is a truncated first
+    member, not a headerless one, so it never falls back and never returns as
+    a success.
     """
-    for wbits in (47, -15):
-        obj = zlib.decompressobj(wbits)
-        out = bytearray()
-        remaining = raw
+    out = bytearray()
+    try:
+        leftover, eof = _inflate_member(47, raw, out, cap)
+    except zlib.error:
+        out.clear()
+        leftover, eof = _inflate_member(-15, raw, out, cap)
+    # The cap check runs first, so a body decoded past the cap returns None
+    # before anything looks at the truncation flag.
+    if len(out) > cap:
+        return None
+    if not eof:
+        # The first member decoded cleanly but stopped before its final block,
+        # so the body arrived truncated. Mark it a broken stream, which the
+        # caller maps to a transient transport failure.
+        raise zlib.error("stream ended before its final block")
+    # Only a gzip stream glues members end to end (RFC 1952). A zlib or raw
+    # deflate stream ends at its first member, so any trailing bytes are junk we
+    # ignore, the way browsers and curl do.
+    if raw[:2] != _GZIP_MAGIC:
+        return bytes(out)
+    # Walk any further gzip members, bounded by _MAX_MEMBERS. After the first
+    # complete member the walk is lenient: a corrupt or truncated continuation
+    # cannot be told apart from junk that happens to start with the magic, and
+    # every completed member is whole data, so keep those and drop the rest.
+    members = 1
+    while leftover.startswith(_GZIP_MAGIC) and members < _MAX_MEMBERS:
+        members += 1
         try:
-            while True:
-                budget = cap + 1 - len(out)
-                if budget <= 0:
-                    break
-                out.extend(obj.decompress(remaining, budget))
-                remaining = obj.unconsumed_tail
-                if not remaining:
-                    break
+            leftover, eof = _inflate_member(31, leftover, out, cap)
         except zlib.error:
-            if wbits == -15:
-                raise
-            continue
-        return None if len(out) > cap else bytes(out)
-    raise zlib.error("no decoder accepted the stream")
+            break
+        if len(out) > cap:
+            return None
+        if not eof:
+            break
+    return bytes(out)
 
 
-def _decode_body(url: str, encoding: str, raw: bytes, cap: int) -> bytes | FetchFailure:
+def _decode_body(url: str, encoding: str, raw: bytes | bytearray, cap: int) -> bytes | FetchFailure:
     """Turn wire bytes into content bytes, honoring content-encoding ourselves.
 
     Reading raw bytes and decoding here on purpose bypasses httpx's automatic
@@ -159,7 +210,7 @@ def _decode_body(url: str, encoding: str, raw: bytes, cap: int) -> bytes | Fetch
     than the cases handled below, past the reach of the raw cap.
     """
     if encoding in ("", "identity"):
-        return raw
+        return bytes(raw)
     if encoding in ("gzip", "x-gzip", "deflate"):
         try:
             inflated = _bounded_inflate(raw, cap)
@@ -169,8 +220,11 @@ def _decode_body(url: str, encoding: str, raw: bytes, cap: int) -> bytes | Fetch
             return FetchFailure(url=url, kind="body_cap", detail=f"decoded body over {cap} bytes")
         return inflated
     # We requested identity and will not hand untrusted bytes to an unbounded
-    # external decoder, so brotli, zstd, and anything unknown are refused.
-    return FetchFailure(url=url, kind="body_cap", detail=f"unsupported content-encoding {encoding!r}")
+    # external decoder, so brotli, zstd, and anything unknown are refused. A
+    # comma list like "gzip, gzip" is not one supported token either, so it
+    # lands here on purpose rather than being unwrapped layer by layer. This is
+    # a policy refusal, not a size event, and never retried.
+    return FetchFailure(url=url, kind="encoding", detail=f"unsupported content-encoding {encoding!r}")
 
 
 async def _system_resolve(host: str, port: int) -> list[str]:
@@ -188,6 +242,25 @@ def _host_header(host: str, port: int, scheme: str) -> str:
     if port == _DEFAULT_PORTS[scheme]:
         return literal
     return f"{literal}:{port}"
+
+
+def _caused_by_tls(exc: BaseException) -> bool:
+    # Walk the cause and context chain: httpx wraps a TLS handshake failure in
+    # a ConnectError, so the ssl.SSLError sits a link or two below the top.
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, ssl.SSLError):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _error_detail(exc: BaseException) -> str:
+    # Some httpx errors (ConnectTimeout) stringify to an empty string, so name
+    # the type rather than report a blank detail.
+    return str(exc) or type(exc).__name__
 
 
 class Fetcher:
@@ -363,11 +436,13 @@ class Fetcher:
         if wait:
             pause = self._last_request.get(host, float("-inf")) + self.limits.politeness_delay - time.monotonic()
             if pause > 0:
-                await asyncio.sleep(pause)
-                # The wait can outlast the deadline. Recheck before spending any
-                # of it on DNS, so the resolver bound below stays positive.
-                if self.remaining_time() <= 0:
+                # A pause that runs to or past the deadline would sleep the whole
+                # delay only to fail the recheck after. Fail now instead: nothing
+                # is burned, and the timeout handed to the resolver below stays
+                # positive.
+                if pause >= self.remaining_time():
                     return FetchFailure(url=str(logical), kind="deadline", detail="crawl deadline expired")
+                await asyncio.sleep(pause)
         port = logical.port if logical.port is not None else _DEFAULT_PORTS[logical.scheme]
         try:
             addresses = await asyncio.wait_for(self._resolver(host, port), timeout=self.remaining_time())
@@ -379,6 +454,10 @@ class Fetcher:
             return FetchFailure(url=str(logical), kind="transport", detail=f"DNS failure: {exc}")
         if not addresses:
             return FetchFailure(url=str(logical), kind="transport", detail="DNS returned no records")
+        # The built-in resolver dedups, but a custom Resolver need not. Drop
+        # duplicates in order so the walk never spends a connect timeout on the
+        # same dead record twice.
+        addresses = list(dict.fromkeys(addresses))
         try:
             records = [ipaddress.ip_address(a) for a in addresses]
         except ValueError as exc:
@@ -387,16 +466,14 @@ class Fetcher:
             # A mixed record set is refused outright. Skipping just the bad
             # records would hand the attacker a knob for which one we use.
             return FetchFailure(url=str(logical), kind="blocked", detail="resolved to a blocked address")
-        # The wire URL: one validated address from the validated list,
-        # never re-derived. copy_with brackets IPv6 literals correctly.
-        wire = logical.copy_with(host=addresses[0])
         host_header = _host_header(host, port, logical.scheme)
         extensions: dict[str, Any] = {"sni_hostname": host} if logical.scheme == "https" else {}
         # One shared client means one cookie jar. Clearing it before each round
         # stops a Set-Cookie from one logical host reaching another that only
         # shares its wire IP.
         self._client.cookies.clear()
-        request = self._client.build_request("GET", wire, headers={"Host": host_header}, extensions=extensions)
+        # One round is one attempt no matter how many records the walk below
+        # tries, so count it once, up front.
         self.attempts += 1
         response: httpx.Response | None = None
         try:
@@ -405,17 +482,47 @@ class Fetcher:
             # read timeouts only fire on per-read inactivity, so a server
             # trickling one byte per interval slips past them. The deadline does not.
             async with asyncio.timeout(max(self.remaining_time(), 0.0)):
-                response = await self._client.send(request, stream=True)
+                # Walk the validated addresses in resolver order and connect to
+                # the first that answers. A stale AAAA record listed ahead of a
+                # live A record is common in the wild. A connect failure means no
+                # request reached the server, and every address was verified
+                # against the same logical hostname, so moving to the next one is
+                # safe. The whole walk stays inside the crawl deadline above.
+                for index, address in enumerate(addresses):
+                    # copy_with brackets IPv6 literals correctly.
+                    wire = logical.copy_with(host=address)
+                    request = self._client.build_request(
+                        "GET", wire, headers={"Host": host_header}, extensions=extensions
+                    )
+                    try:
+                        response = await self._client.send(request, stream=True)
+                    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                        # A certificate belongs to the logical hostname, not to
+                        # one address, so a TLS failure repeats on every record.
+                        # Moving to the next address would only mask it, so
+                        # surface the real cause instead of walking on.
+                        if _caused_by_tls(exc) or index == len(addresses) - 1:
+                            raise
+                        continue
+                    break
+                assert response is not None  # the walk either connects or re-raises
                 if response.status_code in _REDIRECT_STATUSES:
                     return response, None, False
                 encoding = response.headers.get("content-encoding", "").strip().lower()
+                if encoding not in _SUPPORTED_ENCODINGS:
+                    # Refuse an encoding we will not decode before the body
+                    # streams, so a brotli or zstd response costs no bandwidth.
+                    # _decode_body carries the same refusal as a backstop.
+                    return FetchFailure(
+                        url=str(logical), kind="encoding", detail=f"unsupported content-encoding {encoding!r}"
+                    )
                 cap = self.limits.body_cap
                 truncated = False
                 raw = bytearray()
                 # aiter_raw yields the undecoded wire bytes, so this cap bounds
                 # real memory. A compression bomb cannot inflate before the
-                # check the way httpx's own decoder would. Peak per fetch is raw
-                # (<= body_cap) plus decoded output (also <= body_cap).
+                # check the way httpx's own decoder would. Peak per fetch is the
+                # raw buffer plus the decoded output, each capped at body_cap.
                 async for chunk in response.aiter_raw():
                     raw.extend(chunk)
                     if len(raw) > cap:
@@ -432,14 +539,14 @@ class Fetcher:
                         del raw[cap:]
                         truncated = True
                         break
-                body = _decode_body(str(logical), encoding, bytes(raw), cap)
+                body = _decode_body(str(logical), encoding, raw, cap)
                 if isinstance(body, FetchFailure):
                     return body
                 return response, body, truncated
         except TimeoutError:
             return FetchFailure(url=str(logical), kind="deadline", detail="crawl deadline expired mid-response")
         except httpx.RemoteProtocolError as exc:
-            message = str(exc)
+            message = _error_detail(exc)
             if "location" in message.lower():
                 # httpx pre-parses the Location header even with redirects off,
                 # and a malformed one raises here on send. That is a bad
@@ -447,7 +554,7 @@ class Fetcher:
                 return FetchFailure(url=str(logical), kind="redirect", detail=f"unresolvable Location: {message}")
             return FetchFailure(url=str(logical), kind="transport", detail=message)
         except httpx.HTTPError as exc:
-            return FetchFailure(url=str(logical), kind="transport", detail=str(exc))
+            return FetchFailure(url=str(logical), kind="transport", detail=_error_detail(exc))
         finally:
             if response is not None:
                 await response.aclose()

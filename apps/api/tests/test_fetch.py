@@ -17,6 +17,8 @@ from llmstxt_core.fetch import (
     FetchedResponse,
     Fetcher,
     FetchFailure,
+    _bounded_inflate,
+    _decode_body,
     address_allowed,
 )
 from loopback import LoopbackServer, Route
@@ -446,16 +448,122 @@ async def test_corrupt_gzip_body_is_transport():
     assert isinstance(outcome, FetchFailure) and outcome.kind == "transport"
 
 
-async def test_brotli_content_encoding_is_refused():
-    # We never installed a brotli decoder and will not hand untrusted bytes to
-    # one. An unsupported encoding is refused by name, not silently decoded.
-    headers = {"content-encoding": "br", "content-type": "text/html"}
+async def test_truncated_gzip_body_is_transport():
+    # A gzip body cut short decodes cleanly up to the break but never reaches
+    # its final block. Content-Length matches what was sent, so the size checks
+    # pass and only the missing end-of-stream marker gives it away. That is a
+    # transient transport fault, not a valid short page, so it fails.
+    original = b"repeat this line so the body has some length\n" * 400
+    gz = gzip.compress(original)
+    half = gz[: len(gz) // 2]
+    headers = {"content-encoding": "gzip", "content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=half)}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "transport"
+    assert "corrupt" in outcome.detail.lower()
+    assert len(server.exchanges) == 2  # a transport fault retries once
+
+
+async def test_truncated_raw_deflate_body_is_transport():
+    # Raw deflate carries no header and here it is cut in half, so it decodes
+    # cleanly up to the break but never reaches its final block. Same missing
+    # end-of-stream marker as a truncated gzip, same transient transport fault.
+    original = b"repeat this line so the body has some length\n" * 400
+    obj = zlib.compressobj(wbits=-15)
+    full = obj.compress(original) + obj.flush()
+    half = full[: len(full) // 2]
+    headers = {"content-encoding": "deflate", "content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=half)}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "transport"
+    assert len(server.exchanges) == 2  # a transport fault retries once
+
+
+async def test_multi_member_gzip_body_concatenates_all_members():
+    # Some proxies emit a gzip body as several members glued end to end, which
+    # is valid per RFC 1952. Every member must decode, not just the first.
+    body = gzip.compress(b"first half ") + gzip.compress(b"second half")
+    headers = {"content-encoding": "gzip", "content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=body)}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchedResponse)
+    assert outcome.content == b"first half second half"
+
+
+async def test_trailing_junk_after_gzip_stream_is_ignored():
+    # Bytes past a complete gzip stream that are not another member are junk we
+    # drop, the way browsers and curl do, so the page still decodes and succeeds.
+    original = b"<html><body><p>hello gzip world</p></body></html>"
+    body = gzip.compress(original) + b"\x00\x00\x00"
+    headers = {"content-encoding": "gzip", "content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=body)}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchedResponse)
+    assert outcome.content == original
+
+
+def test_truncated_zlib_first_member_is_transport():
+    # A zlib stream that decodes cleanly for a stretch then runs out before its
+    # final block. The header pass decompresses it without error, so the old
+    # fallback wrongly re-read it as raw deflate and returned a partial success.
+    # A truncated first member must surface as a broken stream, kind transport.
+    body = bytes.fromhex("785e00a1ff5e00") + b"A" * 92 + b"\x01\x00\x00\xff\xff"
+    outcome = _decode_body("http://site.test/", "deflate", body, cap=1_000_000)
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "transport"
+
+
+def test_raw_deflate_followed_by_gzip_returns_only_deflate():
+    # Member continuation is gated to gzip streams. A raw deflate body decodes
+    # to its own content, and a gzip member glued behind it is junk by the gate,
+    # not a second member, so only the deflate bytes come back.
+    obj = zlib.compressobj(wbits=-15)
+    body = obj.compress(b"12345") + obj.flush() + gzip.compress(b"")
+    assert _bounded_inflate(body, cap=5) == b"12345"
+
+
+def test_gzip_member_count_cap_keeps_first_members():
+    # Many gzip members glued end to end. Past the count cap the rest is trailing
+    # junk we stop reading, so a body of 65 members decodes to the first 64.
+    body = b"".join(gzip.compress(b"ab") for _ in range(65))
+    assert _bounded_inflate(body, cap=1_000_000) == b"ab" * 64
+
+
+async def test_trailing_bytes_with_gzip_magic_after_stream_are_ignored():
+    # Bytes past a complete gzip stream that start with the magic but are not a
+    # valid member cannot be told apart from a truncated fragment. The first
+    # member is whole data, so keep it and drop the rest, and the fetch succeeds.
+    original = b"<html><body><p>hello gzip world</p></body></html>"
+    body = gzip.compress(original) + b"\x1f\x8b" + b"\x00" * 20
+    headers = {"content-encoding": "gzip", "content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=body)}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchedResponse)
+    assert outcome.content == original
+
+
+@pytest.mark.parametrize("encoding", ["br", "gzip, gzip"])
+async def test_unsupported_content_encoding_is_refused(encoding):
+    # We never installed a brotli decoder, and a comma list like "gzip, gzip"
+    # is not a supported token either, so both parametrized values are refused
+    # by name rather than silently decoded.
+    headers = {"content-encoding": encoding, "content-type": "text/html"}
     async with LoopbackServer(routes={"/": Route(headers=headers, body=b"whatever")}) as server:
         fetcher = loopback_fetcher(server)
         outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
         await fetcher.aclose()
-    assert isinstance(outcome, FetchFailure) and outcome.kind == "body_cap"
-    assert "br" in outcome.detail
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "encoding"
+    assert encoding in outcome.detail
+    assert fetcher.attempts == 1
 
 
 async def test_content_holds_raw_bytes_and_text_the_decoded_string():
@@ -631,6 +739,118 @@ async def test_transport_failure_retries_then_succeeds():
     assert fetcher.attempts == 1
 
 
+# --- the connect walk moves past a dead record to a live one ---
+
+async def test_connect_walks_past_dead_record_to_live_one():
+    # The resolver brackets the live server with a dead loopback address on each
+    # side, the shape a stale AAAA record ahead of a live A record produces. The
+    # walk skips the first refused connect, reaches the server, and stops there
+    # without touching the trailing dead record, all inside one round: one
+    # resolver call, one server exchange, one attempt.
+    calls = 0
+
+    async def resolver(host: str, port: int) -> list[str]:
+        nonlocal calls
+        calls += 1
+        return ["127.0.0.2", "127.0.0.1", "127.0.0.3"]
+
+    async with LoopbackServer() as server:
+        fetcher = loopback_fetcher(server, resolver=resolver)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchedResponse)
+    assert calls == 1
+    assert len(server.exchanges) == 1
+    assert fetcher.attempts == 1
+
+
+async def test_all_records_dead_is_transport():
+    # Every record refuses the connect, so the walk exhausts them and re-raises
+    # the last failure as a transport fault. Nothing ever reached a server.
+    async def resolver(host: str, port: int) -> list[str]:
+        return ["127.0.0.2", "127.0.0.3"]
+
+    async with LoopbackServer() as server:
+        fetcher = loopback_fetcher(server, resolver=resolver)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "transport"
+    assert server.exchanges == []
+
+
+async def test_received_response_does_not_walk_to_next_record():
+    # The first record answers, with a 500 here. That is a real response, so the
+    # walk stops there and never touches the dead second record. Walking on past
+    # a received status would connect to .2 and come back transport, so a 500
+    # result pins that only a connect failure moves the walk forward.
+    async def resolver(host: str, port: int) -> list[str]:
+        return ["127.0.0.1", "127.0.0.2"]
+
+    async with LoopbackServer(routes={"/": Route(status=500)}) as server:
+        fetcher = loopback_fetcher(server, resolver=resolver)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchedResponse) and outcome.status == 500
+    # The 500 is retryable, so both attempts land on the live first record and
+    # neither ever reaches the dead second one.
+    assert len(server.exchanges) == 2
+    assert fetcher.attempts == 2
+
+
+async def test_connection_drop_before_headers_retries_same_server():
+    # The first exchange drops before any response headers, which is a transport
+    # fault, not a connect failure, so the walk must not move to the next record.
+    # The attempt is retried instead, and both attempts land on the same server.
+    async def resolver(host: str, port: int) -> list[str]:
+        return ["127.0.0.1", "127.0.0.2"]
+
+    async with LoopbackServer(routes={"/": [Route(drop=True), Route()]}) as server:
+        fetcher = loopback_fetcher(server, resolver=resolver)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchedResponse) and outcome.status == 200
+    assert fetcher.attempts == 2
+    assert len(server.exchanges) == 2
+    assert all(e.target == "/" for e in server.exchanges)
+
+
+async def test_certificate_failure_stops_the_walk():
+    # The first record is a live TLS server whose certificate names another
+    # host, so the handshake fails on the cert. A cert belongs to the logical
+    # hostname, not the address, so walking to the dead second record would only
+    # mask the real cause. The walk must stop and surface the certificate error.
+    ca = trustme.CA()
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ca.issue_cert("other.test").configure_cert(server_ctx)
+    client_ctx = ssl.create_default_context()
+    ca.configure_trust(client_ctx)
+
+    async def resolver(host: str, port: int) -> list[str]:
+        return ["127.0.0.1", "127.0.0.2"]
+
+    async with LoopbackServer(ssl_context=server_ctx) as server:
+        fetcher = loopback_fetcher(server, resolver=resolver, verify=client_ctx)
+        outcome = await fetcher.fetch(f"https://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "transport"
+    assert "certif" in outcome.detail.lower()
+
+
+async def test_unsupported_encoding_refused_without_reading_body():
+    # The refusal happens at the response headers, before the body streams. The
+    # server dribbles its body a chunk at a time, so once the client refuses at
+    # the headers and closes, only the first chunk or two ever leaves. The bytes
+    # it managed to send stay far under the whole body.
+    big = b"x" * (1024 * 1024)
+    headers = {"content-encoding": "br", "content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=big, chunk_delay=0.02)}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "encoding"
+    assert server.bytes_sent < 100_000
+
+
 # --- allow_url can veto the very first URL ---
 
 async def test_allow_url_vetoes_initial_url():
@@ -670,6 +890,23 @@ async def test_politeness_spaces_separate_calls_to_one_host():
         await fetcher.aclose()
     assert len(server.exchanges) == 2
     assert server.exchanges[1].at - server.exchanges[0].at >= delay
+
+
+async def test_politeness_wait_past_deadline_fails_without_sleeping():
+    # The second call to a host would have to wait the politeness delay, but the
+    # crawl deadline is shorter than that delay. Sleeping the whole delay only to
+    # fail the recheck after wastes it, so the second call fails deadline at once.
+    delay = 0.5
+    async with LoopbackServer(routes={"/a": Route(), "/b": Route()}) as server:
+        limits = CrawlLimits(politeness_delay=delay, crawl_deadline=0.2)
+        fetcher = loopback_fetcher(server, limits)
+        await fetcher.fetch(f"http://site.test:{server.port}/a")
+        start = time.monotonic()
+        second = await fetcher.fetch(f"http://site.test:{server.port}/b")
+        elapsed = time.monotonic() - start
+        await fetcher.aclose()
+    assert isinstance(second, FetchFailure) and second.kind == "deadline"
+    assert elapsed < delay  # the full politeness delay was never slept
 
 
 # --- IPv6 wire path: real socket, bracketed Host header ---

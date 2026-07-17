@@ -27,6 +27,9 @@ class Route:
     headers: dict[str, str] = field(default_factory=dict)
     body: bytes = DEFAULT_BODY
     chunk_delay: float = 0.0
+    # Close the connection right after reading the request, before any response
+    # headers, so the client sees a server disconnect mid-exchange.
+    drop: bool = False
 
 
 class LoopbackServer:
@@ -78,6 +81,10 @@ class LoopbackServer:
                 route = entry.pop(0) if len(entry) > 1 else entry[0]
             else:
                 route = entry
+            if route.drop:
+                # The exchange is already recorded above, so a test can still
+                # confirm the request arrived even with nothing sent back.
+                return
             head = f"HTTP/1.1 {route.status} X\r\ncontent-length: {len(route.body)}\r\nconnection: close\r\n"
             if not any(k.lower() == "content-type" for k in route.headers):
                 head += "content-type: text/html; charset=utf-8\r\n"
