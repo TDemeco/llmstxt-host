@@ -619,6 +619,21 @@ async def test_corrupt_brotli_body_is_transport():
     assert len(server.exchanges) == 2
 
 
+async def test_zstd_body_over_decoded_cap_aborts():
+    # The zstd counterpart of the brotli bomb: a tiny wire body that expands far
+    # past the cap. The raw bytes fit under the cap, so only bounding the DECODED
+    # size aborts, which is what keeps the memory bound for each fetch honest.
+    body_cap = 10_000
+    bomb = zstandard.ZstdCompressor().compress(b"\x00" * (40 * 1024 * 1024))
+    assert len(bomb) < body_cap
+    headers = {"content-encoding": "zstd", "content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=bomb)}) as server:
+        fetcher = loopback_fetcher(server, CrawlLimits(politeness_delay=0, body_cap=body_cap))
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "body_cap"
+
+
 async def test_corrupt_zstd_body_is_transport():
     # A zstd frame cut short decodes cleanly up to the break but never reaches its
     # final block. Unlike gzip and brotli it reads back with no error, so the
