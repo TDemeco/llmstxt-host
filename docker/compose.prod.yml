@@ -41,6 +41,9 @@ services:
     restart: unless-stopped
     environment:
       DATABASE_URL: postgresql://llmstxt:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/llmstxt
+      # The model key, identifiers, and spend ceiling come from the VPS .env
+      # through the base file's interpolation. Leaving them unset keeps the
+      # deterministic pipeline running with no provider traffic.
 
   web:
     restart: unless-stopped
