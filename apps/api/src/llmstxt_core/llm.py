@@ -31,6 +31,7 @@ class LLMRequest:
     schema_name: str
     response_schema: dict[str, Any]
     reasoning_effort: str | None = None
+    max_output_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,11 @@ _OPTIONAL_PARAM_MARKERS = ("response_format", "reasoning_effort", "json_schema")
 # Wording that marks a parameter as not accepted, as opposed to a schema
 # validation complaint that only happens to mention one of the markers.
 _UNSUPPORTED_WORDS = ("unsupported", "unknown", "not supported", "not a known")
+
+# A 400 that says the prompt is too long for the model. This is a token limit,
+# not a broken request, so it gets its own kind rather than plain configuration.
+_CONTEXT_OVERFLOW_MARKER = "context length"
+_CONTEXT_OVERFLOW_CODE = "context_length"
 
 
 def _parses(text: str) -> bool:
@@ -133,6 +139,8 @@ def _payload(
             user + "\n\nReturn only JSON matching this schema:\n"
             + json.dumps(request.response_schema, sort_keys=True)
         )
+    if request.max_output_tokens is not None:
+        payload["max_tokens"] = request.max_output_tokens
     if include_reasoning_effort and request.reasoning_effort is not None:
         payload["reasoning_effort"] = request.reasoning_effort
     return payload
@@ -206,15 +214,28 @@ def _is_unsupported_parameter(message: str, param: str | None, code: str | None)
     return False
 
 
+def _is_context_overflow(message: str, code: str | None) -> bool:
+    # A prompt that overruns the model's window. The code field is the reliable
+    # signal, the message marker is the fallback for providers that send none.
+    if code is not None and _CONTEXT_OVERFLOW_CODE in code:
+        return True
+    return _CONTEXT_OVERFLOW_MARKER in message
+
+
 def _classify_status(
     response: httpx.Response, mode: ResponseMode, latency_ms: int
 ) -> DispatchFailure:
     status = response.status_code
     if status == 400:
-        if _is_unsupported_parameter(*_error_fields(response)):
+        message, param, code = _error_fields(response)
+        if _is_unsupported_parameter(message, param, code):
             return _failure(
                 "unsupported_parameter", retryable=True, mode=mode, latency_ms=latency_ms
             )
+        if _is_context_overflow(message, code):
+            # The input alone is too big, so a retry sends the same oversized
+            # prompt. Terminal, and not billable since nothing was generated.
+            return _failure("token_limit", retryable=False, mode=mode, latency_ms=latency_ms)
         return _failure("configuration", retryable=False, mode=mode, latency_ms=latency_ms)
     if status in (401, 403):
         return _failure("authentication", retryable=False, mode=mode, latency_ms=latency_ms)
@@ -274,10 +295,25 @@ def _parse_success(body: Any, mode: ResponseMode, latency_ms: int) -> DispatchRe
             billable=True,
         )
     input_tokens, output_tokens, cost_micros = _usage(body)
-    try:
-        content = body["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError):
-        content = None
+    choices = body.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices else None
+    finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+    message = choice.get("message") if isinstance(choice, dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    if finish_reason == "length":
+        # The provider hit the output ceiling and cut the answer off. It billed
+        # for the work, but a rerun truncates identically, so this is a billable
+        # failure the caller must not retry.
+        return _failure(
+            "token_limit",
+            retryable=False,
+            mode=mode,
+            latency_ms=latency_ms,
+            billable=True,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            provider_cost_micros=cost_micros,
+        )
     if not isinstance(content, str):
         return _failure(
             "invalid_response",

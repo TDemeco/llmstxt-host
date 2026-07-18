@@ -74,6 +74,29 @@ services:
       CHECK_INTERVAL_S: ${CHECK_INTERVAL_S:-86400}
       # The scheduler runs inside the worker and bounds each tick by this cap.
       MAX_PENDING_JOBS: ${MAX_PENDING_JOBS:-100}
+      # Model enhancement runs in the worker. Every value falls back to the code
+      # default, so the stack runs the deterministic pipeline with no .env entry.
+      # The key is empty and the daily budget is zero out of the box, so nothing
+      # reaches a provider until an operator fills both in. Reasoning effort is
+      # left out on purpose: it must stay unset to send no value, which an empty
+      # compose default could not express.
+      LLM_PROVIDER_NAME: ${LLM_PROVIDER_NAME:-openrouter}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://openrouter.ai/api/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_DESCRIBE_MODEL: ${LLM_DESCRIBE_MODEL:-}
+      LLM_DESCRIBE_RESPONSE_MODE: ${LLM_DESCRIBE_RESPONSE_MODE:-structured}
+      LLM_SYNTHESIZE_MODEL: ${LLM_SYNTHESIZE_MODEL:-}
+      LLM_SYNTHESIZE_RESPONSE_MODE: ${LLM_SYNTHESIZE_RESPONSE_MODE:-structured}
+      LLM_DESCRIBE_TEXT_CHARS: ${LLM_DESCRIBE_TEXT_CHARS:-6000}
+      LLM_DESCRIBE_BATCH_SIZE: ${LLM_DESCRIBE_BATCH_SIZE:-10}
+      LLM_DESCRIBE_OUTPUT_TOKENS: ${LLM_DESCRIBE_OUTPUT_TOKENS:-1200}
+      LLM_SYNTHESIZE_OUTPUT_TOKENS: ${LLM_SYNTHESIZE_OUTPUT_TOKENS:-4096}
+      LLM_GENERATION_TOKEN_BUDGET: ${LLM_GENERATION_TOKEN_BUDGET:-120000}
+      LLM_DAILY_BUDGET_MICROS: ${LLM_DAILY_BUDGET_MICROS:-0}
+      LLM_DESCRIBE_INPUT_MICROS_PER_MILLION: ${LLM_DESCRIBE_INPUT_MICROS_PER_MILLION:-0}
+      LLM_DESCRIBE_OUTPUT_MICROS_PER_MILLION: ${LLM_DESCRIBE_OUTPUT_MICROS_PER_MILLION:-0}
+      LLM_SYNTHESIZE_INPUT_MICROS_PER_MILLION: ${LLM_SYNTHESIZE_INPUT_MICROS_PER_MILLION:-0}
+      LLM_SYNTHESIZE_OUTPUT_MICROS_PER_MILLION: ${LLM_SYNTHESIZE_OUTPUT_MICROS_PER_MILLION:-0}
     depends_on:
       migrate:
         condition: service_completed_successfully

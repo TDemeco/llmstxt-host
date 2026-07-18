@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -81,6 +82,30 @@ async def test_dispatch_prompt_json_builds_schema_prompt():
     assert "response_format" not in sent
     assert "Return only JSON matching this schema:" in sent["messages"][1]["content"]
     assert "reasoning_effort" not in sent
+
+
+@respx.mock
+async def test_dispatch_sends_max_tokens_when_set():
+    route = respx.post("https://llm.test/chat/completions").mock(
+        return_value=_chat_response('{"descriptions": []}')
+    )
+    await LLMClient("https://llm.test", "key").dispatch(
+        replace(REQUEST, max_output_tokens=1200),
+        mode="structured",
+        include_reasoning_effort=True,
+    )
+    assert json.loads(route.calls[0].request.content)["max_tokens"] == 1200
+
+
+@respx.mock
+async def test_dispatch_omits_max_tokens_when_none():
+    route = respx.post("https://llm.test/chat/completions").mock(
+        return_value=_chat_response('{"descriptions": []}')
+    )
+    await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert "max_tokens" not in json.loads(route.calls[0].request.content)
 
 
 @respx.mock
@@ -488,3 +513,60 @@ def test_extract_json_text_skips_stray_leading_brace():
 def test_extract_json_text_strips_wrapper_then_skips_stray_brace():
     content = "<think>maybe { here</think>\nAnswer { look:\n{\"a\": 1}\ndone"
     assert json.loads(extract_json_text(content)) == {"a": 1}
+
+
+@respx.mock
+async def test_dispatch_length_finish_reason_is_billable_token_limit():
+    body = {
+        "choices": [{"message": {"content": "partial answer"}, "finish_reason": "length"}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 1200},
+    }
+    respx.post("https://llm.test/chat/completions").mock(
+        return_value=httpx.Response(200, json=body)
+    )
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchFailure)
+    assert result.error_kind == "token_limit"
+    assert result.retryable is False
+    assert result.billable is True
+    assert result.input_tokens == 100
+    assert result.output_tokens == 1200
+
+
+@respx.mock
+async def test_dispatch_context_overflow_400_is_token_limit():
+    respx.post("https://llm.test/chat/completions").mock(
+        return_value=httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "This model's maximum context length is 8192 tokens",
+                    "code": "context_length_exceeded",
+                }
+            },
+        )
+    )
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchFailure)
+    assert result.error_kind == "token_limit"
+    assert result.retryable is False
+    assert result.billable is False
+
+
+@respx.mock
+async def test_dispatch_context_overflow_message_only_is_token_limit():
+    respx.post("https://llm.test/chat/completions").mock(
+        return_value=httpx.Response(
+            400, json={"error": "prompt exceeds the maximum context length for this model"}
+        )
+    )
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchFailure)
+    assert result.error_kind == "token_limit"
+    assert result.retryable is False

@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import Field
 from pydantic_settings import BaseSettings
 
@@ -11,8 +13,48 @@ class Settings(BaseSettings):
     probe_concurrency: int = Field(default=10, gt=0)
     page_cap: int = Field(default=100, gt=0)
 
+    # Model enhancement. Every secret and rate defaults to empty or zero, so a
+    # stack with no configuration runs the deterministic pipeline and never
+    # contacts a provider. The live deployment fills these in after the model
+    # evaluation picks concrete identifiers and a spend ceiling.
+    llm_provider_name: str = "openrouter"
+    llm_base_url: str = "https://openrouter.ai/api/v1"
+    llm_api_key: str = ""
+    llm_describe_model: str = ""
+    llm_describe_reasoning_effort: str | None = None
+    llm_describe_response_mode: Literal["structured", "prompt_json"] = "structured"
+    llm_synthesize_model: str = ""
+    llm_synthesize_reasoning_effort: str | None = None
+    llm_synthesize_response_mode: Literal["structured", "prompt_json"] = "structured"
+    llm_describe_text_chars: int = Field(default=6000, gt=0)
+    llm_describe_batch_size: int = Field(default=10, gt=0, le=10)
+    llm_describe_output_tokens: int = Field(default=1200, gt=0)
+    llm_synthesize_output_tokens: int = Field(default=4096, gt=0)
+    llm_generation_token_budget: int = Field(default=120000, gt=0)
+    llm_daily_budget_micros: int = Field(default=0, ge=0)
+    llm_describe_input_micros_per_million: int = Field(default=0, ge=0)
+    llm_describe_output_micros_per_million: int = Field(default=0, ge=0)
+    llm_synthesize_input_micros_per_million: int = Field(default=0, ge=0)
+    llm_synthesize_output_micros_per_million: int = Field(default=0, ge=0)
+
     @property
     def sqlalchemy_database_url(self) -> str:
         # SQLAlchemy picks its driver from the URL scheme. The plain form
         # stays in the environment because psycopg and procrastinate want it.
         return self.database_url.replace("postgresql://", "postgresql+psycopg://", 1)
+
+    @property
+    def llm_configured(self) -> bool:
+        # Provider traffic needs a key, both model identifiers, and a positive
+        # rate for every tier and direction. Without a rate there is no safe
+        # spend estimate when the provider reports no cost, so a missing rate
+        # disables model calls rather than risking unbounded spend.
+        return bool(
+            self.llm_api_key
+            and self.llm_describe_model
+            and self.llm_synthesize_model
+            and self.llm_describe_input_micros_per_million > 0
+            and self.llm_describe_output_micros_per_million > 0
+            and self.llm_synthesize_input_micros_per_million > 0
+            and self.llm_synthesize_output_micros_per_million > 0
+        )
