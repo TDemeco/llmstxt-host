@@ -267,6 +267,20 @@ def test_optional_only_file_passes_strict_linter():
     assert manifest.sections[-1].name == "Optional"
 
 
+def test_empty_section_omitted_and_populated_sections_pass_strict():
+    # A section with an empty entries list never reaches the output as a bare
+    # header, while the sections that do carry entries render and clear the
+    # strict layer with no errors. This is the render side of the linter's
+    # empty section rule.
+    m = make_manifest()
+    m.sections.insert(1, Section("Blog", []))
+    out = render(m)
+    report = validate_generated_output(out)
+    assert report.errors == [] and report.warnings == []
+    assert "## Blog" not in out
+    assert "## Docs" in out and "## Optional" in out
+
+
 def test_builder_is_deterministic():
     assert build_manifest(*_classified_with_legal()) == build_manifest(*_classified_with_legal())
 

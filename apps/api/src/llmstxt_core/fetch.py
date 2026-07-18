@@ -13,7 +13,9 @@ it, results and errors name it). The wire URL carries the IP literal and
 never leaves this module.
 """
 import asyncio
+import io
 import ipaddress
+import re
 import socket
 import ssl
 import time
@@ -22,7 +24,9 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+import brotli
 import httpx
+import zstandard
 
 USER_AGENT = "llmstxt-host/0.1 (+https://llmstxt.host)"
 DEFAULT_ALLOWED_PORTS = frozenset({80, 443})
@@ -44,10 +48,6 @@ _GZIP_MAGIC = b"\x1f\x8b"
 # count. Cap how many we honor: a real concatenated body carries a handful, and
 # a body claiming thousands is junk we stop reading rather than pay for.
 _MAX_MEMBERS = 64
-
-# Content encodings we decode ourselves. Anything else (brotli, zstd, or a comma
-# list) is refused by name rather than handed to an unbounded external decoder.
-_SUPPORTED_ENCODINGS = frozenset({"", "identity", "gzip", "x-gzip", "deflate"})
 
 # NAT64 maps its low 32 bits onto IPv4, so 64:ff9b::7f00:1 reaches 127.0.0.1
 # on a dual-stack host while is_global still reports True. That is the one
@@ -229,30 +229,158 @@ def bounded_inflate(raw: bytes | bytearray, cap: int) -> bytes | None:
     return bytes(out)
 
 
+def bounded_brotli(raw: bytes | bytearray, cap: int) -> bytes | None:
+    """Decode a brotli body without ever letting the output grow past cap.
+    Returns None when the decoded size would exceed cap. Raises when the stream
+    ends before its final block, the way a truncated body arrives.
+
+    Each pull asks the decoder for at most the bytes left under the cap and
+    leaves the rest buffered, so a bomb inflates only far enough to trip the cap
+    check and never all at once. Mirrors bounded_inflate's contract for gzip.
+    """
+    d = brotli.Decompressor()
+    out = bytearray()
+    data: bytes | bytearray = raw
+    while True:
+        budget = cap + 1 - len(out)
+        chunk = d.process(data, budget)
+        # The whole input goes in on the first call and is buffered inside the
+        # decoder, so later pulls feed it nothing and just drain that buffer.
+        data = b""
+        out += chunk
+        if len(out) > cap:
+            return None
+        if d.is_finished():
+            return bytes(out)
+        if not chunk and d.can_accept_more_data():
+            raise ValueError("brotli stream ended before its final block")
+
+
+def bounded_zstd(raw: bytes | bytearray, cap: int) -> bytes | None:
+    """Decode a zstd body without ever letting the output grow past cap. Returns
+    None when the decoded size would exceed cap. Raises zstandard.ZstdError when
+    the stream ends before its final block, the way a truncated body arrives.
+
+    Reading cap + 1 bytes off the stream decoder stops a bomb at the boundary
+    instead of inflating the whole frame. Default stream_reader stops at the first
+    frame boundary, which is what an HTTP content-encoding zstd body is, so bytes
+    trailing a complete frame are tolerated the way gzip tolerates trailing junk.
+    """
+    raw = bytes(raw)
+    out = zstandard.ZstdDecompressor().stream_reader(io.BytesIO(raw)).read(cap + 1)
+    if len(out) > cap:
+        return None
+    # A truncated frame reads back as a clean short read with no error, unlike
+    # gzip and brotli which raise. Decode once more to confirm the frame closed
+    # before this counts as a success. The read above already proved the body
+    # fits under the cap, so this second pass stays bounded too.
+    check = zstandard.ZstdDecompressor().decompressobj()
+    check.decompress(raw)
+    if not check.eof:
+        raise zstandard.ZstdError("zstd stream ended before its final block")
+    return out
+
+
+# Each content-encoding we decode maps to its bounded decoder and the errors
+# that decoder raises on a corrupt or truncated body. Every decoder shares one
+# contract: return the decoded bytes, None when the output would exceed the
+# cap, or raise one of these on broken input.
+_DecoderEntry = tuple[Callable[[bytes | bytearray, int], bytes | None], tuple[type[Exception], ...]]
+_DECODERS: dict[str, _DecoderEntry] = {
+    "gzip": (bounded_inflate, (zlib.error,)),
+    "x-gzip": (bounded_inflate, (zlib.error,)),
+    "deflate": (bounded_inflate, (zlib.error,)),
+    "br": (bounded_brotli, (brotli.error, ValueError)),
+    "zstd": (bounded_zstd, (zstandard.ZstdError,)),
+}
+
+# What we will accept on the wire, read off the decoder table so the two cannot
+# drift: adding a decoder without updating this set would refuse the encoding
+# before the decoder ever ran. We still ask for identity and never advertise the
+# compressed forms, but a server that sends one anyway gets decoded rather than
+# refused, so a healthy page is not reported unreachable. Advertising them
+# instead would let a cooperating server compress a large page past the cap and
+# have it dropped, where identity would have truncated it and kept the first
+# bytes. Anything else, a comma list of encodings included, is still refused by
+# name rather than handed to an external decoder.
+_SUPPORTED_ENCODINGS = frozenset({"", "identity"}) | _DECODERS.keys()
+
+
 def _decode_body(url: str, encoding: str, raw: bytes | bytearray, cap: int) -> bytes | FetchFailure:
     """Turn wire bytes into content bytes, honoring content-encoding ourselves.
 
     Reading raw bytes and decoding here on purpose bypasses httpx's automatic
-    decoders. If a brotli or zstd library gets installed later, httpx would
-    otherwise start decoding those transparently with a worse expansion ratio
-    than the cases handled below, past the reach of the raw cap.
+    decoders. Every decoder above is bounded, so peak output stays under the cap
+    no matter how a body inflates, which httpx's own decoders would not promise.
     """
     if encoding in ("", "identity"):
         return bytes(raw)
-    if encoding in ("gzip", "x-gzip", "deflate"):
+    entry = _DECODERS.get(encoding)
+    if entry is not None:
+        decoder, errors = entry
         try:
-            inflated = bounded_inflate(raw, cap)
-        except zlib.error as exc:
+            decoded = decoder(raw, cap)
+        except errors as exc:
             return FetchFailure(url=url, kind="transport", detail=f"corrupt {encoding} body: {exc}")
-        if inflated is None:
+        if decoded is None:
             return FetchFailure(url=url, kind="body_cap", detail=f"decoded body over {cap} bytes")
-        return inflated
-    # We requested identity and will not hand untrusted bytes to an unbounded
-    # external decoder, so brotli, zstd, and anything unknown are refused. A
-    # comma list like "gzip, gzip" is not one supported token either, so it
-    # lands here on purpose rather than being unwrapped layer by layer. This is
-    # a policy refusal, not a size event, and never retried.
+        return decoded
+    # We requested identity and will not hand untrusted bytes to an unknown
+    # decoder, so an encoding we do not recognize is refused. A comma list like
+    # "gzip, gzip" is not one supported token either, so it lands here on purpose
+    # rather than being unwrapped layer by layer. This is a policy refusal, not a
+    # size event, and never retried.
     return FetchFailure(url=url, kind="encoding", detail=f"unsupported content-encoding {encoding!r}")
+
+
+# A charset named inside an early HTML <meta> tag. Matches the value in both the
+# <meta charset="x"> short form and the http-equiv form that carries the charset
+# inside its content-type string, quoted or bare.
+_META_CHARSET = re.compile(rb'charset\s*=\s*["\']?\s*([a-zA-Z0-9_.:\-]+)', re.IGNORECASE)
+
+
+def _decode_text(body: bytes, http_charset: str | None, content_type: str) -> str:
+    """Decode a body to text, picking the charset the way a browser does.
+
+    Precedence follows the WHATWG order: a byte-order mark first, then the HTTP
+    charset, then an early <meta charset> for HTML, then a UTF-8 fallback. Every
+    step replaces malformed bytes rather than failing, so a mislabeled page still
+    yields text. Consulting the meta tag matters because a header with no charset
+    otherwise decodes a windows-1252 page as UTF-8 and mangles it.
+    """
+    # A byte-order mark names the encoding outright and outranks every header.
+    # Check UTF-32 before UTF-16, since the UTF-16 LE mark is a prefix of the
+    # UTF-32 LE one. The UTF-16 and UTF-32 codecs strip their own mark, and
+    # utf-8-sig drops the UTF-8 one.
+    if body.startswith(b"\x00\x00\xfe\xff") or body.startswith(b"\xff\xfe\x00\x00"):
+        return body.decode("utf-32", errors="replace")
+    if body.startswith(b"\xef\xbb\xbf"):
+        return body.decode("utf-8-sig", errors="replace")
+    if body.startswith(b"\xff\xfe") or body.startswith(b"\xfe\xff"):
+        return body.decode("utf-16", errors="replace")
+    if http_charset:
+        try:
+            return body.decode(http_charset, errors="replace")
+        except (LookupError, ValueError):
+            # A name that is not a codec at all (charset=not-a-codec) raises
+            # LookupError, and a name that looks up but still cannot decode
+            # (charset=undefined) raises UnicodeError, a ValueError. Both fall
+            # through to the meta tag and the UTF-8 fallback rather than failing
+            # the fetch.
+            pass
+    if "html" in content_type.lower():
+        # Scan only the first 1024 bytes, the WHATWG prescan bound, so this stays
+        # cheap and never walks a whole large page.
+        match = _META_CHARSET.search(body[:1024])
+        if match is not None:
+            try:
+                return body.decode(match.group(1).decode("ascii", errors="replace"), errors="replace")
+            except (LookupError, ValueError):
+                # Same as the HTTP charset above: an unknown name raises
+                # LookupError, and a name like "undefined" that looks up but
+                # cannot decode raises UnicodeError. Fall through to UTF-8.
+                pass
+    return body.decode("utf-8", errors="replace")
 
 
 async def _system_resolve(host: str, port: int) -> list[str]:
@@ -371,16 +499,12 @@ class Fetcher:
         response = result.response
         body = result.body
         assert body is not None  # a full fetch always reads a body
-        try:
-            text = body.decode(response.charset_encoding or "utf-8", errors="replace")
-        except LookupError:
-            # A bogus charset (charset=not-a-codec) makes decode raise
-            # LookupError. Fall back to utf-8 rather than failing the fetch.
-            text = body.decode("utf-8", errors="replace")
+        content_type = response.headers.get("content-type", "")
+        text = _decode_text(body, response.charset_encoding, content_type)
         return FetchedResponse(
             url=result.url,
             status=response.status_code,
-            content_type=response.headers.get("content-type", ""),
+            content_type=content_type,
             etag=response.headers.get("etag"),
             last_modified=response.headers.get("last-modified"),
             content=body,

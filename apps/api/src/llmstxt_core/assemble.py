@@ -3,6 +3,10 @@
 Names and notes come from crawled titles and model output, both untrusted, so
 we sanitize so no string can escape the link-list structure. Rendering is
 deterministic: identical manifests produce byte-identical output.
+
+An H2 is emitted only for a section that has at least one entry, which is the
+same contract the strict linter enforces: no header ever ships without a link
+under it.
 """
 import urllib.parse
 

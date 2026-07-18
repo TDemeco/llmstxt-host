@@ -95,6 +95,16 @@ def test_hard_drop_reason_pagination_segment_or_query():
     assert hard_drop_reason("https://s.test/blog?page=3") == "pagination query"
 
 
+def test_hard_drop_reason_wordpress_paged_query():
+    # WordPress numbers its archive pages with paged=<n>, so it drops the same
+    # as page=<n>. The optional d must not reach past those two: pages= is a
+    # different key and paged= with no number is not pagination.
+    assert hard_drop_reason("https://s.test/blog?paged=2") == "pagination query"
+    assert hard_drop_reason("https://s.test/blog?page=2") == "pagination query"
+    assert hard_drop_reason("https://s.test/blog?pages=2") is None
+    assert hard_drop_reason("https://s.test/blog?paged=abc") is None
+
+
 def test_locale_variants_drop_when_root_has_no_locale():
     # The kubernetes.io shape: the root lives at /, so /vi/docs and /zh-cn/docs
     # are translated copies while /docs is the original.

@@ -14,6 +14,7 @@ from llmstxt_core.discover import (
     sibling_host,
 )
 from llmstxt_core.fetch import CrawlLimits, Fetcher
+from llmstxt_core.pipeline import outcome_of
 
 HTML = "<html><head><title>{t}</title></head><body><p>hello world content here</p>{links}</body></html>"
 
@@ -502,11 +503,14 @@ async def test_prefix_allowance_keeps_a_flood_from_starving_a_small_prefix():
 # --- sitemap index sweep ---
 
 async def test_bounded_index_sweep_caps_children_and_prefers_recent():
-    # 25 child sitemaps but only the first 20 are swept. The 20 swept children
-    # carry 40 same-depth pages: p00-p19 old, p20-p39 recent. Preselection
-    # keeps the 20 most recent, so the frontier (which orders by depth then
-    # URL, never lastmod) picks from those. A page low in URL order but old loses its slot.
-    children = "".join(f"<sitemap><loc>https://site.test/sm-{i}.xml</loc></sitemap>" for i in range(25))
+    # 25 child sitemaps but only 20 are swept. The children carry no lastmod of
+    # their own, so they rank by loc, and the zero padded names make that order
+    # match the source order: sm-00..sm-19 win and sm-20..sm-24, past the cap,
+    # drop. The 20 swept children carry 40 pages at the same depth: p00-p19 old,
+    # p20-p39 recent. Preselection keeps the 20 most recent, so the frontier
+    # (which orders by depth then URL, never lastmod) picks from those. A page low
+    # in URL order but old loses its slot.
+    children = "".join(f"<sitemap><loc>https://site.test/sm-{i:02d}.xml</loc></sitemap>" for i in range(25))
     index = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
@@ -523,9 +527,9 @@ async def test_bounded_index_sweep_caps_children_and_prefers_recent():
             loc = f"https://site.test/s/p{j:02d}"
             entries.append((loc, "2020-01-01" if j < 20 else "2026-06-01"))
             routes[f"site.test/s/p{j:02d}"] = _html()
-        routes[f"site.test/sm-{i}.xml"] = httpx.Response(200, text=sitemap_lastmod(entries))
+        routes[f"site.test/sm-{i:02d}.xml"] = httpx.Response(200, text=sitemap_lastmod(entries))
     for i in range(20, 25):
-        routes[f"site.test/sm-{i}.xml"] = httpx.Response(200, text=sitemap(f"https://site.test/over-{i}"))
+        routes[f"site.test/sm-{i:02d}.xml"] = httpx.Response(200, text=sitemap(f"https://site.test/over-{i}"))
         routes[f"site.test/over-{i}"] = _html()
     # attempt_cap pinned high so the sweep of twenty children is not cut off by the
     # default 3x page_cap budget (page_cap here is deliberately tiny).
@@ -535,6 +539,7 @@ async def test_bounded_index_sweep_caps_children_and_prefers_recent():
     await fetcher.aclose()
     assert sum(1 for c in fetcher.calls if c.startswith("site.test/sm-")) == 20  # child cap
     assert not any(c.startswith("site.test/over-") for c in fetcher.calls)  # past the cap, never swept
+    assert any("25 children" in detail for _, detail in result.diagnostics)  # omission recorded
     kept = {p.url for p in result.pages}
     assert "https://site.test/s/p20" in kept   # recent, survives preselection
     assert "https://site.test/s/p00" not in kept  # lowest URL but old, dropped in preselection
@@ -868,7 +873,8 @@ async def test_declared_sitemap_cap_limits_candidates_and_records():
     await fetcher.aclose()
     tried = [c for c in fetcher.calls if c.startswith("site.test/sm-")]
     assert len(tried) == 10  # only the first ten declared sitemaps are tried
-    assert any("15 sitemaps" in detail for _, detail in result.errors)
+    assert any("15 sitemaps" in detail for _, detail in result.diagnostics)
+    assert not result.errors  # the omission is a policy note, never a fetch error
 
 
 async def test_robots_origin_key_ignores_default_port():
@@ -979,7 +985,7 @@ async def test_robots_unsupported_encoding_leaves_the_crawl_unrestricted():
     # whole site disallow.
     routes = {
         "site.test/robots.txt": httpx.Response(
-            200, text="User-agent: *\nDisallow: /", headers={"content-encoding": "br"}
+            200, text="User-agent: *\nDisallow: /", headers={"content-encoding": "compress"}
         ),
         "site.test/sitemap.xml": httpx.Response(404),
         "site.test/": _html(links='<a href="/private">p</a>'),
@@ -1423,3 +1429,189 @@ async def test_sitemap_with_only_root_falls_back_to_bfs():
     result = await run(routes)
     assert result.discovery == "bfs"
     assert "https://site.test/a" in {p.url for p in result.pages}
+
+
+# --- robustness fixes: diagnostics vs errors, bad roots, empty pages ---
+
+async def test_over_cap_declared_sitemaps_note_is_a_diagnostic_not_an_error():
+    # Eleven declared sitemaps trip the cap, but the first already yields pages.
+    # The omission note is a policy diagnostic, so errors stays empty and the run
+    # is not partial: outcome_of with no report says the render is worth trying.
+    declared = "".join(f"Sitemap: https://site.test/sm-{i}.xml\n" for i in range(11))
+    routes: dict[str, _Route] = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(200, text="User-agent: *\n" + declared),
+        "site.test/sm-0.xml": httpx.Response(200, text=sitemap("https://site.test/a", "https://site.test/b")),
+        "site.test/a": _html(),
+        "site.test/b": _html(),
+    }
+    for i in range(1, 11):
+        routes[f"site.test/sm-{i}.xml"] = httpx.Response(404)
+    result = await run(routes)
+    assert result.errors == []  # the cap note is not a fetch failure
+    assert any("11 sitemaps" in detail for _, detail in result.diagnostics)
+    assert outcome_of(result, None) is None  # nothing blocks the render, so not partial
+    assert "https://site.test/a" in {p.url for p in result.pages}
+
+
+async def test_malformed_ipv6_root_is_a_root_error_not_a_crash():
+    # A root URL with an unterminated IPv6 literal never parses. The crawl must
+    # report it as a root error and derive no host from it, never raise.
+    result = await run({}, root="https://[::1")
+    assert result.root_error
+    assert not result.pages
+
+
+async def test_root_adopts_locale_at_exactly_two_thirds():
+    # Two of three in scope links carry /en/, exactly two thirds, which now
+    # clears the adoption bar. The root adopts "en", so its /en/ pages survive
+    # rather than dropping as variants of an unrooted site.
+    links = '<a href="/en/docs">d</a><a href="/en/api">a</a><a href="/contact">c</a>'
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": _html(links=links),
+        "site.test/en/docs": _html(),
+        "site.test/en/api": _html(),
+        "site.test/contact": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert result.root_locale == "en"
+    kept = {p.url for p in result.pages}
+    assert "https://site.test/en/docs" in kept
+    assert "https://site.test/en/api" in kept
+
+
+async def test_titleless_page_with_body_text_is_kept():
+    # A discovered page with real body text but no <title> still has something
+    # to render, so it is kept, not dropped as an empty shell.
+    notitle = httpx.Response(
+        200,
+        text="<html><body><p>real content words here to render</p></body></html>",
+        headers={"content-type": "text/html"},
+    )
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": _html(links='<a href="/notitle">n</a>'),
+        "site.test/notitle": notitle,
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert "https://site.test/notitle" in {p.url for p in result.pages}
+
+
+async def test_empty_shell_root_still_crawls_its_sitemap():
+    # An SPA style shell homepage extracts to nothing, but its sitemap still
+    # lists real pages. The empty root must not abort discovery: the sitemap is
+    # fetched, its pages are kept, and the shell root stays as the home anchor.
+    shell = httpx.Response(
+        200,
+        text='<html><head></head><body><div id="app"></div></body></html>',
+        headers={"content-type": "text/html"},
+    )
+    routes = {
+        "site.test/": shell,
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(
+            200, text=sitemap("https://site.test/a", "https://site.test/b", "https://site.test/c")
+        ),
+        "site.test/a": _html(),
+        "site.test/b": _html(),
+        "site.test/c": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert "site.test/sitemap.xml" in fetcher.calls  # the empty root did not abort discovery
+    assert result.discovery == "sitemap"
+    assert result.kept >= 3
+    kept = {p.url for p in result.pages}
+    assert {"https://site.test/a", "https://site.test/b", "https://site.test/c"} <= kept
+    assert "https://site.test/" in kept  # the shell root stays as the home anchor
+    assert outcome_of(result, None) is None  # real pages kept, so not no_html
+
+
+async def test_empty_shell_root_alone_is_no_html():
+    # The counterpart with no sitemap and no links: the shell root is the only
+    # page, so it is dropped and the run reports no_html rather than shipping a
+    # file that is only an empty home entry.
+    shell = httpx.Response(
+        200,
+        text='<html><head></head><body><div id="app"></div></body></html>',
+        headers={"content-type": "text/html"},
+    )
+    routes = {
+        "site.test/": shell,
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+    }
+    result = await run(routes)
+    assert result.kept == 0
+    assert outcome_of(result, None) == ("no_html", None)
+
+
+async def test_sitemap_index_ranks_recent_child_ahead_of_the_cap():
+    # 22 child sitemaps, only 20 fetched. A child with a recent lastmod sits last
+    # in source order, past the cut, but recency ranking pulls it into the swept
+    # set, so its pages appear and the omission is recorded.
+    child_lines = [f"<sitemap><loc>https://site.test/sm-{i:02d}.xml</loc></sitemap>" for i in range(21)]
+    # The recent child is last in source order but newest by lastmod.
+    child_lines.append(
+        "<sitemap><loc>https://site.test/sm-21.xml</loc><lastmod>2026-06-01</lastmod></sitemap>"
+    )
+    index = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        f"{''.join(child_lines)}</sitemapindex>"
+    )
+    routes: dict[str, _Route] = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(200, text=index),
+    }
+    for i in range(21):
+        routes[f"site.test/sm-{i:02d}.xml"] = httpx.Response(200, text=sitemap(f"https://site.test/p-{i:02d}"))
+        routes[f"site.test/p-{i:02d}"] = _html()
+    routes["site.test/sm-21.xml"] = httpx.Response(200, text=sitemap("https://site.test/p-recent"))
+    routes["site.test/p-recent"] = _html()
+    limits = CrawlLimits(politeness_delay=0, page_cap=30, attempt_cap=200)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    kept = {p.url for p in result.pages}
+    assert "https://site.test/p-recent" in kept  # recent child swept despite source order
+    assert "site.test/sm-21.xml" in fetcher.calls  # the recent child was fetched
+    assert sum(1 for c in fetcher.calls if c.startswith("site.test/sm-")) == 20  # child cap
+    assert any("22 children" in detail for _, detail in result.diagnostics)
+
+
+async def test_thin_sitemap_recovers_by_expanding_links():
+    # A sitemap of one section root keeps only a few pages and never follows
+    # links. With budget left the crawl expands the links of what it kept, and it
+    # has to keep following: /a links to /b, /b links to /c. Recovery only seeds
+    # /b directly, so /c comes in only if /b's own links feed back the way BFS
+    # would. That makes /c the pin for transitive expansion, not a single hop.
+    routes = {
+        "site.test/": _html(),
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(200, text=sitemap("https://site.test/a")),
+        "site.test/a": _html(links='<a href="/b">b</a>'),
+        "site.test/b": _html(links='<a href="/c">c</a>'),
+        "site.test/c": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    kept = {p.url for p in result.pages}
+    assert result.discovery == "sitemap"  # still sitemap seeded, truthfully
+    assert "https://site.test/b" in kept
+    assert "https://site.test/c" in kept  # only reached by following /b's own links
+    assert any("expanded links to recover" in detail for _, detail in result.diagnostics)

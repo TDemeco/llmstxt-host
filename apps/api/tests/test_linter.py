@@ -166,6 +166,24 @@ def test_strict_rejects_marker_only_fields(text):
     assert validate_generated_output(text).errors != []
 
 
+SECTION_NO_ENTRIES = "# X\n\n> Summary.\n\n## Docs\n"
+
+
+def test_strict_rejects_section_with_no_entries():
+    # A header with no link under it can only come from a broken render, so the
+    # strict layer rejects it while the permissive layer stays silent.
+    assert validate_spec(SECTION_NO_ENTRIES).errors == []
+    errors = validate_generated_output(SECTION_NO_ENTRIES).errors
+    assert any("Section has no entries" in e for e in errors)
+
+
+def test_strict_accepts_sections_that_all_carry_entries():
+    # Every H2 in the canonical file has an entry under it, so the empty section
+    # rule never fires on a well-formed render.
+    report = validate_generated_output(CANONICAL)
+    assert report.errors == []
+
+
 PROSE_IN_SECTION = (
     "# X\n\n> Summary.\n\n## Docs\n\n"
     "Some prose inside the section.\n\n"

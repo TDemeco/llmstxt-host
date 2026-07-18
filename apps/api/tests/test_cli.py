@@ -82,6 +82,16 @@ def test_scheme_in_query_string_still_gets_https_prefix(capsys):
     assert captured.out.startswith("# ")
 
 
+def test_malformed_ipv6_url_exits_unreachable(capsys):
+    # A malformed IPv6 root maps to unreachable (exit 4) with no traceback,
+    # never a usage error or an uncaught crash.
+    code = main(["https://[::1", "--json"], fetcher=_local_fetcher())
+    captured = capsys.readouterr()
+    assert code == 4
+    decoded = json.loads(captured.out)
+    assert decoded["outcome"] == "unreachable"
+
+
 def test_cli_help_exits_zero_as_installed_module():
     result = subprocess.run(
         [sys.executable, "-m", "llmstxt_core.pipeline", "--help"],

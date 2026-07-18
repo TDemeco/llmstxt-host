@@ -7,9 +7,11 @@ import ssl
 import time
 import zlib
 
+import brotli
 import httpx
 import pytest
 import trustme
+import zstandard
 
 from llmstxt_core.fetch import (
     DEFAULT_ALLOWED_PORTS,
@@ -558,11 +560,102 @@ async def test_trailing_bytes_with_gzip_magic_after_stream_are_ignored():
     assert outcome.content == original
 
 
-@pytest.mark.parametrize("encoding", ["br", "gzip, gzip"])
+async def test_brotli_force_send_decodes_to_text():
+    # A server may send brotli anyway despite our Accept-Encoding: identity. We
+    # never advertise it, but we decode it rather than report a healthy page
+    # unreachable, the same way gzip and deflate are decoded when sent anyway.
+    original = "<html><body><p>hello brotli café</p></body></html>".encode()
+    headers = {"content-encoding": "br", "content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=brotli.compress(original))}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchedResponse)
+    assert outcome.content == original
+    assert "hello brotli café" in outcome.text
+
+
+async def test_zstd_force_send_decodes_to_text():
+    original = "<html><body><p>hello zstd café</p></body></html>".encode()
+    compressed = zstandard.ZstdCompressor().compress(original)
+    headers = {"content-encoding": "zstd", "content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=compressed)}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchedResponse)
+    assert outcome.content == original
+    assert "hello zstd café" in outcome.text
+
+
+async def test_brotli_body_over_decoded_cap_aborts():
+    # A brotli bomb: a tiny wire body that inflates far past the cap. The raw
+    # bytes fit under the cap, so only bounding the DECODED size aborts, which is
+    # the point of decoding through a bounded decoder.
+    body_cap = 10_000
+    bomb = brotli.compress(b"\x00" * (40 * 1024 * 1024))
+    assert len(bomb) < body_cap
+    headers = {"content-encoding": "br", "content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=bomb)}) as server:
+        fetcher = loopback_fetcher(server, CrawlLimits(politeness_delay=0, body_cap=body_cap))
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "body_cap"
+
+
+async def test_corrupt_brotli_body_is_transport():
+    # A brotli body cut short decodes cleanly up to the break but never reaches
+    # its final block, so it surfaces as a broken stream, a transient transport
+    # fault that retries once, not a valid short page.
+    full = brotli.compress(b"repeat this line so the body has some length\n" * 400)
+    half = full[: len(full) // 2]
+    headers = {"content-encoding": "br", "content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=half)}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "transport"
+    assert "corrupt" in outcome.detail.lower()
+    assert len(server.exchanges) == 2
+
+
+async def test_zstd_body_over_decoded_cap_aborts():
+    # The zstd counterpart of the brotli bomb: a tiny wire body that expands far
+    # past the cap. The raw bytes fit under the cap, so only bounding the DECODED
+    # size aborts, which is what keeps the memory bound for each fetch honest.
+    body_cap = 10_000
+    bomb = zstandard.ZstdCompressor().compress(b"\x00" * (40 * 1024 * 1024))
+    assert len(bomb) < body_cap
+    headers = {"content-encoding": "zstd", "content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=bomb)}) as server:
+        fetcher = loopback_fetcher(server, CrawlLimits(politeness_delay=0, body_cap=body_cap))
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "body_cap"
+
+
+async def test_corrupt_zstd_body_is_transport():
+    # A zstd frame cut short decodes cleanly up to the break but never reaches its
+    # final block. Unlike gzip and brotli it reads back with no error, so the
+    # decoder checks the frame actually closed and surfaces the truncation as a
+    # transient transport fault that retries once, not a valid short page.
+    full = zstandard.ZstdCompressor().compress(b"repeat this line so the body has some length\n" * 400)
+    half = full[: len(full) // 2]
+    headers = {"content-encoding": "zstd", "content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=half)}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "transport"
+    assert "corrupt" in outcome.detail.lower()
+    assert len(server.exchanges) == 2
+
+
+@pytest.mark.parametrize("encoding", ["compress", "gzip, gzip"])
 async def test_unsupported_content_encoding_is_refused(encoding):
-    # We never installed a brotli decoder, and a comma list like "gzip, gzip"
-    # is not a supported token either, so both parametrized values are refused
-    # by name rather than silently decoded.
+    # A token we do not decode (Unix compress) and a comma list like "gzip, gzip"
+    # are both refused by name rather than handed to an external decoder or
+    # unwrapped layer by layer.
     headers = {"content-encoding": encoding, "content-type": "text/html"}
     async with LoopbackServer(routes={"/": Route(headers=headers, body=b"whatever")}) as server:
         fetcher = loopback_fetcher(server)
@@ -621,6 +714,94 @@ async def test_malformed_charset_falls_back_to_utf8():
         await fetcher.aclose()
     assert isinstance(outcome, FetchedResponse)
     assert "hi" in outcome.text
+
+
+# --- charset sniffing when the HTTP header omits one ---
+
+async def test_meta_charset_used_when_header_omits_charset():
+    # A header of text/html with no charset plus a windows-1252 body declaring
+    # its own charset in a meta tag. Decoding as UTF-8 would mangle the é, so the
+    # meta declaration must be consulted.
+    body = '<html><head><meta charset="windows-1252"><title>café</title></head><body>x</body></html>'.encode(
+        "windows-1252"
+    )
+    headers = {"content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=body)}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchedResponse)
+    assert "café" in outcome.text
+
+
+async def test_http_charset_wins_over_meta():
+    # The header names UTF-8 and the body is UTF-8, but a meta tag claims
+    # windows-1252. The HTTP charset outranks the meta, so the é stays intact.
+    body = '<html><head><meta charset="windows-1252"><title>café</title></head></html>'.encode()
+    headers = {"content-type": "text/html; charset=utf-8"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=body)}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchedResponse)
+    assert "café" in outcome.text
+    assert "Ã©" not in outcome.text  # the windows-1252 misread never happened
+
+
+async def test_invalid_http_charset_falls_through_to_meta():
+    # A bogus HTTP charset does not fail the fetch and does not swallow the meta
+    # tag: the decode falls through to the valid windows-1252 the body declares.
+    body = '<html><head><meta charset="windows-1252"><title>café</title></head></html>'.encode("windows-1252")
+    headers = {"content-type": "text/html; charset=not-a-codec"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=body)}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchedResponse)
+    assert "café" in outcome.text
+
+
+async def test_undecodable_http_charset_falls_back_to_utf8():
+    # "undefined" is a registered codec name, so codecs.lookup accepts it, but
+    # decoding through it raises UnicodeError even with errors="replace". A
+    # sloppy origin can leak a JS undefined into the header, so the decode must
+    # fall through to UTF-8 rather than let that exception crash the fetch.
+    headers = {"content-type": "text/html; charset=undefined"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=b"<p>hi</p>")}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchedResponse)
+    assert "hi" in outcome.text
+
+
+async def test_undecodable_meta_charset_falls_back_to_utf8():
+    # The meta path has the same trap: a <meta charset="undefined"> looks up but
+    # cannot decode, so the sniff must fall through to UTF-8 instead of raising.
+    body = b'<html><head><meta charset="undefined"><title>x</title></head><body><p>hi</p></body></html>'
+    headers = {"content-type": "text/html"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=body)}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchedResponse)
+    assert "hi" in outcome.text
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16"])
+async def test_bom_decodes_regardless_of_header(encoding):
+    # A byte-order mark names the encoding outright and outranks a wrong header.
+    # Both bodies carry a BOM, and the header lies with a mismatched charset, so
+    # only honoring the BOM keeps the é intact and drops the mark from the text.
+    body = "<title>café</title>".encode(encoding)
+    headers = {"content-type": "text/html; charset=iso-8859-1"}
+    async with LoopbackServer(routes={"/": Route(headers=headers, body=body)}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, FetchedResponse)
+    assert "café" in outcome.text
+    assert "\ufeff" not in outcome.text  # the BOM is stripped, not carried into the text
 
 
 # --- shared client jar must not leak cookies across logical hosts on one IP ---
@@ -849,7 +1030,7 @@ async def test_unsupported_encoding_refused_without_reading_body():
     # the headers and closes, only the first chunk or two ever leaves. The bytes
     # it managed to send stay far under the whole body.
     big = b"x" * (1024 * 1024)
-    headers = {"content-encoding": "br", "content-type": "text/html"}
+    headers = {"content-encoding": "compress", "content-type": "text/html"}
     async with LoopbackServer(routes={"/": Route(headers=headers, body=big, chunk_delay=0.02)}) as server:
         fetcher = loopback_fetcher(server)
         outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
