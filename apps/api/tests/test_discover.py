@@ -150,6 +150,22 @@ async def test_robots_denied_root_never_requested():
     assert "site.test/" not in fetcher.calls  # root never fetched under a full disallow
 
 
+async def test_truncate_chars_governs_the_stored_extract():
+    # A nondefault truncate_chars must reach extract_page rather than fall back
+    # to its 5000 default. A page whose text runs far past a small limit proves
+    # the crawl limit is what bounds the stored extract, guarding the wiring
+    # that would otherwise make the crawl's own truncate_chars a placebo.
+    body = (
+        "<html><head><title>T</title></head><body><main><p>"
+        + ("word " * 400)
+        + "</p></main></body></html>"
+    )
+    routes = {"site.test/": httpx.Response(200, text=body, headers={"content-type": "text/html"})}
+    result = await run(routes, limits=CrawlLimits(politeness_delay=0, page_cap=1, truncate_chars=40))
+    assert result.pages
+    assert len(result.pages[0].extract.truncated_text) <= 40
+
+
 async def test_redirect_collapse_by_final_url():
     routes = {
         "site.test/": _html(),

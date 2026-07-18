@@ -39,6 +39,13 @@ services:
     command: ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]
     environment:
       DATABASE_URL: postgresql://llmstxt:llmstxt@postgres:5432/llmstxt
+      # Submit and scheduling knobs. Each falls back to the code default when
+      # the variable is unset, so the stack runs with no .env entry for them.
+      CHECK_INTERVAL_S: ${CHECK_INTERVAL_S:-86400}
+      MAX_TRACKED_SITES: ${MAX_TRACKED_SITES:-10000}
+      MAX_PENDING_JOBS: ${MAX_PENDING_JOBS:-100}
+      PROBE_DEADLINE_S: ${PROBE_DEADLINE_S:-10}
+      PROBE_CONCURRENCY: ${PROBE_CONCURRENCY:-10}
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -57,6 +64,16 @@ services:
     environment:
       DATABASE_URL: postgresql://llmstxt:llmstxt@postgres:5432/llmstxt
       PYTHONUNBUFFERED: "1"
+      # The procrastinate CLI reads this natively, so no command flag is needed.
+      # One async worker runs this many jobs at once, times the replica count.
+      PROCRASTINATE_WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}
+      # PAGE_CAP bounds every crawl the worker runs. CHECK_INTERVAL_S is carried
+      # too so both services read one value, even though the interval stamped on
+      # a site is set by the API at submit. Both fall back to the code default.
+      PAGE_CAP: ${PAGE_CAP:-100}
+      CHECK_INTERVAL_S: ${CHECK_INTERVAL_S:-86400}
+      # The scheduler runs inside the worker and bounds each tick by this cap.
+      MAX_PENDING_JOBS: ${MAX_PENDING_JOBS:-100}
     depends_on:
       migrate:
         condition: service_completed_successfully

@@ -6,6 +6,7 @@ unchanged site must return the same pages, or monitoring mints phantom
 versions from ordering noise alone. Every ordering key is deterministic and
 ties break on the normalized URL.
 """
+import asyncio
 import heapq
 import zlib
 from dataclasses import dataclass, field
@@ -383,7 +384,7 @@ class _Crawl:
             self.non_html.append((final, root_outcome.content_type))
             return self._result()
 
-        root_page = self._build_page(final, root_outcome)
+        root_page = await self._build_page(final, root_outcome)
         self.pages.append(root_page)
         self.final_seen.add(final)
         self.enqueued.add(final)
@@ -680,7 +681,7 @@ class _Crawl:
             return
         if outcome is None:
             return
-        page = self._keep(outcome)
+        page = await self._keep(outcome)
         if page is None:
             return
         self.pages.append(page)
@@ -705,7 +706,7 @@ class _Crawl:
             # A redirect that lands back on the primary host proves the sibling
             # is the same site.
             confirmed = _host(final) == self.primary_host
-            page = self._keep(outcome)
+            page = await self._keep(outcome)
             if not confirmed and page is not None:
                 canonical = self._canonical_of(page, final)
                 confirmed = canonical is not None and _host(canonical) == self.primary_host
@@ -758,7 +759,7 @@ class _Crawl:
             self.fetched += 1
         return outcome
 
-    def _keep(self, response: FetchedResponse) -> CrawledPage | None:
+    async def _keep(self, response: FetchedResponse) -> CrawledPage | None:
         final = _normalize(response.url)
         if response.status >= 400:
             self.errors.append((final, f"HTTP {response.status}"))
@@ -773,7 +774,7 @@ class _Crawl:
             return None
         if final in self.final_seen:
             return None
-        page = self._build_page(final, response)
+        page = await self._build_page(final, response)
         identity = self._identity(page, final)
         if identity in self.identities:
             # Same content already kept under another URL, whether or not that
@@ -783,14 +784,24 @@ class _Crawl:
         self.identities.add(identity)
         return page
 
-    def _build_page(self, url: str, response: FetchedResponse) -> CrawledPage:
+    async def _build_page(self, url: str, response: FetchedResponse) -> CrawledPage:
+        # Both extractors parse the whole page, pure CPU work that would block
+        # the event loop. Under several crawls sharing one worker loop that
+        # parse could stall the heartbeat long enough to trip the stalled job
+        # sweep, so hand both parses to a thread and let the loop keep serving
+        # the other crawls. truncate_chars is passed through so the crawl limit
+        # governs the stored extract rather than the extractor's own default.
+        extract = await asyncio.to_thread(
+            extract_page, url, response.text, self.limits.truncate_chars
+        )
+        links = await asyncio.to_thread(extract_links, url, response.text)
         return CrawledPage(
-            extract=extract_page(url, response.text, self.limits.truncate_chars),
+            extract=extract,
             content_type=response.content_type,
             etag=response.etag,
             last_modified=response.last_modified,
             redirect_chain=response.redirect_chain,
-            links=extract_links(url, response.text),
+            links=links,
             truncated=response.truncated,
         )
 

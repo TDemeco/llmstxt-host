@@ -1,3 +1,4 @@
+from datetime import timedelta
 from types import SimpleNamespace
 
 import procrastinate.exceptions
@@ -6,8 +7,10 @@ import psycopg
 import pytest
 import sqlalchemy.exc
 from procrastinate.testing import InMemoryConnector
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from api import tasks
+from api.orm import Site, utcnow
 
 
 def test_run_pipeline_only_retries_transient_db_errors():
@@ -180,3 +183,156 @@ async def test_defer_admission_skips_a_running_job():
         worker_id = await app.job_manager.register_worker()
         await app.job_manager.fetch_job(queues=None, worker_id=worker_id)
         assert await tasks.defer_run_pipeline(app, 7) is False
+
+
+# --- scheduler --------------------------------------------------------------
+
+def test_scheduler_registered_and_periodic():
+    assert "api.tasks.schedule_due_sites" in tasks.app.tasks
+    crons = {
+        periodic.task.name: periodic.cron
+        for periodic in tasks.app.periodic_registry.periodic_tasks.values()
+    }
+    assert crons["api.tasks.schedule_due_sites"] == tasks.SCHEDULER_CRON
+
+
+def test_scheduler_holds_queueing_lock_and_no_execution_lock():
+    # The queueing lock keeps overlapping ticks from stacking, but no execution
+    # lock: a worker dying mid-tick must not freeze every later tick.
+    task = tasks.app.tasks["api.tasks.schedule_due_sites"]
+    assert task.queueing_lock == "schedule_due_sites"
+    assert task.lock is None
+
+
+class SchedulerManager:
+    """Stands in for the job manager the tick reads active jobs from. Jobs only
+    need a lock, which is all busy_locks looks at."""
+
+    def __init__(self, todo=(), doing=()):
+        self._by_status = {"todo": list(todo), "doing": list(doing)}
+
+    async def list_jobs_async(self, task=None, status=None, lock=None):
+        return list(self._by_status.get(status, []))
+
+
+def _active(*site_ids, status="doing"):
+    jobs = [SimpleNamespace(lock=f"site:{site_id}") for site_id in site_ids]
+    return SchedulerManager(**{status: jobs})
+
+
+async def _seed_site(engine, host, *, due=True, overdue_by_s=3600):
+    # A due site sits overdue_by_s into the past, so ordering tests rank several
+    # due sites by how far back their next check fell. A not-due site sits ahead.
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        async with session.begin():
+            when = (
+                utcnow() - timedelta(seconds=overdue_by_s)
+                if due
+                else utcnow() + timedelta(days=1)
+            )
+            site = Site(host=host, root_url=f"https://{host}/", next_check_at=when)
+            session.add(site)
+        return site.id
+
+
+async def _run_tick(app_or_manager, monkeypatch, engine):
+    monkeypatch.setattr(tasks, "get_engine", lambda: engine)
+    context = SimpleNamespace(app=SimpleNamespace(job_manager=app_or_manager))
+    await tasks.app.tasks["api.tasks.schedule_due_sites"].func(context, timestamp=0)
+
+
+def _record_defers(deferred, *, fail_on=None):
+    # Stands in for defer_run_pipeline and records every site the tick queued.
+    # With fail_on set it raises for that one site, to prove the tick survives a
+    # single failing defer and carries on with the rest.
+    async def fake_defer(app, site_id):
+        if site_id == fail_on:
+            raise RuntimeError("queue hiccup")
+        deferred.append(site_id)
+        return True
+
+    return fake_defer
+
+
+async def test_scheduler_defers_a_due_site(engine, monkeypatch):
+    site_id = await _seed_site(engine, "due.test")
+    with tasks.app.replace_connector(InMemoryConnector()) as app:
+        monkeypatch.setattr(tasks, "get_engine", lambda: engine)
+        await tasks.schedule_due_sites.func(SimpleNamespace(app=app), timestamp=0)
+        rows = list(await app.job_manager.list_jobs_async(lock=f"site:{site_id}"))
+    assert [row.task_name for row in rows] == ["run_pipeline"]
+
+
+async def test_scheduler_skips_a_not_due_site(engine, monkeypatch):
+    site_id = await _seed_site(engine, "later.test", due=False)
+    with tasks.app.replace_connector(InMemoryConnector()) as app:
+        monkeypatch.setattr(tasks, "get_engine", lambda: engine)
+        await tasks.schedule_due_sites.func(SimpleNamespace(app=app), timestamp=0)
+        assert not list(await app.job_manager.list_jobs_async(lock=f"site:{site_id}"))
+
+
+async def test_scheduler_recovers_a_site_whose_submit_defer_failed(engine, monkeypatch):
+    # The submit committed the row but its defer failed, so the site is due now
+    # with no versions and no job rows. The tick is the only path that heals it.
+    site_id = await _seed_site(engine, "orphan.test")
+    with tasks.app.replace_connector(InMemoryConnector()) as app:
+        assert not list(await app.job_manager.list_jobs_async(lock=f"site:{site_id}"))
+        monkeypatch.setattr(tasks, "get_engine", lambda: engine)
+        await tasks.schedule_due_sites.func(SimpleNamespace(app=app), timestamp=0)
+        rows = list(await app.job_manager.list_jobs_async(lock=f"site:{site_id}"))
+    assert len(rows) == 1
+    assert rows[0].queueing_lock == f"site:{site_id}"
+
+
+async def test_two_ticks_against_a_due_site_yield_one_job(engine, monkeypatch):
+    site_id = await _seed_site(engine, "due.test")
+    with tasks.app.replace_connector(InMemoryConnector()) as app:
+        monkeypatch.setattr(tasks, "get_engine", lambda: engine)
+        await tasks.schedule_due_sites.func(SimpleNamespace(app=app), timestamp=0)
+        # The first tick's job now sits in todo, so the second tick sees the site
+        # as busy and excludes it, deferring nothing more.
+        await tasks.schedule_due_sites.func(SimpleNamespace(app=app), timestamp=0)
+        rows = list(await app.job_manager.list_jobs_async(lock=f"site:{site_id}"))
+    assert len(rows) == 1
+
+
+async def test_scheduler_excludes_a_site_with_an_active_job(engine, monkeypatch):
+    busy_id = await _seed_site(engine, "busy.test")
+    free_id = await _seed_site(engine, "free.test")
+    deferred = []
+    monkeypatch.setattr(tasks, "defer_run_pipeline", _record_defers(deferred))
+    await _run_tick(_active(busy_id), monkeypatch, engine)
+    assert deferred == [free_id]
+
+
+@pytest.mark.parametrize(
+    "cap, active_ids, deferred_count",
+    [
+        (2, (), 2),  # no active jobs, so all of headroom (the cap) is free
+        (5, (9998, 9999), 3),  # two jobs already running leave headroom of three
+        (1, (999,), 0),  # one running job fills the cap, so headroom is zero
+    ],
+)
+async def test_scheduler_defers_up_to_headroom_most_overdue_first(
+    engine, monkeypatch, cap, active_ids, deferred_count
+):
+    # Four due sites, most overdue first. The tick defers only as many as the
+    # room left under the cap allows, always the most overdue of the batch.
+    monkeypatch.setenv("MAX_PENDING_JOBS", str(cap))
+    site_ids = [
+        await _seed_site(engine, f"s{i}.test", overdue_by_s=4000 - i * 1000)
+        for i in range(4)
+    ]
+    deferred = []
+    monkeypatch.setattr(tasks, "defer_run_pipeline", _record_defers(deferred))
+    await _run_tick(_active(*active_ids), monkeypatch, engine)
+    assert deferred == site_ids[:deferred_count]
+
+
+async def test_scheduler_survives_one_failing_defer(engine, monkeypatch):
+    first = await _seed_site(engine, "first.test", overdue_by_s=3000)
+    second = await _seed_site(engine, "second.test", overdue_by_s=2000)
+    deferred = []
+    monkeypatch.setattr(tasks, "defer_run_pipeline", _record_defers(deferred, fail_on=first))
+    await _run_tick(SchedulerManager(), monkeypatch, engine)
+    assert deferred == [second]
