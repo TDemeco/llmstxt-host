@@ -1,2 +1,2 @@
 [tool.uv.workspace]
-members = ["apps/api", "poc"]
+members = ["apps/api"]

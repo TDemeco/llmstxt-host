@@ -25,10 +25,6 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
-    # Drop the base file's initdb mount. The prototype bootstrap creates a poc
-    # role with a fixed password, which has no place in a production cluster.
-    volumes: !override
-      - pgdata:/var/lib/postgresql
 
   # No restart policy: migrate runs once and exits 0, and unless-stopped would
   # loop it on that clean exit.

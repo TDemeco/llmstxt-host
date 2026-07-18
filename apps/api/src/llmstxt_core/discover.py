@@ -134,7 +134,7 @@ def _first_segment(url: str) -> str:
 _TLD = tldextract.TLDExtract(suffix_list_urls=(), extra_suffixes=("test",))
 
 
-def _sibling_host(host: str) -> str | None:
+def sibling_host(host: str) -> str | None:
     # Scope stretches to one sibling: a registrable apex and its www form,
     # paired by adding or dropping a leading www. The Public Suffix List splits
     # the apex from its suffix, so a suffix spanning several labels like
@@ -151,6 +151,37 @@ def _sibling_host(host: str) -> str | None:
     if host == f"www.{apex}":
         return apex
     return None
+
+
+# The drift check treats a multi-tenant suffix like github.io as the line
+# between owners, so user1.github.io and user2.github.io read as separate
+# registrable domains. That needs the Public Suffix List private section, which
+# the sibling extractor above leaves out. Still offline like the other one, no
+# network fetch of the suffix list.
+_PSL_TLD = tldextract.TLDExtract(
+    suffix_list_urls=(), extra_suffixes=("test",), include_psl_private_domains=True
+)
+
+
+def _registrable_domain(host: str) -> str | None:
+    ext = _PSL_TLD(host)
+    if not ext.suffix or not ext.domain:
+        return None
+    return f"{ext.domain}.{ext.suffix}"
+
+
+def same_registrable_domain(a: str, b: str) -> bool:
+    # Two hosts share an owner when they draw the same registrable domain, the
+    # apex the Public Suffix List sets just under its suffix. A site that later
+    # moves onto app.example.com still counts as example.com, while a jump to a
+    # different domain does not. A host with no registrable domain, an IP literal
+    # or a bare name like localhost, has no owner to share and must match the
+    # other host exactly.
+    a_domain = _registrable_domain(a)
+    b_domain = _registrable_domain(b)
+    if a_domain is None or b_domain is None:
+        return a == b
+    return a_domain == b_domain
 
 
 def _looks_gzip(content: bytes) -> bool:
@@ -284,7 +315,7 @@ class _Crawl:
         self.root_input = normalized_root if normalized_root is not None else root_url
         self.root_url = self.root_input
         self.primary_host = _host(self.root_input)
-        self.sibling_host: str | None = _sibling_host(self.primary_host)
+        self.sibling_host: str | None = sibling_host(self.primary_host)
         self.root_locale: str | None = url_locale(self.root_input)
         self.nav_urls: frozenset[str] = frozenset()
         self.pages: list[CrawledPage] = []
@@ -338,7 +369,7 @@ class _Crawl:
         final = _normalize(root_outcome.url)
         self.root_url = final
         self.primary_host = _host(final)
-        self.sibling_host = _sibling_host(self.primary_host)
+        self.sibling_host = sibling_host(self.primary_host)
         # A redirect can land the root under a locale prefix, so read the
         # locale off the final URL, same as the host.
         self.root_locale = url_locale(final)

@@ -9,8 +9,9 @@ from llmstxt_core.discover import (
     _normalize,
     _parse_lastmod,
     _recency_rank,
-    _sibling_host,
     crawl,
+    same_registrable_domain,
+    sibling_host,
 )
 from llmstxt_core.fetch import CrawlLimits, Fetcher
 
@@ -121,7 +122,7 @@ def test_normalize_canonicalizes_url(raw, expected):
     assert _normalize(raw) == expected
 
 
-# --- ported PoC scenarios ---
+# --- crawl discovery scenarios ---
 
 async def test_sitemap_first():
     routes = {
@@ -1104,14 +1105,31 @@ def test_sibling_host_pairs_apex_and_www_across_suffixes():
     # The apex and its www twin pair up through the Public Suffix List, so a
     # suffix spanning several labels like site.co.uk pairs too. A deeper
     # subdomain and an IP literal get no sibling.
-    assert _sibling_host("site.test") == "www.site.test"
-    assert _sibling_host("www.site.test") == "site.test"
-    assert _sibling_host("docs.site.test") is None
-    assert _sibling_host("www.docs.site.test") is None
-    assert _sibling_host("93.184.216.34") is None
-    assert _sibling_host("site.co.uk") == "www.site.co.uk"
-    assert _sibling_host("www.site.co.uk") == "site.co.uk"
-    assert _sibling_host("blog.example.co.uk") is None
+    assert sibling_host("site.test") == "www.site.test"
+    assert sibling_host("www.site.test") == "site.test"
+    assert sibling_host("docs.site.test") is None
+    assert sibling_host("www.docs.site.test") is None
+    assert sibling_host("93.184.216.34") is None
+    assert sibling_host("site.co.uk") == "www.site.co.uk"
+    assert sibling_host("www.site.co.uk") == "site.co.uk"
+    assert sibling_host("blog.example.co.uk") is None
+
+
+def test_same_registrable_domain_pairs_by_public_suffix_apex():
+    # A subdomain shares its owner's registrable domain, so a move onto
+    # app.example.com stays trusted while a different domain does not. A
+    # multi-tenant suffix keeps tenants apart: github.io users draw separate
+    # registrable domains. A host with no registrable domain (an IP literal or a
+    # single label like localhost) matches only itself.
+    assert same_registrable_domain("app.example.com", "example.com")
+    assert same_registrable_domain("example.com", "example.com")
+    assert same_registrable_domain("site.test", "app.site.test")
+    assert not same_registrable_domain("evil.test", "site.test")
+    assert not same_registrable_domain("user1.github.io", "user2.github.io")
+    assert same_registrable_domain("93.184.216.34", "93.184.216.34")
+    assert not same_registrable_domain("93.184.216.34", "example.com")
+    assert same_registrable_domain("localhost", "localhost")
+    assert not same_registrable_domain("localhost", "example.com")
 
 
 def test_lastmod_ordering_is_timezone_independent(monkeypatch):

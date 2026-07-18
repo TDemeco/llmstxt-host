@@ -1,14 +1,14 @@
 # llms.txt platform
 
-Generates a curated, spec conformant llms.txt for a website. The command line
-generator already skips regeneration when nothing that shapes the output has
-changed, and the FastAPI service is growing toward the same. The project is a
-monorepo: the service alongside the original end-to-end generator, which lives
-on as a CLI until the service absorbs its work.
+Generates a curated, spec conformant llms.txt for a website, with change
+detection that regenerates only when output-relevant inputs change. The
+project is growing into a platform: a monorepo with a FastAPI service and a
+shared pipeline that crawls a site and renders its llms.txt, run both from the
+command line and as a background queue task.
 
-Right now the API serves a health endpoint, the crawl and generation pipeline
-runs from the command line through `crawl-preview`, and the original
-generation flow still runs through the CLI under `poc/`.
+Right now the API serves a health endpoint, the pipeline runs from the command
+line through `crawl-preview`, and the same pipeline runs as a queue task that
+stores each crawl as an immutable version in the database.
 
 ## Layout
 
@@ -18,11 +18,7 @@ generation flow still runs through the CLI under `poc/`.
   `pipeline` module that ties them together.
 - `apps/web` : Next.js frontend, talking to the API through a typed client
   generated from the committed OpenAPI schema.
-- `poc` : the original CLI generator, kept as the prototype path while the
-  platform absorbs its work. Depends on the api project for `llmstxt_core` and
-  keeps its own database so its data never mixes with the platform's.
-- `docker/` : the container stack (Postgres, migrations, API, worker, web) and
-  the seed scripts.
+- `docker/` : the container stack (Postgres, migrations, API, worker, web).
 
 ## Setup
 
@@ -40,8 +36,8 @@ rebuilds after you change source; drop it on a fresh clone if you prefer:
 
 The stack has five services:
 
-- `postgres` : Postgres 18 on host port 5434. The seed creates two databases,
-  the platform's `llmstxt` and the CLI's `poc`.
+- `postgres` : Postgres 18 on host port 5434, holding the platform's `llmstxt`
+  database.
 - `migrate` : a one-shot job that installs the queue schema on a fresh database
   and runs `alembic upgrade head`. It is safe to run again: the queue-schema
   step is skipped once the tables exist, so a re-run is a clean no-op.
@@ -120,9 +116,8 @@ changing any route:
 `crawl-preview` runs the whole generation pipeline against a live site and
 prints the resulting llms.txt to stdout, with counters and diagnostics on
 stderr. It never touches the database, so it doubles as a quick probe of what
-the platform would ship for a site. Unlike the generator under `poc/` it calls
-no model: entry names and notes come straight from each page's extracted
-metadata.
+the platform would ship for a site. It calls no model: entry names and notes
+come straight from each page's extracted metadata.
 
     cd apps/api && uv run crawl-preview https://example.com
 
@@ -163,35 +158,13 @@ That reads `apps/api/openapi.json` and rewrites `src/lib/api/schema.d.ts`. Run
 schema and the generated types together so the checked-in client matches the
 API.
 
-## CLI generator
-
-The CLI uses its own `poc` database and reads its configuration from a `.env`
-file. Copy the example and add your API key:
-
-    cp .env.example .env
-    set -a; . .env; set +a
-
-    cd poc
-    uv run poc init-db
-    uv run poc generate https://example.com --direct
-    uv run poc check example.com --direct
-    uv run poc show example.com
-
-Queued mode runs the same work through a worker. Drop `--direct` so the command
-enqueues a job, then start a worker in a second terminal with the same
-environment:
-
-    set -a; . .env; set +a
-    uv run procrastinate --app poc.tasks.app worker
-
 ## Tests
 
-Each app runs its own suite. Run each from the repo root:
+The API suite runs from the repo root:
 
     (cd apps/api && uv run pytest)
-    (cd poc && uv run pytest)
 
-On pushes to main and on every pull request, GitHub Actions runs both suites against a
+On pushes to main and on every pull request, GitHub Actions runs the suite against a
 Postgres service and adds a type check, a lint pass, an OpenAPI drift check, a
 web build, and a smoke test that boots the full stack and probes the health
 endpoint through the web proxy.

@@ -1,10 +1,14 @@
 import base64
 import os
 import pathlib
+from datetime import timedelta
 
 import httpx
 import psycopg
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.orm import Page, Site, Version, utcnow
 from llmstxt_core.fetch import CrawlLimits, Fetcher
 
 FIXTURES = pathlib.Path(__file__).parent / "fixtures"
@@ -79,6 +83,9 @@ TEST_DB_URL = os.environ.get(
 ADMIN_DB_URL = os.environ.get(
     "API_ADMIN_DATABASE_URL", "postgresql://llmstxt:llmstxt@localhost:5434/llmstxt"
 )
+# SQLAlchemy needs the psycopg driver named in the URL, the raw libpq form the
+# rest of the tooling passes around does not.
+PSYCOPG_TEST_DB_URL = TEST_DB_URL.replace("postgresql://", "postgresql+psycopg://", 1)
 
 
 def ensure_test_db() -> None:
@@ -88,3 +95,44 @@ def ensure_test_db() -> None:
             conn.execute(f'CREATE DATABASE "{name}"')
         except psycopg.errors.DuplicateDatabase:
             pass
+
+
+def reset_to_bare_schema() -> None:
+    # Start every migration test from an empty schema, so the run proves the
+    # migration builds every table from nothing rather than leaning on a table
+    # a previous test left behind.
+    ensure_test_db()
+    with psycopg.connect(TEST_DB_URL, autocommit=True) as conn:
+        conn.execute("drop schema public cascade")
+        conn.execute("create schema public")
+
+
+async def backdate(engine, site_id):
+    # Simulate a due site: a run only closes out when next_check_at has passed,
+    # so pull it into the past between two closeouts.
+    async with AsyncSession(engine) as session:
+        async with session.begin():
+            site = await session.get(Site, site_id)
+            site.next_check_at = utcnow() - timedelta(days=2)
+
+
+async def versions(engine, site_id):
+    async with AsyncSession(engine) as session:
+        return list(
+            (
+                await session.execute(
+                    select(Version).where(Version.site_id == site_id).order_by(Version.number)
+                )
+            ).scalars()
+        )
+
+
+async def pages(engine, site_id):
+    async with AsyncSession(engine) as session:
+        return list(
+            (
+                await session.execute(
+                    select(Page).where(Page.site_id == site_id).order_by(Page.url)
+                )
+            ).scalars()
+        )
