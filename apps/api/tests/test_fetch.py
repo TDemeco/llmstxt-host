@@ -17,6 +17,7 @@ from llmstxt_core.fetch import (
     FetchedResponse,
     Fetcher,
     FetchFailure,
+    ProbeResult,
     _decode_body,
     bounded_inflate,
     address_allowed,
@@ -118,7 +119,10 @@ async def test_blocked_ip_literals_refused():
     assert fetcher.attempts == 0
 
 
-async def test_redirect_hop_resolving_private_refused_at_that_hop():
+@pytest.mark.parametrize("entry", ["fetch", "probe"])
+async def test_redirect_hop_resolving_private_refused_at_that_hop(entry):
+    # fetch and probe share the same walk, so both must refuse a redirect that
+    # lands on a private address at exactly that hop.
     async with LoopbackServer(
         routes={"/a": Route(status=301, headers={"location": "http://internal.test/"})}
     ) as server:
@@ -133,7 +137,7 @@ async def test_redirect_hop_resolving_private_refused_at_that_hop():
             address_policy=lambda ip: str(ip) == "127.0.0.1",
             allowed_ports=frozenset({server.port, 80}),
         )
-        outcome = await fetcher.fetch(f"http://site.test:{server.port}/a")
+        outcome = await getattr(fetcher, entry)(f"http://site.test:{server.port}/a")
         await fetcher.aclose()
     assert isinstance(outcome, FetchFailure) and outcome.kind == "blocked"
     assert outcome.redirect_chain == [f"http://site.test:{server.port}/a"]
@@ -336,10 +340,13 @@ async def test_attempt_cap_refuses_new_requests():
     assert isinstance(second, FetchFailure) and second.kind == "attempt_cap"
 
 
-async def test_deadline_refuses_new_requests():
+@pytest.mark.parametrize("entry", ["fetch", "probe"])
+async def test_deadline_refuses_new_requests(entry):
+    # An expired deadline refuses the first request through either entry, before
+    # any attempt is counted.
     async with LoopbackServer() as server:
         fetcher = loopback_fetcher(server, CrawlLimits(politeness_delay=0, crawl_deadline=0))
-        outcome = await fetcher.fetch(f"http://site.test:{server.port}/")
+        outcome = await getattr(fetcher, entry)(f"http://site.test:{server.port}/")
         await fetcher.aclose()
     assert isinstance(outcome, FetchFailure) and outcome.kind == "deadline"
     assert fetcher.attempts == 0
@@ -971,3 +978,71 @@ async def test_ipv6_wire_path_brackets_host_header():
         await fetcher.aclose()
     assert isinstance(outcome, FetchedResponse)
     assert server.exchanges[0].headers["host"] == f"[::1]:{server.port}"
+
+
+# --- probe: identity check that reads no body but still walks redirects ---
+
+async def test_probe_root_returns_final_url_and_status():
+    async with LoopbackServer() as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.probe(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, ProbeResult)
+    assert outcome.status == 200
+    assert outcome.final_url == f"http://site.test:{server.port}/"
+    assert len(server.exchanges) == 1
+
+
+async def test_probe_lands_final_url_on_the_last_redirect_hop():
+    async with LoopbackServer(
+        routes={"/a": Route(status=302, headers={"location": "/b"}), "/b": Route()}
+    ) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.probe(f"http://site.test:{server.port}/a")
+        await fetcher.aclose()
+    assert isinstance(outcome, ProbeResult)
+    assert outcome.status == 200
+    assert outcome.final_url == f"http://site.test:{server.port}/b"
+    assert [e.target for e in server.exchanges] == ["/a", "/b"]
+
+
+async def test_probe_returns_terminal_4xx_status():
+    # A 404 is the origin's answer, not a probe failure. The API layer decides
+    # what a terminal status means, so the probe just reports it.
+    async with LoopbackServer(routes={"/": Route(status=404)}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.probe(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, ProbeResult)
+    assert outcome.status == 404
+    assert len(server.exchanges) == 1
+
+
+async def test_probe_walks_full_redirect_chain_under_small_attempt_cap():
+    # A page_cap=1 fetcher derives attempt_cap=3, but a probe must still follow a
+    # legitimate landing chain up to redirect_hops. The probe grants its own walk
+    # enough attempts, so a four redirect chain (five rounds) lands instead of
+    # tripping the cap derived from the page budget partway through.
+    async with LoopbackServer(routes=_redirect_routes(4)) as server:
+        fetcher = loopback_fetcher(server, CrawlLimits(page_cap=1, politeness_delay=0))
+        outcome = await fetcher.probe(f"http://site.test:{server.port}/r0")
+        await fetcher.aclose()
+    assert isinstance(outcome, ProbeResult)
+    assert outcome.status == 200
+    assert outcome.final_url == f"http://site.test:{server.port}/r4"
+    assert [e.target for e in server.exchanges] == [f"/r{i}" for i in range(5)]
+
+
+async def test_probe_never_reads_the_body():
+    # The server dribbles its body a chunk at a time. The probe returns at the
+    # response headers and closes the connection, so only the first chunk or two
+    # ever leaves before the writes fail. Pinning bytes_sent far under the body
+    # proves probe cost does not scale with body size.
+    big = b"x" * (1024 * 1024)
+    async with LoopbackServer(routes={"/": Route(body=big, chunk_delay=0.02)}) as server:
+        fetcher = loopback_fetcher(server)
+        outcome = await fetcher.probe(f"http://site.test:{server.port}/")
+        await fetcher.aclose()
+    assert isinstance(outcome, ProbeResult)
+    assert outcome.status == 200
+    assert server.bytes_sent < 100_000

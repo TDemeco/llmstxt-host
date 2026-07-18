@@ -138,7 +138,29 @@ class FetchFailure:
     redirect_chain: list[str] = field(default_factory=list)
 
 
+@dataclass
+class ProbeResult:
+    """What a probe learns without reading a body: where the redirect walk
+    landed and the status it answered with. No redirect chain here, FetchFailure
+    carries that for the failure cases."""
+
+    final_url: str
+    status: int
+
+
 FetchOutcome = FetchedResponse | FetchFailure
+
+
+@dataclass
+class _Terminal:
+    """The last hop of a redirect walk, before either public method shapes it.
+    body is None for a probe, which stops at the headers and never reads it."""
+
+    url: str
+    response: httpx.Response
+    body: bytes | None
+    truncated: bool
+    chain: list[str]
 
 
 def _inflate_member(wbits: int, data: bytes | bytearray, out: bytearray, cap: int) -> tuple[bytes, bool]:
@@ -335,7 +357,78 @@ class Fetcher:
         politeness: bool = True,
         body_cap: int | None = None,
     ) -> FetchOutcome:
+        result = await self._walk(
+            url,
+            allow_url=allow_url,
+            max_hops=max_hops,
+            politeness=politeness,
+            body_cap=body_cap,
+            headers_only=False,
+            attempt_cap=None,
+        )
+        if isinstance(result, FetchFailure):
+            return result
+        response = result.response
+        body = result.body
+        assert body is not None  # a full fetch always reads a body
+        try:
+            text = body.decode(response.charset_encoding or "utf-8", errors="replace")
+        except LookupError:
+            # A bogus charset (charset=not-a-codec) makes decode raise
+            # LookupError. Fall back to utf-8 rather than failing the fetch.
+            text = body.decode("utf-8", errors="replace")
+        return FetchedResponse(
+            url=result.url,
+            status=response.status_code,
+            content_type=response.headers.get("content-type", ""),
+            etag=response.headers.get("etag"),
+            last_modified=response.headers.get("last-modified"),
+            content=body,
+            text=text,
+            redirect_chain=result.chain,
+            truncated=result.truncated,
+        )
+
+    async def probe(self, url: str) -> ProbeResult | FetchFailure:
+        """Walk the redirects like fetch, with the same validation at each hop,
+        but stop at the final hop's status and headers without reading the body.
+        Used to confirm an origin serves something and to learn its landing
+        host before committing to crawl it. The walk gets its own attempt
+        allowance so a full redirect chain lands even when a small page cap
+        derives a tighter attempt budget."""
+        attempt_cap = self.limits.attempt_cap
+        assert attempt_cap is not None  # __post_init__ resolves it from page_cap
+        # The walk spends one attempt for each redirect hop, one for the terminal
+        # hop, and one more if the terminal answers 5xx and retries. Grant at
+        # least that many so a legitimate landing chain never trips the cap the
+        # crawl's page budget derived for fetches that read whole pages.
+        result = await self._walk(
+            url,
+            allow_url=None,
+            max_hops=None,
+            politeness=True,
+            body_cap=None,
+            headers_only=True,
+            attempt_cap=max(attempt_cap, self.limits.redirect_hops + 2),
+        )
+        if isinstance(result, FetchFailure):
+            return result
+        return ProbeResult(final_url=result.url, status=result.response.status_code)
+
+    async def _walk(
+        self,
+        url: str,
+        *,
+        allow_url: AllowUrl | None,
+        max_hops: int | None,
+        politeness: bool,
+        body_cap: int | None,
+        headers_only: bool,
+        attempt_cap: int | None,
+    ) -> _Terminal | FetchFailure:
         hops = self.limits.redirect_hops if max_hops is None else max_hops
+        cap = self.limits.attempt_cap if attempt_cap is None else attempt_cap
+        assert cap is not None  # __post_init__ resolves it from page_cap
         chain: list[str] = []
         try:
             logical = httpx.URL(url)
@@ -349,7 +442,7 @@ class Fetcher:
                 return FetchFailure(
                     url=str(logical), kind="disallowed", detail="vetoed by allow_url", redirect_chain=chain
                 )
-            outcome = await self._polite_round(logical, politeness, body_cap)
+            outcome = await self._polite_round(logical, politeness, body_cap, headers_only, cap)
             if isinstance(outcome, FetchFailure):
                 outcome.redirect_chain = chain
                 return outcome
@@ -372,24 +465,7 @@ class Fetcher:
                 chain.append(str(logical))
                 logical = target
                 continue
-            assert body is not None  # non-redirect rounds always carry one
-            try:
-                text = body.decode(response.charset_encoding or "utf-8", errors="replace")
-            except LookupError:
-                # A bogus charset (charset=not-a-codec) makes decode raise
-                # LookupError. Fall back to utf-8 rather than failing the fetch.
-                text = body.decode("utf-8", errors="replace")
-            return FetchedResponse(
-                url=str(logical),
-                status=response.status_code,
-                content_type=response.headers.get("content-type", ""),
-                etag=response.headers.get("etag"),
-                last_modified=response.headers.get("last-modified"),
-                content=body,
-                text=text,
-                redirect_chain=chain,
-                truncated=truncated,
-            )
+            return _Terminal(url=str(logical), response=response, body=body, truncated=truncated, chain=chain)
         return FetchFailure(
             url=str(logical), kind="redirect", detail=f"more than {hops} redirects", redirect_chain=chain
         )
@@ -412,42 +488,42 @@ class Fetcher:
         return None
 
     async def _polite_round(
-        self, logical: httpx.URL, politeness: bool, body_cap: int | None
+        self, logical: httpx.URL, politeness: bool, body_cap: int | None, headers_only: bool, attempt_cap: int
     ) -> tuple[httpx.Response, bytes | None, bool] | FetchFailure:
         # raw_host is the ASCII/punycode authority. The decoded .host would be
         # Unicode for an IDN, and that cannot go in a Host header or SNI. This
         # single value feeds DNS, politeness, the Host header, and SNI.
         host = logical.raw_host.decode("ascii").lower()
         if not politeness:
-            return await self._round_with_retry(logical, host, body_cap, wait=False)
+            return await self._round_with_retry(
+                logical, host, body_cap, wait=False, headers_only=headers_only, attempt_cap=attempt_cap
+            )
         lock = self._host_locks.setdefault(host, asyncio.Lock())
         async with lock:
-            return await self._round_with_retry(logical, host, body_cap, wait=True)
+            return await self._round_with_retry(
+                logical, host, body_cap, wait=True, headers_only=headers_only, attempt_cap=attempt_cap
+            )
 
     async def _round_with_retry(
-        self, logical: httpx.URL, host: str, body_cap: int | None, *, wait: bool
+        self, logical: httpx.URL, host: str, body_cap: int | None, *, wait: bool, headers_only: bool, attempt_cap: int
     ) -> tuple[httpx.Response, bytes | None, bool] | FetchFailure:
-        outcome = await self._one_round(logical, host, body_cap, wait=wait)
+        outcome = await self._one_round(logical, host, body_cap, wait=wait, headers_only=headers_only, attempt_cap=attempt_cap)
         retryable = (
             outcome.kind == "transport"
             if isinstance(outcome, FetchFailure)
             else outcome[0].status_code >= 500
         )
-        attempt_cap = self.limits.attempt_cap
-        assert attempt_cap is not None  # __post_init__ resolves it from page_cap
         # With no budget left the retry would only ever return attempt_cap, so
         # it would trade a real 5xx response for a meaningless cap failure.
         if not retryable or self.attempts >= attempt_cap:
             return outcome
         # One retry: the politeness delay is re-waited and resolution plus
         # validation re-run from scratch. A second failure is final.
-        return await self._one_round(logical, host, body_cap, wait=wait)
+        return await self._one_round(logical, host, body_cap, wait=wait, headers_only=headers_only, attempt_cap=attempt_cap)
 
     async def _one_round(
-        self, logical: httpx.URL, host: str, body_cap: int | None, *, wait: bool
+        self, logical: httpx.URL, host: str, body_cap: int | None, *, wait: bool, headers_only: bool, attempt_cap: int
     ) -> tuple[httpx.Response, bytes | None, bool] | FetchFailure:
-        attempt_cap = self.limits.attempt_cap
-        assert attempt_cap is not None  # __post_init__ resolves it from page_cap
         if self.attempts >= attempt_cap:
             return FetchFailure(url=str(logical), kind="attempt_cap", detail="fetch attempt cap reached")
         if self.remaining_time() <= 0:
@@ -527,6 +603,11 @@ class Fetcher:
                     break
                 assert response is not None  # the walk either connects or re-raises
                 if response.status_code in _REDIRECT_STATUSES:
+                    return response, None, False
+                if headers_only:
+                    # A probe wants the status and headers, nothing more. Return
+                    # before the encoding and body cap invariants, and let the
+                    # finally close the response without a byte read.
                     return response, None, False
                 encoding = response.headers.get("content-encoding", "").strip().lower()
                 if encoding not in _SUPPORTED_ENCODINGS:
