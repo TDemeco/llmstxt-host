@@ -1,10 +1,11 @@
 """SSRF-hardened fetcher: resolve, validate, connect by IP.
 
-The invariant is that the validated address is the connected address. Every
-request resolves the hostname itself, validates every returned record, and
-connects to one validated IP literal while carrying the original name in
-the Host header and TLS SNI. No second resolution exists, so a DNS answer
-that changes between check and use has nothing to win.
+The invariant is that every address the connect walk touches is a validated
+one. Every request resolves the hostname itself, validates every returned
+record, and connects only to those validated addresses, walking them in
+resolver order until one answers, all while carrying the original name in the
+Host header and TLS SNI. No second resolution exists, so a DNS answer that
+changes between check and use has nothing to win.
 
 URLs exist in two forms here and must never mix. The logical URL carries
 the hostname and is all callers ever see (redirect targets resolve against
@@ -25,6 +26,11 @@ import httpx
 
 USER_AGENT = "llmstxt-host/0.1 (+https://llmstxt.host)"
 DEFAULT_ALLOWED_PORTS = frozenset({80, 443})
+
+# A robots.txt can ask crawlers to wait this many seconds between hits. We honor
+# it, but cap it here: a hostile or absurd Crawl-delay would otherwise stall a
+# job for the whole crawl deadline while fetching almost nothing.
+CRAWL_DELAY_CEILING = 10.0
 
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -287,6 +293,9 @@ class Fetcher:
         self._deadline = time.monotonic() + limits.crawl_deadline
         self._host_locks: dict[str, asyncio.Lock] = {}
         self._last_request: dict[str, float] = {}
+        # The politeness delay for each host once a robots Crawl-delay raises it
+        # above the configured floor. A host with no entry falls back to it.
+        self._host_delay: dict[str, float] = {}
         self._client = httpx.AsyncClient(
             transport=transport,
             verify=verify,
@@ -304,6 +313,15 @@ class Fetcher:
 
     def remaining_time(self) -> float:
         return self._deadline - time.monotonic()
+
+    def note_crawl_delay(self, host: str, declared: float | None) -> None:
+        """Record a robots Crawl-delay for a host. The declared value is capped
+        at CRAWL_DELAY_CEILING, and the effective wait between hits is the
+        larger of that and the configured floor. A missing, zero, or negative
+        declaration leaves the floor in place."""
+        if declared is None or declared <= 0:
+            return
+        self._host_delay[host] = max(self.limits.politeness_delay, min(declared, CRAWL_DELAY_CEILING))
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -435,7 +453,8 @@ class Fetcher:
         if self.remaining_time() <= 0:
             return FetchFailure(url=str(logical), kind="deadline", detail="crawl deadline expired")
         if wait:
-            pause = self._last_request.get(host, float("-inf")) + self.limits.politeness_delay - time.monotonic()
+            delay = self._host_delay.get(host, self.limits.politeness_delay)
+            pause = self._last_request.get(host, float("-inf")) + delay - time.monotonic()
             if pause > 0:
                 # A pause that runs to or past the deadline would sleep the whole
                 # delay only to fail the recheck after. Fail now instead: nothing

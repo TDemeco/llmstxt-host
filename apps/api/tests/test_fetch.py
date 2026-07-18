@@ -909,6 +909,45 @@ async def test_politeness_wait_past_deadline_fails_without_sleeping():
     assert elapsed < delay  # the full politeness delay was never slept
 
 
+# --- robots Crawl-delay raises the wait for a host ---
+
+async def test_note_crawl_delay_honors_floor_ceiling_and_ignores_nonpositive():
+    from llmstxt_core.fetch import CRAWL_DELAY_CEILING
+
+    fetcher = Fetcher(CrawlLimits(politeness_delay=0.3))
+    try:
+        # Declared above the floor wins.
+        fetcher.note_crawl_delay("a.test", 2.0)
+        assert fetcher._host_delay["a.test"] == 2.0
+        # A huge declaration is capped at the ceiling.
+        fetcher.note_crawl_delay("b.test", 10_000.0)
+        assert fetcher._host_delay["b.test"] == CRAWL_DELAY_CEILING
+        # Below the configured floor, the floor holds.
+        fetcher.note_crawl_delay("c.test", 0.05)
+        assert fetcher._host_delay["c.test"] == 0.3
+        # None, zero, and negative leave no override, so the floor applies later.
+        for host, declared in [("d.test", None), ("e.test", 0), ("f.test", -5)]:
+            fetcher.note_crawl_delay(host, declared)
+            assert host not in fetcher._host_delay
+    finally:
+        await fetcher.aclose()
+
+
+async def test_crawl_delay_spaces_calls_beyond_the_configured_floor():
+    # A robots Crawl-delay noted for a host raises the wait above the small
+    # configured floor, so two calls to that host are spaced by the declared
+    # delay, not the floor.
+    declared = 0.3
+    async with LoopbackServer(routes={"/a": Route(), "/b": Route()}) as server:
+        fetcher = loopback_fetcher(server, CrawlLimits(politeness_delay=0.01))
+        fetcher.note_crawl_delay("site.test", declared)
+        await fetcher.fetch(f"http://site.test:{server.port}/a")
+        await fetcher.fetch(f"http://site.test:{server.port}/b")
+        await fetcher.aclose()
+    assert len(server.exchanges) == 2
+    assert server.exchanges[1].at - server.exchanges[0].at >= declared
+
+
 # --- IPv6 wire path: real socket, bracketed Host header ---
 
 def _can_bind_ipv6_loopback() -> bool:

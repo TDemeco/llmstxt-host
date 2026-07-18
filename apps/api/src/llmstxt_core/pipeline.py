@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 from llmstxt_core.assemble import render
 from llmstxt_core.classify import SECTION_BUCKETS, ClassifyResult, PageDecision, classify
-from llmstxt_core.discover import CrawledPage, CrawlResult, crawl
+from llmstxt_core.discover import CrawledPage, CrawlResult, RobotsDenyReason, crawl
 from llmstxt_core.fetch import CrawlLimits, Fetcher
 from llmstxt_core.linter import LintReport, validate_generated_output
 from llmstxt_core.models import ManifestEntry, RenderManifest, Section
@@ -53,11 +53,13 @@ Outcome = Literal[
 @dataclass
 class OfflineResult:
     outcome: Outcome
-    reason: Literal["partial_crawl", "truncated_content"] | None
+    # A short qualifier printed in parens after the outcome. The degraded
+    # reasons plus, for a robots denial, why our policy refused the site.
+    reason: Literal["partial_crawl", "truncated_content"] | RobotsDenyReason | None
     text: str  # rendered llms.txt, empty when the run fails before rendering
     manifest: RenderManifest | None  # None when the run fails before rendering
     report: LintReport | None  # None when the run fails before rendering
-    counters: dict[str, int]  # keys: "discovered", "attempted", "fetched", "kept", "truncated"
+    counters: dict[str, int]  # keys: "discovered", "attempted", "fetched", "kept", "truncated", "frontier_dropped"
     discovery: str  # "sitemap" or "bfs", the crawl's default before a sitemap lands
     thin_pages: list[str] = field(default_factory=list)
 
@@ -221,10 +223,13 @@ async def generate_offline(url: str, limits: CrawlLimits, *, fetcher: Fetcher | 
         "fetched": crawl_result.fetched,
         "kept": crawl_result.kept,
         "truncated": len(crawl_result.truncated_pages),
+        "frontier_dropped": crawl_result.frontier_dropped,
     }
     discovery = crawl_result.discovery
     if crawl_result.robots_denied:
-        return OfflineResult("robots_disallowed", None, "", None, None, counters, discovery)
+        return OfflineResult(
+            "robots_disallowed", crawl_result.robots_denied_reason, "", None, None, counters, discovery
+        )
     if crawl_result.root_error:
         return OfflineResult("unreachable", None, "", None, None, counters, discovery)
     if crawl_result.kept == 0:
@@ -256,7 +261,8 @@ def _diagnostics(result: OfflineResult) -> None:
     counters = result.counters
     line = (
         f"{result.outcome}: discovered {counters['discovered']}, attempted {counters['attempted']}, "
-        f"fetched {counters['fetched']}, kept {counters['kept']}, truncated {counters['truncated']}"
+        f"fetched {counters['fetched']}, kept {counters['kept']}, truncated {counters['truncated']}, "
+        f"frontier dropped {counters['frontier_dropped']}"
     )
     if result.reason is not None:
         line += f" ({result.reason})"

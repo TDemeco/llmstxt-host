@@ -440,24 +440,46 @@ async def test_frontier_bucket_rank_beats_depth_docs_over_misc():
     assert "https://site.test/docs/guide" in {p.url for p in result.pages}
 
 
-async def test_per_prefix_cap_under_pagination_flood():
-    # 40 /blog/ children plus 3 /docs/ children, and the dequeue cap for each prefix
-    # stops /blog/ at exactly 20 fetched, so it cannot starve /docs/.
-    blog = "".join(f'<a href="/blog/{i}">b{i}</a>' for i in range(40))
-    docs = "".join(f'<a href="/docs/{i}">d{i}</a>' for i in range(3))
+async def test_single_prefix_site_fills_the_page_budget():
+    # Everything lives under /docs/, more children than one round of the prefix
+    # allowance. The old hard per prefix cap stranded such a site at about 21
+    # pages. The soft allowance lifts that, so a budget of 30 must now fill all
+    # 30 rather than starving under one prefix.
+    docs = "".join(f'<a href="/docs/{i}">d{i}</a>' for i in range(60))
     routes = {"site.test/robots.txt": httpx.Response(404), "site.test/sitemap.xml": httpx.Response(404),
-              "site.test/": _html(links=blog + docs)}
-    for i in range(40):
-        routes[f"site.test/blog/{i}"] = _html()
-    for i in range(3):
+              "site.test/": _html(links=docs)}
+    for i in range(60):
         routes[f"site.test/docs/{i}"] = _html()
-    limits = CrawlLimits(politeness_delay=0, page_cap=100)
+    limits = CrawlLimits(politeness_delay=0, page_cap=30)
     fetcher = routed_fetcher(routes, limits)
     result = await crawl("https://site.test/", limits, fetcher=fetcher)
     await fetcher.aclose()
-    assert sum(1 for c in fetcher.calls if c.startswith("site.test/blog/")) == 20
+    assert len(result.pages) == 30  # the whole budget, not the old ~21 hard cap
+    assert result.limit_hit == "page_cap"
+
+
+async def test_prefix_allowance_keeps_a_flood_from_starving_a_small_prefix():
+    # /aaa/ floods 200 children and sorts ahead of /zzz/ (equal misc bucket and
+    # depth, so the URL tie-break puts aaa first). Without the prefix allowance
+    # for each round, the flood would eat the whole page budget before /zzz/ got a
+    # single slot. The allowance holds aaa to 20 in the first round, so all three
+    # /zzz/ pages survive, and later rounds still fill the rest of the budget.
+    flood = "".join(f'<a href="/aaa/{i:03d}">a{i}</a>' for i in range(200))
+    small = "".join(f'<a href="/zzz/{i}">z{i}</a>' for i in range(3))
+    routes = {"site.test/robots.txt": httpx.Response(404), "site.test/sitemap.xml": httpx.Response(404),
+              "site.test/": _html(links=flood + small)}
+    for i in range(200):
+        routes[f"site.test/aaa/{i:03d}"] = _html()
+    for i in range(3):
+        routes[f"site.test/zzz/{i}"] = _html()
+    limits = CrawlLimits(politeness_delay=0, page_cap=50)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
     kept = {p.url for p in result.pages}
-    assert all(f"https://site.test/docs/{i}" in kept for i in range(3))
+    assert all(f"https://site.test/zzz/{i}" in kept for i in range(3))  # not starved by the flood
+    assert len(result.pages) == 50  # budget still filled
+    assert result.limit_hit == "page_cap"
 
 
 # --- sitemap index sweep ---
@@ -850,6 +872,232 @@ async def test_robots_origin_key_ignores_default_port():
     assert "https://site.test/b" in {p.url for p in result.pages}
 
 
+# --- robots reachability policy (RFC 9309 2.3.1.4) and redirect depth ---
+
+async def test_robots_5xx_disallows_the_whole_crawl():
+    # An unreachable robots (HTTP 5xx) is a full disallow, so the root is never
+    # fetched and the run reports a robots denial rather than crawling blind.
+    routes = {
+        "site.test/robots.txt": httpx.Response(503),
+        "site.test/": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert result.robots_denied
+    assert result.robots_denied_reason == "robots_server_error"  # our policy, not a real Disallow
+    assert "site.test/" not in fetcher.calls  # root never fetched under the disallow
+
+
+async def test_robots_network_failure_disallows_the_whole_crawl():
+    # A robots.txt that cannot be reached at all (transport error) is treated
+    # the same as a 5xx: a full disallow.
+    routes = {
+        "site.test/robots.txt": httpx.ConnectError("boom"),
+        "site.test/": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert result.robots_denied
+    assert result.robots_denied_reason == "robots_unreachable"  # transport, not a real Disallow
+    assert "site.test/" not in fetcher.calls
+
+
+async def test_real_disallow_leaves_no_policy_reason():
+    # A site that truly forbids everything reports the denial with no policy
+    # reason, so diagnostics can tell it apart from an unreachable robots.
+    routes = {
+        "site.test/robots.txt": httpx.Response(200, text="User-agent: *\nDisallow: /"),
+        "site.test/": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert result.robots_denied
+    assert result.robots_denied_reason is None
+    assert "site.test/" not in fetcher.calls
+
+
+async def test_robots_4xx_leaves_the_crawl_unrestricted():
+    # A 4xx robots is "unavailable" and imposes no restrictions, so the crawl
+    # proceeds and a nominally private path is still fetched.
+    routes = {
+        "site.test/robots.txt": httpx.Response(403),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": _html(links='<a href="/private">p</a>'),
+        "site.test/private": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert not result.robots_denied
+    assert "https://site.test/private" in {p.url for p in result.pages}
+
+
+async def test_robots_204_leaves_the_crawl_unrestricted():
+    # A 204 with no body is still a successful download (RFC 9309 2.3.1.1), so
+    # it parses to no rules and a nominally private path is fetched.
+    routes = {
+        "site.test/robots.txt": httpx.Response(204),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": _html(links='<a href="/private">p</a>'),
+        "site.test/private": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert not result.robots_denied
+    assert "https://site.test/private" in {p.url for p in result.pages}
+
+
+async def test_robots_unsupported_encoding_leaves_the_crawl_unrestricted():
+    # A robots served with an encoding we refuse is a responding but awkward
+    # server, not an unreachable one, so it imposes no rules rather than a
+    # whole site disallow.
+    routes = {
+        "site.test/robots.txt": httpx.Response(
+            200, text="User-agent: *\nDisallow: /", headers={"content-encoding": "br"}
+        ),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": _html(links='<a href="/private">p</a>'),
+        "site.test/private": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert not result.robots_denied
+    assert result.robots_denied_reason is None
+    assert "https://site.test/private" in {p.url for p in result.pages}
+
+
+async def test_robots_deadline_is_not_a_disallow():
+    # A crawl deadline that fires on the robots fetch is a budget outcome, not
+    # the site refusing us, so it surfaces as a limit, never a robots denial.
+    routes = {"site.test/robots.txt": httpx.Response(404), "site.test/": _html()}
+    result = await run(routes, limits=CrawlLimits(politeness_delay=0, crawl_deadline=0))
+    assert not result.robots_denied
+    assert result.limit_hit == "deadline"
+
+
+async def test_robots_attempt_cap_is_not_a_disallow():
+    # Exhausting the attempt budget on the robots fetch is a budget outcome too,
+    # so it surfaces as a limit and never a robots denial. The cap of 1 is spent
+    # on the robots fetch, so the root fetch trips the same cap.
+    routes = {"site.test/robots.txt": httpx.Response(404), "site.test/": _html()}
+    result = await run(routes, limits=CrawlLimits(politeness_delay=0, attempt_cap=1))
+    assert not result.robots_denied
+    assert result.limit_hit == "attempt_cap"
+
+
+async def test_robots_follows_redirects_to_the_five_hop_limit():
+    # RFC 9309 says a crawler should follow at least five redirects for
+    # robots.txt, across authorities. The rules take effect only if the final
+    # body is reached, so a /private disallow five hops deep must still gate.
+    routes = {
+        "site.test/robots.txt": httpx.Response(301, headers={"location": "https://a.test/robots.txt"}),
+        "a.test/robots.txt": httpx.Response(301, headers={"location": "https://b.test/robots.txt"}),
+        "b.test/robots.txt": httpx.Response(301, headers={"location": "https://c.test/robots.txt"}),
+        "c.test/robots.txt": httpx.Response(301, headers={"location": "https://d.test/robots.txt"}),
+        "d.test/robots.txt": httpx.Response(301, headers={"location": "https://e.test/robots.txt"}),
+        "e.test/robots.txt": httpx.Response(200, text="User-agent: *\nDisallow: /private"),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": _html(links='<a href="/a">a</a><a href="/private">p</a>'),
+        "site.test/a": _html(),
+        "site.test/private": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    kept = {p.url for p in result.pages}
+    assert not result.robots_denied
+    assert "https://site.test/a" in kept
+    assert "https://site.test/private" not in kept  # the body five hops deep was parsed
+    assert "site.test/private" not in fetcher.calls
+    assert "e.test/robots.txt" in fetcher.calls  # the fifth hop was actually followed
+
+
+async def test_robots_redirect_exhaustion_leaves_the_crawl_unrestricted():
+    # A sixth redirect blows the five hop budget, and an exhausted robots is
+    # "unavailable" (RFC 9309 2.3.1.2), not unreachable, so it imposes no rules
+    # and a nominally private path is still fetched.
+    routes = {
+        "site.test/robots.txt": httpx.Response(301, headers={"location": "https://a.test/robots.txt"}),
+        "a.test/robots.txt": httpx.Response(301, headers={"location": "https://b.test/robots.txt"}),
+        "b.test/robots.txt": httpx.Response(301, headers={"location": "https://c.test/robots.txt"}),
+        "c.test/robots.txt": httpx.Response(301, headers={"location": "https://d.test/robots.txt"}),
+        "d.test/robots.txt": httpx.Response(301, headers={"location": "https://e.test/robots.txt"}),
+        "e.test/robots.txt": httpx.Response(301, headers={"location": "https://f.test/robots.txt"}),
+        "f.test/robots.txt": httpx.Response(200, text="User-agent: *\nDisallow: /private"),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": _html(links='<a href="/private">p</a>'),
+        "site.test/private": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert not result.robots_denied
+    assert result.robots_denied_reason is None
+    assert "https://site.test/private" in {p.url for p in result.pages}
+    assert "f.test/robots.txt" not in fetcher.calls  # the sixth hop was never followed
+
+
+async def test_robots_crawl_delay_is_threaded_to_the_fetcher(monkeypatch):
+    # A robots Crawl-delay must reach the fetcher so later hits to that host wait
+    # it. Patch the sleep so the test never blocks, then assert the host picked up
+    # the declared delay and the fetcher tried to wait it.
+    slept: list[float] = []
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr("llmstxt_core.fetch.asyncio.sleep", fake_sleep)
+    routes = {
+        "site.test/robots.txt": httpx.Response(200, text="User-agent: *\nCrawl-delay: 3"),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": _html(links='<a href="/a">a</a>'),
+        "site.test/a": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0)  # floor 0, so only the crawl delay spaces hits
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert fetcher._host_delay["site.test"] == 3.0
+    assert any(abs(s - 3.0) < 0.5 for s in slept)  # a hit to the host waited the delay
+    assert "https://site.test/a" in {p.url for p in result.pages}
+
+
+async def test_truncate_chars_limit_is_threaded_into_extraction():
+    # The configured truncate_chars must reach extraction, so a small value
+    # visibly shortens the stored page text against a generous one.
+    body = "<html><head><title>T</title></head><body><p>" + "word " * 200 + "</p></body></html>"
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": httpx.Response(200, text=body, headers={"content-type": "text/html"}),
+    }
+
+    async def root_text(truncate: int) -> str:
+        limits = CrawlLimits(politeness_delay=0, truncate_chars=truncate)
+        fetcher = routed_fetcher(routes, limits)
+        result = await crawl("https://site.test/", limits, fetcher=fetcher)
+        await fetcher.aclose()
+        return result.pages[0].extract.truncated_text
+
+    short = await root_text(50)
+    full = await root_text(5000)
+    assert len(short) <= 50
+    assert len(full) > len(short)  # the larger limit keeps more of the body
+
+
 # --- scope, robustness, and ordering guards ---
 
 def test_sibling_host_pairs_apex_and_www_across_suffixes():
@@ -1042,7 +1290,10 @@ async def test_frontier_cap_bounds_links_admitted_from_one_page():
         assert result.discovered == 1999  # 2000 cap minus the root's own slot
         assert result.discovered < count
         assert [p.url for p in result.pages] == ["https://site.test/"]
-        assert any("frontier candidate cap" in detail for _, detail in result.errors)
+        # The overflow is a plain counter, not an error: like reaching page_cap,
+        # it only means the site outgrew the budget.
+        assert result.frontier_dropped == count - 1999
+        assert not result.errors
         return result.discovered
 
     forward = await discovered_for(range(count))
