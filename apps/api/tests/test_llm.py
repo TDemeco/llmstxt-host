@@ -1,276 +1,490 @@
 import json
+from typing import Any
 
 import httpx
 import pytest
 import respx
 
-from llmstxt_core.llm import LLMClient, LLMError
+from llmstxt_core.llm import (
+    DispatchFailure,
+    DispatchSuccess,
+    LLMClient,
+    LLMRequest,
+    extract_json_text,
+)
 
-SCHEMA = {
-    "required": {"descriptions": list},
-    "item_shape": {"descriptions": {"url": str, "description": str}},
-}
-OK_ITEM = {"url": "https://a", "description": "fine"}
+REQUEST = LLMRequest(
+    model="m",
+    system="sys",
+    user="user",
+    schema_name="descriptions",
+    response_schema={"type": "object", "properties": {}},
+    reasoning_effort="high",
+)
 
 
-def _chat_response(content: str) -> httpx.Response:
+def _chat_response(content: str, *, cost: float | None = None) -> httpx.Response:
+    usage: dict[str, Any] = {"prompt_tokens": 100, "completion_tokens": 20}
+    if cost is not None:
+        usage["cost"] = cost
     return httpx.Response(
         200,
-        json={
-            "choices": [{"message": {"content": content}}],
-            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
-        },
+        json={"choices": [{"message": {"content": content}}], "usage": usage},
     )
 
 
 @respx.mock
-async def test_happy_path_json_mode():
-    respx.post("https://llm.test/chat/completions").mock(
-        return_value=_chat_response(json.dumps({"descriptions": [OK_ITEM]}))
-    )
-    client = LLMClient("https://llm.test", "key")
-    data, usage = await client.complete_json("m", "sys", "user", SCHEMA)
-    assert data == {"descriptions": [OK_ITEM]}
-    assert usage.input_tokens == 100
-
-
-@respx.mock
-async def test_malformed_then_retry_succeeds():
-    route = respx.post("https://llm.test/chat/completions")
-    route.side_effect = [
-        _chat_response("not json at all"),
-        _chat_response(json.dumps({"descriptions": [OK_ITEM]})),
-    ]
-    client = LLMClient("https://llm.test", "key")
-    data, _ = await client.complete_json("m", "sys", "user", SCHEMA)
-    assert data == {"descriptions": [OK_ITEM]}
-    assert route.call_count == 2
-
-
-@respx.mock
-async def test_bad_item_shape_raises():
-    respx.post("https://llm.test/chat/completions").mock(
-        return_value=_chat_response(json.dumps({"descriptions": ["a bare string"]}))
-    )
-    client = LLMClient("https://llm.test", "key")
-    with pytest.raises(LLMError):
-        await client.complete_json("m", "sys", "user", SCHEMA)
-
-
-@respx.mock
-async def test_garbage_body_raises_llmerror():
-    respx.post("https://llm.test/chat/completions").mock(
-        return_value=httpx.Response(200, text="<html>gateway error</html>")
-    )
-    client = LLMClient("https://llm.test", "key")
-    with pytest.raises(LLMError):
-        await client.complete_json("m", "sys", "user", SCHEMA)
-
-
-@respx.mock
-async def test_transport_errors_consume_attempts_then_raise():
+async def test_dispatch_structured_success():
     route = respx.post("https://llm.test/chat/completions").mock(
-        side_effect=httpx.ConnectError("boom")
+        return_value=_chat_response('{"descriptions": []}', cost=0.00012)
     )
     client = LLMClient("https://llm.test", "key")
-    with pytest.raises(LLMError):
-        await client.complete_json("m", "sys", "user", SCHEMA)
-    assert route.call_count == 3
+    result = await client.dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchSuccess)
+    assert result.content == '{"descriptions": []}'
+    assert result.input_tokens == 100
+    assert result.output_tokens == 20
+    assert result.provider_cost_micros == 120
+    assert result.response_mode == "structured"
+    assert route.call_count == 1
 
 
 @respx.mock
-async def test_error_status_consumes_attempts_then_raises():
+async def test_dispatch_structured_payload_uses_json_schema():
     route = respx.post("https://llm.test/chat/completions").mock(
-        return_value=httpx.Response(500, text="upstream is down")
+        return_value=_chat_response('{"descriptions": []}')
     )
-    client = LLMClient("https://llm.test", "key")
-    with pytest.raises(LLMError):
-        await client.complete_json("m", "sys", "user", SCHEMA)
-    assert route.call_count == 3
+    await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    sent = json.loads(route.calls[0].request.content)
+    schema = sent["response_format"]["json_schema"]
+    assert sent["response_format"]["type"] == "json_schema"
+    assert schema["name"] == "descriptions"
+    assert schema["strict"] is True
+    assert schema["schema"] == REQUEST.response_schema
 
 
 @respx.mock
-async def test_json_mode_rejected_falls_back_to_coercion():
-    route = respx.post("https://llm.test/chat/completions")
-    route.side_effect = [
-        httpx.Response(400, json={"error": "response_format unsupported"}),
-        _chat_response(json.dumps({"descriptions": [OK_ITEM]})),
-    ]
-    client = LLMClient("https://llm.test", "key")
-    data, _ = await client.complete_json("m", "sys", "user", SCHEMA)
-    assert data == {"descriptions": [OK_ITEM]}
-    # First attempt asks for native JSON mode, then the retry drops it and coerces
-    # via the prompt suffix instead
-    assert b"response_format" in route.calls[0].request.content
-    assert b"response_format" not in route.calls[1].request.content
-    assert "Return ONLY valid JSON" in route.calls[1].request.content.decode()
-
-
-@respx.mock
-async def test_reasoning_effort_included_when_set():
+async def test_dispatch_prompt_json_builds_schema_prompt():
     route = respx.post("https://llm.test/chat/completions").mock(
-        return_value=_chat_response(json.dumps({"descriptions": [OK_ITEM]}))
+        return_value=_chat_response('{"descriptions": []}')
     )
-    client = LLMClient("https://llm.test", "key")
-    await client.complete_json("m", "sys", "user", SCHEMA, reasoning_effort="high")
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="prompt_json", include_reasoning_effort=False
+    )
+    assert isinstance(result, DispatchSuccess)
+    assert result.response_mode == "prompt_json"
+    sent = json.loads(route.calls[0].request.content)
+    assert "response_format" not in sent
+    assert "Return only JSON matching this schema:" in sent["messages"][1]["content"]
+    assert "reasoning_effort" not in sent
+
+
+@respx.mock
+async def test_dispatch_includes_reasoning_effort_when_flagged():
+    route = respx.post("https://llm.test/chat/completions").mock(
+        return_value=_chat_response('{"descriptions": []}')
+    )
+    await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
     assert json.loads(route.calls[0].request.content)["reasoning_effort"] == "high"
 
 
 @respx.mock
-async def test_reasoning_effort_absent_when_none():
+async def test_dispatch_omits_reasoning_effort_when_not_flagged():
     route = respx.post("https://llm.test/chat/completions").mock(
-        return_value=_chat_response(json.dumps({"descriptions": [OK_ITEM]}))
+        return_value=_chat_response('{"descriptions": []}')
     )
-    client = LLMClient("https://llm.test", "key")
-    await client.complete_json("m", "sys", "user", SCHEMA)
+    await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=False
+    )
     assert "reasoning_effort" not in json.loads(route.calls[0].request.content)
 
 
 @respx.mock
-async def test_reasoning_effort_dropped_with_response_format_after_400():
-    route = respx.post("https://llm.test/chat/completions")
-    route.side_effect = [
-        httpx.Response(400, json={"error": "reasoning_effort unsupported"}),
-        _chat_response(json.dumps({"descriptions": [OK_ITEM]})),
-    ]
-    client = LLMClient("https://llm.test", "key")
-    data, _ = await client.complete_json("m", "sys", "user", SCHEMA, reasoning_effort="low")
-    assert data == {"descriptions": [OK_ITEM]}
-    first = json.loads(route.calls[0].request.content)
-    second = json.loads(route.calls[1].request.content)
-    assert first["reasoning_effort"] == "low" and "response_format" in first
-    assert "reasoning_effort" not in second and "response_format" not in second
+async def test_dispatch_unsupported_optional_parameter():
+    route = respx.post("https://llm.test/chat/completions").mock(
+        return_value=httpx.Response(400, json={"error": "response_format unsupported"})
+    )
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert result == DispatchFailure(
+        error_kind="unsupported_parameter",
+        retryable=True,
+        billable=False,
+        input_tokens=None,
+        output_tokens=None,
+        provider_cost_micros=None,
+        latency_ms=result.latency_ms,
+        response_mode="structured",
+    )
+    assert route.call_count == 1
 
 
-MALFORMED_RESPONSES = [
-    [],
+@respx.mock
+async def test_dispatch_reasoning_effort_rejection_is_unsupported_parameter():
+    respx.post("https://llm.test/chat/completions").mock(
+        return_value=httpx.Response(
+            400, json={"error": {"message": "reasoning_effort is not a known field"}}
+        )
+    )
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchFailure)
+    assert result.error_kind == "unsupported_parameter"
+    assert result.retryable is True
+    assert result.billable is False
+
+
+@respx.mock
+async def test_dispatch_generic_400_is_configuration():
+    respx.post("https://llm.test/chat/completions").mock(
+        return_value=httpx.Response(400, json={"error": "malformed messages array"})
+    )
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchFailure)
+    assert result.error_kind == "configuration"
+    assert result.retryable is False
+    assert result.billable is False
+
+
+@pytest.mark.parametrize(
+    ("status", "kind", "retryable"),
+    [
+        (401, "authentication", False),
+        (403, "authentication", False),
+        (408, "transport_timeout", True),
+        (429, "rate_limited", True),
+        (503, "provider_unavailable", True),
+    ],
+)
+@respx.mock
+async def test_dispatch_normalizes_status(status, kind, retryable):
+    respx.post("https://llm.test/chat/completions").mock(
+        return_value=httpx.Response(status, text="failed")
+    )
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=False
+    )
+    assert isinstance(result, DispatchFailure)
+    assert (result.error_kind, result.retryable) == (kind, retryable)
+    assert result.billable is False
+
+
+@respx.mock
+async def test_dispatch_makes_exactly_one_request_on_failure():
+    route = respx.post("https://llm.test/chat/completions").mock(
+        return_value=httpx.Response(503, text="down")
+    )
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchFailure)
+    assert route.call_count == 1
+
+
+@respx.mock
+async def test_dispatch_timeout_is_retryable():
+    respx.post("https://llm.test/chat/completions").mock(
+        side_effect=httpx.ReadTimeout("slow")
+    )
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchFailure)
+    assert result.error_kind == "transport_timeout"
+    assert result.retryable is True
+    assert result.billable is False
+
+
+@respx.mock
+async def test_dispatch_connect_error_is_provider_unavailable():
+    respx.post("https://llm.test/chat/completions").mock(
+        side_effect=httpx.ConnectError("boom")
+    )
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchFailure)
+    assert result.error_kind == "provider_unavailable"
+    assert result.retryable is True
+    assert result.billable is False
+
+
+MALFORMED_BODIES = [
+    {},
+    {"choices": []},
+    {"choices": [{"message": {}}]},
     {"choices": [{"message": {"content": None}}]},
     {"choices": [{"message": {"content": 42}}]},
     {"choices": [{"message": {"content": {"nested": True}}}]},
-    {"choices": [{"message": {"content": "42"}}]},
-    {"choices": [{"message": {"content": '["descriptions"]'}}]},
 ]
 
 
 @respx.mock
-@pytest.mark.parametrize("body", MALFORMED_RESPONSES)
-async def test_malformed_responses_consume_attempts_then_raise(body):
-    route = respx.post("https://llm.test/chat/completions").mock(
-        return_value=httpx.Response(200, json=body)
+@pytest.mark.parametrize("body", MALFORMED_BODIES)
+async def test_dispatch_malformed_success_body_is_billable_invalid(body):
+    payload = {**body, "usage": {"prompt_tokens": 100, "completion_tokens": 20}}
+    respx.post("https://llm.test/chat/completions").mock(
+        return_value=httpx.Response(200, json=payload)
     )
-    client = LLMClient("https://llm.test", "key")
-    with pytest.raises(LLMError):
-        await client.complete_json("m", "sys", "user", SCHEMA)
-    assert route.call_count == 3
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchFailure)
+    assert result.error_kind == "invalid_response"
+    assert result.retryable is True
+    assert result.billable is True
+    assert result.input_tokens == 100
+    assert result.output_tokens == 20
 
 
 @respx.mock
-async def test_null_usage_degrades_to_zero():
+async def test_dispatch_non_object_body_is_invalid():
+    respx.post("https://llm.test/chat/completions").mock(
+        return_value=httpx.Response(200, json=[])
+    )
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchFailure)
+    assert result.error_kind == "invalid_response"
+    assert result.billable is True
+    assert result.input_tokens is None
+
+
+@respx.mock
+async def test_dispatch_non_json_body_is_invalid():
+    respx.post("https://llm.test/chat/completions").mock(
+        return_value=httpx.Response(200, text="<html>gateway error</html>")
+    )
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchFailure)
+    assert result.error_kind == "invalid_response"
+    assert result.billable is True
+
+
+@respx.mock
+async def test_dispatch_missing_usage_yields_none_tokens():
+    respx.post("https://llm.test/chat/completions").mock(
+        return_value=httpx.Response(
+            200, json={"choices": [{"message": {"content": "{}"}}]}
+        )
+    )
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchSuccess)
+    assert result.input_tokens is None
+    assert result.output_tokens is None
+    assert result.provider_cost_micros is None
+
+
+@respx.mock
+async def test_dispatch_provider_cost_absent_yields_none_cost():
+    respx.post("https://llm.test/chat/completions").mock(
+        return_value=_chat_response('{"descriptions": []}')
+    )
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchSuccess)
+    assert result.input_tokens == 100
+    assert result.provider_cost_micros is None
+
+
+@respx.mock
+async def test_dispatch_converts_provider_cost_to_micros():
+    respx.post("https://llm.test/chat/completions").mock(
+        return_value=_chat_response("{}", cost=0.00012)
+    )
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchSuccess)
+    assert result.provider_cost_micros == 120
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "cost",
+    [
+        {"amount": 1},
+        [0.1],
+        True,
+        "abc",
+        "",
+        "1,2",
+        float("inf"),
+        float("-inf"),
+        "inf",
+        "1e1000000",
+    ],
+)
+async def test_dispatch_malformed_cost_yields_none_without_failing(cost):
+    # Serialize by hand so the infinity cases land as bare Infinity tokens, which
+    # httpx's strict encoder would otherwise refuse to emit.
+    body = json.dumps(
+        {
+            "choices": [{"message": {"content": "{}"}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20, "cost": cost},
+        }
+    )
+    respx.post("https://llm.test/chat/completions").mock(
+        return_value=httpx.Response(200, content=body)
+    )
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchSuccess)
+    assert result.provider_cost_micros is None
+    assert result.input_tokens == 100
+
+
+@respx.mock
+async def test_dispatch_numeric_string_cost_converts_to_micros():
     respx.post("https://llm.test/chat/completions").mock(
         return_value=httpx.Response(
             200,
             json={
-                "choices": [
-                    {"message": {"content": json.dumps({"descriptions": [OK_ITEM]})}}
-                ],
-                "usage": None,
+                "choices": [{"message": {"content": "{}"}}],
+                "usage": {"cost": "0.00012"},
             },
         )
     )
-    client = LLMClient("https://llm.test", "key")
-    data, usage = await client.complete_json("m", "sys", "user", SCHEMA)
-    assert data == {"descriptions": [OK_ITEM]}
-    assert usage.input_tokens == 0
-    assert usage.output_tokens == 0
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchSuccess)
+    assert result.provider_cost_micros == 120
 
 
 @respx.mock
-async def test_think_block_wrapped_json_parses_first_attempt():
-    content = "<think>\nweighing the options\n</think>" + json.dumps(
-        {"descriptions": [OK_ITEM]}
-    )
-    route = respx.post("https://llm.test/chat/completions").mock(
-        return_value=_chat_response(content)
-    )
-    client = LLMClient("https://llm.test", "key")
-    data, _ = await client.complete_json("m", "sys", "user", SCHEMA)
-    assert data == {"descriptions": [OK_ITEM]}
-    assert route.call_count == 1
-
-
-@respx.mock
-async def test_fenced_json_parses_first_attempt():
-    content = "```json\n" + json.dumps({"descriptions": [OK_ITEM]}) + "\n```"
-    route = respx.post("https://llm.test/chat/completions").mock(
-        return_value=_chat_response(content)
-    )
-    client = LLMClient("https://llm.test", "key")
-    data, _ = await client.complete_json("m", "sys", "user", SCHEMA)
-    assert data == {"descriptions": [OK_ITEM]}
-    assert route.call_count == 1
-
-
-@respx.mock
-async def test_think_block_plus_trailing_prose_parses_via_raw_decode():
-    content = (
-        "<think>\nreasoning\n</think>\nHere is the result:\n"
-        + json.dumps({"descriptions": [OK_ITEM]})
-        + "\nHope that helps."
-    )
-    route = respx.post("https://llm.test/chat/completions").mock(
-        return_value=_chat_response(content)
-    )
-    client = LLMClient("https://llm.test", "key")
-    data, _ = await client.complete_json("m", "sys", "user", SCHEMA)
-    assert data == {"descriptions": [OK_ITEM]}
-    assert route.call_count == 1
-
-
-@respx.mock
-async def test_pure_garbage_still_raises_after_three_attempts():
-    route = respx.post("https://llm.test/chat/completions").mock(
-        return_value=_chat_response("<think>only reasoning, no object</think> nope")
-    )
-    client = LLMClient("https://llm.test", "key")
-    with pytest.raises(LLMError):
-        await client.complete_json("m", "sys", "user", SCHEMA)
-    assert route.call_count == 3
-
-
-INT_SCHEMA = {"required": {"count": int}}
-BOOL_ITEM_SCHEMA = {
-    "required": {"items": list},
-    "item_shape": {"items": {"n": int}},
-}
-
-
-@respx.mock
-async def test_boolean_rejected_for_int_field():
-    route = respx.post("https://llm.test/chat/completions").mock(
-        return_value=_chat_response(json.dumps({"count": True}))
-    )
-    client = LLMClient("https://llm.test", "key")
-    with pytest.raises(LLMError):
-        await client.complete_json("m", "sys", "user", INT_SCHEMA)
-    assert route.call_count == 3
-
-
-@respx.mock
-async def test_boolean_rejected_in_item_shape():
-    route = respx.post("https://llm.test/chat/completions").mock(
-        return_value=_chat_response(json.dumps({"items": [{"n": False}]}))
-    )
-    client = LLMClient("https://llm.test", "key")
-    with pytest.raises(LLMError):
-        await client.complete_json("m", "sys", "user", BOOL_ITEM_SCHEMA)
-    assert route.call_count == 3
-
-
-@respx.mock
-async def test_integer_accepted_for_int_field():
+async def test_dispatch_structured_param_names_optional_parameter_is_unsupported():
     respx.post("https://llm.test/chat/completions").mock(
-        return_value=_chat_response(json.dumps({"count": 5}))
+        return_value=httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "This parameter is unsupported",
+                    "param": "response_format",
+                }
+            },
+        )
     )
-    client = LLMClient("https://llm.test", "key")
-    data, _ = await client.complete_json("m", "sys", "user", INT_SCHEMA)
-    assert data == {"count": 5}
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchFailure)
+    assert result.error_kind == "unsupported_parameter"
+    assert result.retryable is True
+
+
+@respx.mock
+async def test_dispatch_error_code_unknown_parameter_is_unsupported():
+    respx.post("https://llm.test/chat/completions").mock(
+        return_value=httpx.Response(
+            400, json={"error": {"message": "bad request", "code": "unknown_parameter"}}
+        )
+    )
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchFailure)
+    assert result.error_kind == "unsupported_parameter"
+
+
+@respx.mock
+async def test_dispatch_schema_validation_mentioning_response_format_is_configuration():
+    respx.post("https://llm.test/chat/completions").mock(
+        return_value=httpx.Response(
+            400,
+            json={"error": {"message": "invalid schema for response_format: missing type"}},
+        )
+    )
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchFailure)
+    assert result.error_kind == "configuration"
+    assert result.retryable is False
+
+
+@pytest.mark.parametrize("base_url", ["", "ftp://llm.test", "not-a-url"])
+async def test_dispatch_bad_scheme_base_url_is_configuration(base_url):
+    result = await LLMClient(base_url, "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchFailure)
+    assert result.error_kind == "configuration"
+    assert result.retryable is False
+    assert result.billable is False
+
+
+async def test_dispatch_malformed_port_base_url_is_configuration():
+    result = await LLMClient("http://llm.test:notaport", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchFailure)
+    assert result.error_kind == "configuration"
+    assert result.retryable is False
+    assert result.billable is False
+
+
+@respx.mock
+async def test_dispatch_returns_raw_content_without_cleaning():
+    raw = '<think>reasoning</think>{"descriptions": []}'
+    respx.post("https://llm.test/chat/completions").mock(
+        return_value=_chat_response(raw)
+    )
+    result = await LLMClient("https://llm.test", "key").dispatch(
+        REQUEST, mode="structured", include_reasoning_effort=True
+    )
+    assert isinstance(result, DispatchSuccess)
+    assert result.content == raw
+
+
+def test_extract_json_text_passes_through_valid_json():
+    assert extract_json_text('{"a": 1}') == '{"a": 1}'
+
+
+def test_extract_json_text_strips_think_block():
+    assert extract_json_text('<think>weighing</think>{"a": 1}') == '{"a": 1}'
+
+
+def test_extract_json_text_strips_code_fence():
+    assert extract_json_text('```json\n{"a": 1}\n```') == '{"a": 1}'
+
+
+def test_extract_json_text_slices_trailing_prose():
+    content = '<think>reasoning</think>\nHere is the result:\n{"a": 1}\nHope that helps.'
+    assert json.loads(extract_json_text(content)) == {"a": 1}
+
+
+def test_extract_json_text_returns_text_when_no_object():
+    assert extract_json_text("<think>only reasoning</think> nope") == "nope"
+
+
+def test_extract_json_text_keeps_reasoning_marker_inside_string_value():
+    payload = '{"note": "<think>ignore me</think> done", "a": 1}'
+    assert extract_json_text(payload) == payload
+
+
+def test_extract_json_text_skips_stray_leading_brace():
+    content = "Use { and } sparingly.\n{\"a\": 1}"
+    assert json.loads(extract_json_text(content)) == {"a": 1}
+
+
+def test_extract_json_text_strips_wrapper_then_skips_stray_brace():
+    content = "<think>maybe { here</think>\nAnswer { look:\n{\"a\": 1}\ndone"
+    assert json.loads(extract_json_text(content)) == {"a": 1}
