@@ -1,14 +1,16 @@
 # llms.txt platform
 
 Generates a curated, spec conformant llms.txt for a website, with change
-detection that regenerates only when output-relevant inputs change. The
+detection that recrawls on a schedule and publishes a new version only when the
+rendered file actually changes. The
 project is growing into a platform: a monorepo with a FastAPI service and a
 shared pipeline that crawls a site and renders its llms.txt, run both from the
 command line and as a background queue task.
 
-Right now the API serves a health endpoint, the pipeline runs from the command
-line through `crawl-preview`, and the same pipeline runs as a queue task that
-stores each crawl as an immutable version in the database.
+Right now the API serves a health endpoint and three site endpoints (submit a
+URL, read a site's state, fetch its current llms.txt), the pipeline runs from the
+command line through `crawl-preview`, and the same pipeline runs as a queue task
+that stores each crawl as an immutable version in the database.
 
 ## Layout
 
