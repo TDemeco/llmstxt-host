@@ -43,9 +43,11 @@ The stack has five services:
   step is skipped once the tables exist, so a re-run is a clean no-op.
 - `api` : the FastAPI service on host port 8000, health endpoint at
   `/api/health`.
-- `worker` : the queue worker. It runs two periodic maintenance tasks: every ten
-  minutes it requeues jobs whose worker died mid-run, and nightly it deletes old
-  finished jobs so the queue table does not grow without bound.
+- `worker` : the queue worker. It runs generation jobs and three periodic tasks:
+  every fifteen minutes a scheduler defers every site whose recheck has come due,
+  every ten minutes a sweep requeues jobs whose worker died mid-run, and nightly
+  a cleanup deletes old finished jobs so the queue table does not grow without
+  bound.
 - `web` : the Next.js frontend on host port 3000. It reaches the API through a
   same-origin `/api/*` proxy. In production Caddy owns that same-origin route,
   sending `/api/*` straight to the API container, so the web app's own proxy
@@ -168,6 +170,39 @@ All settings are read from the environment with the defaults below:
 | `PROBE_DEADLINE_S` | `10` | Time budget for a single probe at submit time. |
 | `PROBE_CONCURRENCY` | `10` | How many submit probes may run at once. A full slate returns `429`. |
 | `PAGE_CAP` | `100` | Maximum pages a crawl keeps for one site. |
+| `WORKER_CONCURRENCY` | `5` | How many generation jobs one worker process runs at once. |
+
+## Monitoring and scaling
+
+A tracked site is rechecked on its own interval. Every fifteen minutes the
+scheduler wakes, counts the sites whose `next_check_at` has passed, and queues a
+fresh full recrawl for each, most overdue first. A recheck runs the same
+pipeline the first generation did: crawl, classify, render, lint, then a publish
+gate that writes a new immutable version only when the rendered file actually
+changed (or the generator itself was upgraded). An unchanged site refreshes its
+stored inventory and records a check, but mints no new version, so version
+history stays honest about what changed.
+
+The scheduler is also the recovery path. A site is due the moment it is created,
+so if the submit request could not queue its first run (a brief queue outage
+returns `503`), the next tick picks the row up and runs it. The same holds for a
+worker that dies mid-run: a separate sweep requeues the stalled job.
+
+Backpressure lives on the queue side. Each tick only defers up to the room left
+under `MAX_PENDING_JOBS`, skipping sites that already have a job in flight, so a
+backlog degrades freshness (checks slip a tick) rather than growing the queue
+without bound. The scheduler logs the overdue backlog, how many it deferred, and
+how full the queue is on every tick, which is the operator's window until the UI
+grows one.
+
+Throughput scales two ways, and the effective crawl concurrency is the product
+of both. `WORKER_CONCURRENCY` sets how many jobs one worker process runs at once
+on its event loop (page extraction runs on a thread, so the loop keeps serving
+the other jobs while it parses). Running more worker replicas multiplies that: procrastinate hands each
+job to exactly one worker through `FOR UPDATE SKIP LOCKED`, so replicas share the
+one queue with no coordination. Add them with compose:
+
+    docker compose -f docker/compose.yml up -d --scale worker=3
 
 ## CLI generator preview
 

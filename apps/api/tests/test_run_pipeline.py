@@ -192,3 +192,39 @@ async def test_pre_superseded_skips_the_crawl(engine, monkeypatch):
     await run_task(site_id)
 
     assert [v.number for v in await versions(engine, site_id)] == [1]
+
+
+async def test_submit_then_run_then_recheck_end_to_end(engine, monkeypatch):
+    # The whole slice in one test: submit lands a row and queues the first run,
+    # the run publishes version 1, an unchanged recheck publishes nothing, and a
+    # mutated recheck publishes version 2.
+    from test_sites_api import api_client, ok_probe
+
+    routes = two_page_site()
+    async with api_client(engine, probe=ok_probe(final=ROOT)) as client:
+        response = await client.post("/api/sites", json={"url": "https://site.test"})
+        assert response.status_code == 201
+
+    # The worker would fetch the queued job and run it. Run it inline over the
+    # mock transport instead, which is all the task needs given the site id.
+    use_site(monkeypatch, engine, routes)
+    async with AsyncSession(engine) as session:
+        site_id = (
+            await session.execute(select(Site.id).where(Site.host == "site.test"))
+        ).scalar_one()
+
+    await run_task(site_id)
+    assert [v.number for v in await versions(engine, site_id)] == [1]
+
+    await backdate(engine, site_id)
+    await run_task(site_id)
+    assert [v.number for v in await versions(engine, site_id)] == [1]
+    assert (await last_check(engine, site_id)).outcome == "unchanged"
+
+    routes["site.test/"] = html("A Whole New Home", link("/docs/intro"))
+    await backdate(engine, site_id)
+    await run_task(site_id)
+
+    rows = await versions(engine, site_id)
+    assert [v.number for v in rows] == [1, 2]
+    assert rows[1].rendered_text != rows[0].rendered_text

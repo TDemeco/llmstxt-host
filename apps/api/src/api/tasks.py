@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 import procrastinate
 import sqlalchemy.exc
 from procrastinate import JobContext, RetryStrategy, exceptions, jobs
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from api.config import Settings
@@ -19,6 +19,10 @@ from llmstxt_core.linter import validate_generated_output
 from llmstxt_core.pipeline import build_manifest, outcome_of
 
 logger = logging.getLogger(__name__)
+
+# How often the scheduler wakes to defer due sites. A code constant, not an env
+# knob: a cron string in the environment is failure surface with no use case.
+SCHEDULER_CRON = "*/15 * * * *"
 
 app = procrastinate.App(
     connector=procrastinate.PsycopgConnector(conninfo=Settings().database_url)
@@ -169,3 +173,87 @@ async def remove_old_jobs(context: JobContext, timestamp: int) -> None:
         include_cancelled=True,
         include_aborted=True,
     )
+
+
+@app.periodic(cron=SCHEDULER_CRON)
+@app.task(queueing_lock="schedule_due_sites", pass_context=True)
+async def schedule_due_sites(context: JobContext, timestamp: int) -> None:
+    """Defer every tracked site whose recheck has come due, most overdue first,
+    bounded by the room left under the pending job cap.
+
+    The tick holds a queueing lock only and never an execution lock: a worker
+    dying mid-tick must not wedge every later tick behind its corpse until the
+    stalled sweep clears it, freezing all monitoring meanwhile. Overlapping
+    ticks stay harmless because both defer paths are admission checked and lock
+    guarded: a site holds at most one queued job plus one running job, and the
+    execution lock keeps those two from running at the same time. A queued
+    follower behind a running job is the rare case the locks allow, not a
+    duplicate run."""
+    settings = Settings()
+    manager = context.app.job_manager
+    active = [
+        job
+        for status in ("todo", "doing")
+        for job in await manager.list_jobs_async(task="run_pipeline", status=status)
+    ]
+    overdue_total = await _count_due(get_engine())
+    headroom = settings.max_pending_jobs - len(active)
+    if headroom <= 0:
+        # Saturation degrades freshness instead of growing the queue: the due
+        # sites simply surface again on a later tick once the queue drains.
+        logger.info(
+            "scheduler: at capacity, %s overdue, 0 deferred, %s active, cap %s",
+            overdue_total,
+            len(active),
+            settings.max_pending_jobs,
+        )
+        return
+    busy_locks = {job.lock for job in active}
+    due = await _due_sites(get_engine(), exclude_locks=busy_locks, limit=headroom)
+    deferred = 0
+    for site_id in due:
+        try:
+            if await defer_run_pipeline(context.app, site_id):
+                deferred += 1
+        except Exception:
+            logger.exception("scheduler: defer failed for site %s", site_id)
+    logger.info(
+        "scheduler: %s overdue, %s deferred, %s active, cap %s",
+        overdue_total,
+        deferred,
+        len(active),
+        settings.max_pending_jobs,
+    )
+
+
+async def _count_due(engine: AsyncEngine) -> int:
+    # The backlog figure is deliberately uncapped. Capping it at headroom would
+    # make a saturated queue read as healthy in the log line above.
+    async with AsyncSession(engine) as session:
+        return (
+            await session.execute(
+                select(func.count())
+                .select_from(Site)
+                .where(Site.next_check_at <= utcnow(), Site.status == "active")
+            )
+        ).scalar_one()
+
+
+async def _due_sites(engine: AsyncEngine, *, exclude_locks: set[str | None], limit: int) -> list[int]:
+    # Sites already holding an active job are dropped in the query, not deferred
+    # and skipped, so a busy site never consumes a headroom slot.
+    busy_ids = {
+        int(lock.split(":", 1)[1])
+        for lock in exclude_locks
+        if lock and lock.startswith("site:")
+    }
+    stmt = (
+        select(Site.id)
+        .where(Site.next_check_at <= utcnow(), Site.status == "active")
+        .order_by(Site.next_check_at.asc())
+        .limit(limit)
+    )
+    if busy_ids:
+        stmt = stmt.where(Site.id.not_in(busy_ids))
+    async with AsyncSession(engine) as session:
+        return list((await session.execute(stmt)).scalars())
