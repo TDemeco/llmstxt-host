@@ -10,6 +10,7 @@ import heapq
 import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from typing import Literal
 from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree
 
@@ -32,9 +33,17 @@ from llmstxt_core.fetch import (
     bounded_inflate,
 )
 
+# Why a robots fetch forced a whole site disallow, when it was our policy and
+# not the site's own rules. Threaded out so diagnostics can tell an unreachable
+# robots apart from a real Disallow: /.
+RobotsDenyReason = Literal["robots_server_error", "robots_unreachable"]
+
 _SITEMAP_NS = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _GZIP_MAGIC = b"\x1f\x8b"
+# How many candidates sharing a first path segment one round of the crawl loop
+# dequeues before the rest defer to a later round. It bounds any single prefix
+# per round so it cannot starve the others, not the total ever crawled from it.
 PREFIX_DEQUEUE_CAP = 20
 _SIBLING_PROBE_BUDGET = 3
 _SITEMAP_CHILD_CAP = 20
@@ -119,6 +128,9 @@ def _first_segment(url: str) -> str:
     return segments[0] if segments else ""
 
 
+# .test is an IANA reserved TLD that offline fixtures use, registered here as a
+# suffix so sibling pairing works without a network fetch. Being reserved, it
+# can never shadow a real public suffix.
 _TLD = tldextract.TLDExtract(suffix_list_urls=(), extra_suffixes=("test",))
 
 
@@ -246,9 +258,16 @@ class CrawlResult:
     # carries none. Classification reads this instead of recomputing it, so
     # the frontier and curation judge locale variants identically.
     root_locale: str | None = None
+    # Set only when our policy, not the site's rules, forced the robots denial,
+    # so diagnostics can name an unreachable robots versus a real Disallow: /.
+    robots_denied_reason: RobotsDenyReason | None = None
     # Kept pages whose bodies were cut at the fetch cap. The file still
     # renders, but these entries were generated from incomplete content.
     truncated_pages: list[str] = field(default_factory=list)
+    # Candidates dropped because the frontier hit its size cap. Like reaching
+    # page_cap, this only means the site outgrew the budget, so it is a plain
+    # counter and never marks the run degraded.
+    frontier_dropped: int = 0
 
 
 class _Crawl:
@@ -287,6 +306,10 @@ class _Crawl:
         self.fetched = 0
         self.discovery = "bfs"
         self.robots_denied = False
+        # Reason the last robots fetch forced a policy disallow, None otherwise.
+        # Copied to robots_denied_reason when the root fetch is refused.
+        self.robots_block_reason: RobotsDenyReason | None = None
+        self.robots_denied_reason: RobotsDenyReason | None = None
         self.root_error = False
         self.limit_hit: str | None = None
         self.sibling_probes = 0
@@ -302,6 +325,9 @@ class _Crawl:
         if isinstance(root_outcome, FetchFailure):
             if root_outcome.kind == "disallowed":
                 self.robots_denied = True
+                # If our policy (a 5xx or an unreachable robots) forced this,
+                # carry the why out. A real Disallow: / leaves it None.
+                self.robots_denied_reason = self.robots_block_reason
             elif root_outcome.kind in ("deadline", "attempt_cap"):
                 self.limit_hit = root_outcome.kind
             else:
@@ -374,12 +400,43 @@ class _Crawl:
         cached = self.robots.get(origin)
         if cached is not None:
             return cached
-        outcome = await self.fetcher.fetch(urljoin(origin, "/robots.txt"), politeness=False, max_hops=1)
-        if isinstance(outcome, FetchedResponse) and outcome.status == 200:
+        # No allow_url veto: a robots.txt redirect may cross authorities and
+        # RFC 9309 sanctions following at least five of them. Every hop still
+        # clears the SSRF address checks inside the fetcher.
+        outcome = await self.fetcher.fetch(urljoin(origin, "/robots.txt"), politeness=False, max_hops=5)
+        # None unless this robots forced a policy disallow. Read right after the
+        # root fetch, where robots_denied is the only place it is set.
+        reason: RobotsDenyReason | None = None
+        if isinstance(outcome, FetchedResponse) and 200 <= outcome.status < 300:
+            # Any 2xx is a successful download, so parse the body, per RFC 9309
+            # 2.3.1.1. A 204 with no body just parses to no rules.
             parsed = Protego.parse(outcome.text)
-        else:
-            # A missing, errored, or non-200 robots means no restrictions.
+            # Honor a Crawl-delay this host declares for us, so later fetches to
+            # it wait the interval robots asked for.
+            self.fetcher.note_crawl_delay(_host(origin), parsed.crawl_delay(USER_AGENT))
+        elif isinstance(outcome, FetchedResponse) and 500 <= outcome.status < 600:
+            # A 5xx is unreachable (RFC 9309 2.3.1.4): disallow the whole site
+            # rather than crawl it blind.
+            parsed = Protego.parse("User-agent: *\nDisallow: /")
+            reason = "robots_server_error"
+        elif isinstance(outcome, FetchedResponse):
+            # Anything else with a response body, a 4xx unavailable (2.3.1.3) or
+            # a 3xx that outlived redirect handling, imposes no restrictions.
             parsed = Protego.parse("")
+        elif isinstance(outcome, FetchFailure) and outcome.kind == "transport":
+            # DNS, connect, TLS or a read error: the server never answered, so
+            # it is unreachable and the whole site is disallowed (2.3.1.4).
+            parsed = Protego.parse("User-agent: *\nDisallow: /")
+            reason = "robots_unreachable"
+        else:
+            # Everything else is permissive: our own budget endings (deadline,
+            # attempt_cap), redirect exhaustion (2.3.1.2 unavailable), a robots
+            # served with an encoding we refuse, an address our own checks
+            # refuse to touch (page fetches to it get refused the same way),
+            # and a compressed robots blowing the size cap. A responding but
+            # awkward server is not unreachable, so it earns no restrictions.
+            parsed = Protego.parse("")
+        self.robots_block_reason = reason
         self.robots[origin] = parsed
         return parsed
 
@@ -543,15 +600,36 @@ class _Crawl:
         heapq.heappush(self.frontier, (rank, 0 if is_nav else 1, _path_depth(normalized), normalized))
 
     async def _loop(self) -> None:
-        while self.frontier and len(self.pages) < self.limits.page_cap:
-            _, _, _, url = heapq.heappop(self.frontier)
+        # Each prefix may be dequeued up to `allowance` times per round. A
+        # candidate over its prefix allowance defers to the overflow heap rather
+        # than being dropped. When the main frontier drains with page budget
+        # left, the allowance rises a round and the deferred candidates fold back
+        # in, still in priority order. So a docs site living under one prefix
+        # fills the whole page cap, while inside any one round no prefix can
+        # starve the others.
+        allowance = PREFIX_DEQUEUE_CAP
+        overflow: list[tuple[int, int, int, str]] = []
+        while len(self.pages) < self.limits.page_cap:
+            if not self.frontier:
+                if not overflow or self.limit_hit is not None:
+                    break
+                allowance += PREFIX_DEQUEUE_CAP
+                self.frontier = overflow
+                heapq.heapify(self.frontier)
+                overflow = []
+                continue
+            entry = heapq.heappop(self.frontier)
+            url = entry[3]
             if url in self.final_seen:
                 continue
             is_sibling = _host(url) == self.sibling_host and not self.sibling_confirmed
             if is_sibling and self.sibling_dropped:
                 continue
             prefix = _first_segment(url)
-            if self.prefix_counts.get(prefix, 0) >= PREFIX_DEQUEUE_CAP:
+            if self.prefix_counts.get(prefix, 0) >= allowance:
+                # This prefix spent its allowance for the round. Hold the
+                # candidate for a later round rather than dropping it.
+                heapq.heappush(overflow, entry)
                 continue
             # Count the pop once the candidate is eligible. There is no refund
             # later, so a flooded prefix cannot buy extra slots through pages
@@ -676,7 +754,7 @@ class _Crawl:
 
     def _build_page(self, url: str, response: FetchedResponse) -> CrawledPage:
         return CrawledPage(
-            extract=extract_page(url, response.text),
+            extract=extract_page(url, response.text, self.limits.truncate_chars),
             content_type=response.content_type,
             etag=response.etag,
             last_modified=response.last_modified,
@@ -700,10 +778,6 @@ class _Crawl:
         return _safe_normalize(urljoin(base, raw))
 
     def _result(self) -> CrawlResult:
-        if self.frontier_dropped:
-            self.errors.append(
-                (self.root_url, f"frontier candidate cap reached, {self.frontier_dropped} links dropped")
-            )
         if self.limit_hit is None and len(self.pages) >= self.limits.page_cap:
             self.limit_hit = "page_cap"
         return CrawlResult(
@@ -719,11 +793,13 @@ class _Crawl:
             diagnostics=self.diagnostics,
             root_error=self.root_error,
             robots_denied=self.robots_denied,
+            robots_denied_reason=self.robots_denied_reason,
             limit_hit=self.limit_hit,
             root_locale=self.root_locale,
             # Read off the kept pages at the end, so a provisional sibling
             # page that got dropped never counts.
             truncated_pages=[page.url for page in self.pages if page.truncated],
+            frontier_dropped=self.frontier_dropped,
         )
 
 

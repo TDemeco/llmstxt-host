@@ -28,7 +28,18 @@ async def _run(routes, limits=None):
 async def test_outcome_robots_disallowed():
     result = await _run({"site.test/robots.txt": httpx.Response(200, text="User-agent: *\nDisallow: /")})
     assert result.outcome == "robots_disallowed"
+    assert result.reason is None  # a real Disallow: /, so no policy reason
     assert result.text == "" and result.manifest is None and result.report is None
+    assert exit_code(result) == 3
+
+
+async def test_outcome_robots_disallowed_names_an_unreachable_robots():
+    # When our policy, not the site, forced the denial, the outcome carries the
+    # why, so diagnostics read "robots_disallowed (robots_server_error)" rather
+    # than looking like a real Disallow: /.
+    result = await _run({"site.test/robots.txt": httpx.Response(503)})
+    assert result.outcome == "robots_disallowed"
+    assert result.reason == "robots_server_error"
     assert exit_code(result) == 3
 
 
@@ -71,7 +82,9 @@ async def test_outcome_succeeded():
     assert result.text.startswith("# ")
     assert result.report is not None and result.report.errors == [] and result.report.warnings == []
     # Three attempts: robots, the root page, and the sitemap probe.
-    assert result.counters == {"discovered": 0, "attempted": 3, "fetched": 1, "kept": 1, "truncated": 0}
+    assert result.counters == {
+        "discovered": 0, "attempted": 3, "fetched": 1, "kept": 1, "truncated": 0, "frontier_dropped": 0,
+    }
     assert exit_code(result) == 0
 
 
@@ -102,6 +115,23 @@ async def test_outcome_succeeded_degraded_truncated_content():
     result = await _run(routes, limits=limits)
     assert result.outcome == "succeeded_degraded" and result.reason == "truncated_content"
     assert result.counters["truncated"] == 1
+    assert exit_code(result) == 0
+
+
+async def test_frontier_dropped_alone_stays_a_plain_success():
+    # A page linking more URLs than the frontier holds drops the tail. That is
+    # the same "site bigger than budget" signal as reaching page_cap, so it must
+    # read as a plain success, never a degraded partial crawl.
+    links = "".join(f'<a href="/p{i:04d}">p{i}</a>' for i in range(2500))
+    body = f"<html><head><title>Acme Docs</title></head><body><p>hello world content here</p>{links}</body></html>"
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": httpx.Response(200, text=body, headers={"content-type": "text/html"}),
+    }
+    result = await _run(routes, limits=CrawlLimits(politeness_delay=0, page_cap=1))
+    assert result.outcome == "succeeded" and result.reason is None
+    assert result.counters["frontier_dropped"] > 0
     assert exit_code(result) == 0
 
 
@@ -145,6 +175,17 @@ async def test_to_json_failure_shape():
 # --- recorded corpus ---
 
 _CORPUS = FIXTURES / "corpus"
+
+
+def test_no_corpus_robots_declares_a_crawl_delay():
+    # The replays run with a zero politeness floor, so a Crawl-delay in any
+    # captured robots.txt would make a replay actually sleep the declared wait.
+    # Guard that no fixture smuggles one in.
+    for path in _CORPUS.glob("*.json"):
+        for record in json.loads(path.read_text()):
+            if record["path"].endswith("/robots.txt"):
+                body = record.get("body", "")
+                assert "crawl-delay" not in body.lower(), f"{path.name} robots declares a Crawl-delay"
 
 
 @pytest.mark.parametrize(

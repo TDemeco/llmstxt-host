@@ -1,10 +1,10 @@
 # llms.txt platform
 
-Generates a curated, spec conformant llms.txt for a website, with change
-detection that regenerates only when output-relevant inputs change. The
-project is growing into a platform: a monorepo with a FastAPI service, and the
-original end-to-end generator living on as a CLI until the service absorbs its
-work.
+Generates a curated, spec conformant llms.txt for a website. The command line
+generator already skips regeneration when nothing that shapes the output has
+changed, and the FastAPI service is growing toward the same. The project is a
+monorepo: the service alongside the original end-to-end generator, which lives
+on as a CLI until the service absorbs its work.
 
 Right now the API serves a health endpoint, the crawl and generation pipeline
 runs from the command line through `crawl-preview`, and the original
@@ -51,9 +51,10 @@ The stack has five services:
   minutes it requeues jobs whose worker died mid-run, and nightly it deletes old
   finished jobs so the queue table does not grow without bound.
 - `web` : the Next.js frontend on host port 3000. It reaches the API through a
-  same-origin `/api/*` proxy. In production that proxy is the browser's only
-  route to the API. This dev stack also publishes the API on localhost:8000 for
-  direct use.
+  same-origin `/api/*` proxy. In production Caddy owns that same-origin route,
+  sending `/api/*` straight to the API container, so the web app's own proxy
+  never carries production API traffic. This dev stack also publishes the API on
+  localhost:8000 for direct use.
 
 The API and worker wait for `migrate` to finish before they start, and `web`
 waits for the API to report healthy.
