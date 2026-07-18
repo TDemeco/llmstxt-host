@@ -86,6 +86,24 @@ def test_adjacent_blocks_join_with_a_space():
     assert "propertiesbody" not in page.truncated_text
 
 
+def test_inline_code_keeps_its_sentence_spacing():
+    # trafilatura keeps code as a node of its own even in the middle of a
+    # sentence, so a space at every node boundary would print a stray space
+    # before the period. Inside a block the text joins raw instead.
+    html = (
+        "<html><head><title>T</title></head><body><article>"
+        "<p>The tool accepts several flags on its command line."
+        " Pass <code>--json</code>. The output then switches to a machine"
+        " readable form.</p>"
+        "<p>Another paragraph with enough surrounding prose so the extractor"
+        " keeps the whole body of this page intact for the test.</p>"
+        "</article></body></html>"
+    )
+    page = extract_page("https://x.test/", html)
+    assert "Pass --json. The output" in page.truncated_text
+    assert "--json ." not in page.truncated_text
+
+
 def test_canonical_matches_rel_token_set():
     html = (
         "<html><head><title>T</title>"

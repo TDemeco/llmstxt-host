@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from urllib.parse import urldefrag, urljoin, urlsplit
 
 import trafilatura
+from lxml.etree import _Element
 from selectolax.parser import HTMLParser
 from trafilatura.settings import Document
 
@@ -34,6 +35,31 @@ def _truncate(text: str, limit: int) -> str:
     if cut >= limit // 2:
         return text[: cut + 1].rstrip()
     return text[:limit].rstrip()
+
+
+# Tags whose start and end are word boundaries in the flattened text. lb is
+# trafilatura's line break. code is deliberately absent: _flatten treats it as
+# a block only outside running text, because inside a sentence its neighbors
+# own the spacing and "Pass <code>--json</code>." must not grow a space
+# before its period.
+_BLOCK_TAGS = frozenset({"p", "head", "item", "cell", "quote", "lb"})
+
+
+def _flatten(node: _Element, parts: list[str], inline: bool) -> None:
+    # Walk the extraction tree collecting text. A block contributes a space on
+    # each side, everything inside it joins raw, and the caller collapses the
+    # whitespace at the end.
+    boundary = node.tag in _BLOCK_TAGS or (node.tag == "code" and not inline)
+    if boundary:
+        parts.append(" ")
+    if node.text:
+        parts.append(node.text)
+    for child in node:
+        _flatten(child, parts, inline or boundary)
+        if child.tail:
+            parts.append(child.tail)
+    if boundary:
+        parts.append(" ")
 
 
 def _sha(*parts: str) -> str:
@@ -70,7 +96,7 @@ def extract_page(url: str, html: str, truncate_chars: int = 5000) -> PageExtract
     # trafilatura's plain text serializer glues words together where element
     # boundaries carry no whitespace (adjacent list items come out as
     # "propertiesbody element"), so take the extraction tree and flatten it
-    # here: every text node joined with a space, then whitespace collapsed.
+    # here: a space at every block boundary, raw text inside each block.
     # NFC matches what the serializer applied, keeping hashes stable.
     document = trafilatura.bare_extraction(html, url=url)
     parts: list[str] = []
@@ -79,10 +105,10 @@ def extract_page(url: str, html: str, truncate_chars: int = 5000) -> PageExtract
     if isinstance(document, Document):
         for subtree in (document.body, document.commentsbody):
             if subtree is not None:
-                parts.extend(subtree.itertext())
+                _flatten(subtree, parts, inline=False)
     # Collapsing whitespace up front keeps both the truncation boundary and
     # the generation hash stable on otherwise unchanged text
-    main_text = unicodedata.normalize("NFC", " ".join(" ".join(parts).split()))
+    main_text = unicodedata.normalize("NFC", " ".join("".join(parts).split()))
     truncated = _truncate(main_text, truncate_chars)
     density = len(main_text) / max(len(html), 1)
     return PageExtract(

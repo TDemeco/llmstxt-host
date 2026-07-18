@@ -4,6 +4,7 @@ import time
 import httpx
 import pytest
 
+from llmstxt_core.classify import classify
 from llmstxt_core.discover import (
     _normalize,
     _parse_lastmod,
@@ -268,6 +269,121 @@ async def test_frontier_keeps_url_with_noise_word_only_in_query():
     result = await crawl("https://site.test/", limits, fetcher=fetcher)
     await fetcher.aclose()
     assert "https://site.test/docs?next=https://other.test/cart" in {p.url for p in result.pages}
+
+
+async def test_frontier_refuses_locale_variants_of_an_unrooted_site():
+    # A root at / has no locale of its own, so every translated copy is a
+    # variant and never fetched, while the original and the collision words
+    # (/it/ can be IT services) still get their fetch.
+    links = (
+        '<a href="/vi/docs">v</a><a href="/zh-cn/docs">z</a>'
+        '<a href="/it/consulting">i</a><a href="/docs/ok">d</a>'
+    )
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": _html(links=links),
+        "site.test/docs/ok": _html(),
+        "site.test/it/consulting": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    kept = {p.url for p in result.pages}
+    assert "https://site.test/docs/ok" in kept
+    assert "https://site.test/it/consulting" in kept
+    assert "site.test/vi/docs" not in fetcher.calls
+    assert "site.test/zh-cn/docs" not in fetcher.calls
+    # Two locale links out of four is no majority, so no locale is adopted.
+    assert result.root_locale is None
+
+
+async def test_unrooted_site_adopts_the_locale_its_links_live_under():
+    # The starvation shape: the root sits at the bare domain but the content
+    # lives under /en/. Refusing /en/ would leave a one page crawl, so the
+    # dominant locale of the root's links becomes the root locale and only
+    # the other languages drop.
+    links = (
+        '<a href="/en/guide">g</a><a href="/en/api">a</a>'
+        '<a href="/en/about">b</a><a href="/fr/guide">f</a>'
+    )
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": _html(links=links),
+        "site.test/en/guide": _html(),
+        "site.test/en/api": _html(),
+        "site.test/en/about": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert result.root_locale == "en"
+    kept = {p.url for p in result.pages}
+    assert "https://site.test/en/guide" in kept
+    assert "https://site.test/en/api" in kept
+    assert "site.test/fr/guide" not in fetcher.calls
+    # classify must judge the frontier's survivors the same way, so no kept
+    # page may come back hard dropped as a locale variant.
+    decided = classify(result).decisions
+    assert all(decided[url].drop_reason != "locale variant" for url in kept)
+
+
+async def test_language_chooser_root_adopts_deterministically():
+    # A root that is only a language chooser carries equal locale links, so
+    # the tie falls to the alphabetically first code every run.
+    links = '<a href="/en/">e</a><a href="/fr/">f</a><a href="/de/">d</a>'
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": _html(links=links),
+        "site.test/de/": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert result.root_locale == "de"
+    assert "site.test/de/" in fetcher.calls
+    assert "site.test/en/" not in fetcher.calls
+    assert "site.test/fr/" not in fetcher.calls
+
+
+async def test_site_without_locale_links_keeps_no_root_locale():
+    links = '<a href="/docs/a">a</a><a href="/docs/b">b</a>'
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": _html(links=links),
+        "site.test/docs/a": _html(),
+        "site.test/docs/b": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert result.root_locale is None
+    assert len(result.pages) == 3
+
+
+async def test_frontier_keeps_the_roots_own_locale_and_refuses_the_rest():
+    # A site living under /en/ keeps /en/ pages and refuses the other
+    # languages before any fetch.
+    links = '<a href="/en/guide">g</a><a href="/es/guia">e</a>'
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/en/": _html(links=links),
+        "site.test/en/guide": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=20)
+    fetcher = routed_fetcher(routes, limits)
+    result = await crawl("https://site.test/en/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert "https://site.test/en/guide" in {p.url for p in result.pages}
+    assert "site.test/es/guia" not in fetcher.calls
 
 
 async def test_frontier_determinism_pins_url_tiebreak():

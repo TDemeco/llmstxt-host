@@ -48,5 +48,5 @@ files = ["src"]
 strict = true
 
 [[tool.mypy.overrides]]
-module = ["trafilatura.*", "selectolax.*", "protego.*"]
+module = ["trafilatura.*", "selectolax.*", "protego.*", "lxml.*"]
 ignore_missing_imports = true

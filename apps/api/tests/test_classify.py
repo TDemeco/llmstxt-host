@@ -6,6 +6,7 @@ from llmstxt_core.classify import (
     classify,
     frontier_prior,
     hard_drop_reason,
+    url_locale,
 )
 from llmstxt_core.discover import CrawledPage, CrawlResult
 from llmstxt_core.extract import PageExtract, TaggedLink
@@ -29,6 +30,7 @@ def result_of(*pages, root_url="https://s.test/"):
         pages=list(pages), root_url=root_url, discovery="bfs", discovered=len(pages),
         attempted=len(pages), fetched=len(pages), kept=len(pages), non_html=[], errors=[],
         diagnostics=[], root_error=False, robots_denied=False, limit_hit=None,
+        root_locale=url_locale(root_url),
     )
 
 
@@ -91,6 +93,54 @@ def test_hard_drop_reason_is_case_insensitive():
 def test_hard_drop_reason_pagination_segment_or_query():
     assert hard_drop_reason("https://s.test/blog/page/2") == "pagination segment"
     assert hard_drop_reason("https://s.test/blog?page=3") == "pagination query"
+
+
+def test_locale_variants_drop_when_root_has_no_locale():
+    # The kubernetes.io shape: the root lives at /, so /vi/docs and /zh-cn/docs
+    # are translated copies while /docs is the original.
+    assert hard_drop_reason("https://s.test/vi/docs") == "locale variant"
+    assert hard_drop_reason("https://s.test/zh-cn/docs") == "locale variant"
+    assert hard_drop_reason("https://s.test/docs") is None
+
+
+def test_locale_matching_the_root_survives():
+    # A site living under /en/ keeps its own language and drops the others.
+    assert url_locale("https://s.test/en/") == "en"
+    assert url_locale("https://s.test/docs/intro") is None
+    assert hard_drop_reason("https://s.test/en/guide", "en") is None
+    assert hard_drop_reason("https://s.test/es/guia", "en") == "locale variant"
+
+
+def test_locale_collision_words_stay_crawlable():
+    # /it/ can be IT services and /id/ identifiers, so the bare codes that read
+    # as English words never drop, only at the price of missing a rare locale.
+    assert hard_drop_reason("https://s.test/it/consulting") is None
+    assert hard_drop_reason("https://s.test/id/tokens") is None
+
+
+def test_language_region_pairs_drop_even_for_collision_codes():
+    # The region suffix removes the ambiguity, so pt-br drops although bare pt
+    # would too, and it-it drops although bare it would not.
+    assert hard_drop_reason("https://s.test/pt-br/docs") == "locale variant"
+    assert hard_drop_reason("https://s.test/it-it/docs") == "locale variant"
+    assert hard_drop_reason("https://s.test/en_us/docs") == "locale variant"
+    assert hard_drop_reason("https://s.test/wp-js/docs") is None  # wp is no language
+
+
+def test_classify_drops_locale_variants_with_reason_and_stays_deterministic():
+    crawl = result_of(
+        page("https://s.test/en/guide"),
+        page("https://s.test/es/guia"),
+        *filler(),
+        root_url="https://s.test/en/",
+    )
+    r = classify(crawl)
+    assert r.decisions["https://s.test/en/guide"].disposition != "drop"
+    dropped = r.decisions["https://s.test/es/guia"]
+    assert dropped.disposition == "drop" and dropped.score is None
+    assert dropped.drop_reason == "locale variant"
+    again = classify(crawl)
+    assert again.decisions == r.decisions  # identical on a second call
 
 
 def test_noise_words_only_drop_at_root_not_in_content_paths():

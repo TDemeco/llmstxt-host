@@ -16,7 +16,7 @@ from xml.etree import ElementTree
 import tldextract
 from protego import Protego
 
-from llmstxt_core.classify import frontier_prior, hard_drop_reason
+from llmstxt_core.classify import frontier_prior, hard_drop_reason, url_locale
 from llmstxt_core.extract import (
     PageExtract,
     TaggedLink,
@@ -241,6 +241,11 @@ class CrawlResult:
     root_error: bool
     robots_denied: bool
     limit_hit: str | None
+    # The locale the frontier filtered against: the root URL's own first
+    # segment, or the dominant locale of the root's links when the root
+    # carries none. Classification reads this instead of recomputing it, so
+    # the frontier and curation judge locale variants identically.
+    root_locale: str | None = None
     # Kept pages whose bodies were cut at the fetch cap. The file still
     # renders, but these entries were generated from incomplete content.
     truncated_pages: list[str] = field(default_factory=list)
@@ -261,6 +266,7 @@ class _Crawl:
         self.root_url = self.root_input
         self.primary_host = _host(self.root_input)
         self.sibling_host: str | None = _sibling_host(self.primary_host)
+        self.root_locale: str | None = url_locale(self.root_input)
         self.nav_urls: frozenset[str] = frozenset()
         self.pages: list[CrawledPage] = []
         self.provisional_pages: list[CrawledPage] = []
@@ -307,6 +313,9 @@ class _Crawl:
         self.root_url = final
         self.primary_host = _host(final)
         self.sibling_host = _sibling_host(self.primary_host)
+        # A redirect can land the root under a locale prefix, so read the
+        # locale off the final URL, same as the host.
+        self.root_locale = url_locale(final)
         if 200 <= root_outcome.status < 300:
             self.fetched += 1
         if root_outcome.status >= 400:
@@ -327,6 +336,12 @@ class _Crawl:
         self.nav_urls = frozenset(
             n for n in (_safe_normalize(link.url) for link in root_page.links if link.region == "nav") if n is not None
         )
+        if self.root_locale is None:
+            # A site can keep its root at the bare domain while every page
+            # lives under /en/. Refusing /en/ as a foreign locale would then
+            # starve the crawl at one page, so a root with no locale of its
+            # own adopts the one its links clearly point at.
+            self.root_locale = self._dominant_locale(root_page.links)
 
         robots = await self._robots_for(_origin(final))
         candidates = await self._gather_sitemap(robots, final)
@@ -478,7 +493,7 @@ class _Crawl:
         best: dict[str, datetime | None] = {}
         for loc, lastmod in entries:
             normalized = _safe_normalize(loc)
-            if normalized is None or not self._in_scope(normalized) or hard_drop_reason(normalized) is not None:
+            if normalized is None or not self._in_scope(normalized) or hard_drop_reason(normalized, self.root_locale) is not None:
                 continue
             parsed = _parse_lastmod(lastmod)
             if normalized not in best or _more_recent(parsed, best[normalized]):
@@ -490,9 +505,31 @@ class _Crawl:
         host = _host(url)
         return host == self.primary_host or host == self.sibling_host
 
+    def _dominant_locale(self, links: list[TaggedLink]) -> str | None:
+        counts: dict[str, int] = {}
+        total = 0
+        for link in links:
+            normalized = _safe_normalize(link.url)
+            if normalized is None or not self._in_scope(normalized):
+                continue
+            total += 1
+            locale = url_locale(normalized)
+            if locale is not None:
+                counts[locale] = counts.get(locale, 0) + 1
+        # Adopt only when locale links are a strong majority, over two thirds
+        # of the root's in scope links. The trade-off: lower and a handful of
+        # translated copies on a site whose real content sits unprefixed would
+        # adopt a language the site does not live under, higher and a language
+        # chooser root whose links are all locale variants would still starve.
+        if 3 * sum(counts.values()) <= 2 * total:
+            return None
+        # Highest count wins and a tie falls to the alphabetically first
+        # code, so the choice never depends on link order.
+        return min(counts, key=lambda code: (-counts[code], code))
+
     def _enqueue(self, url: str) -> None:
         normalized = _safe_normalize(url)
-        if normalized is None or normalized in self.enqueued or not self._in_scope(normalized) or hard_drop_reason(normalized) is not None:
+        if normalized is None or normalized in self.enqueued or not self._in_scope(normalized) or hard_drop_reason(normalized, self.root_locale) is not None:
             return
         if len(self.enqueued) >= self.frontier_cap:
             # The frontier is full. Drop this candidate and count it so one page
@@ -683,6 +720,7 @@ class _Crawl:
             root_error=self.root_error,
             robots_denied=self.robots_denied,
             limit_hit=self.limit_hit,
+            root_locale=self.root_locale,
             # Read off the kept pages at the end, so a provisional sibling
             # page that got dropped never counts.
             truncated_pages=[page.url for page in self.pages if page.truncated],

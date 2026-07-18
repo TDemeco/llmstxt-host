@@ -42,6 +42,54 @@ _LISTING_SEGMENT: tuple[tuple[str, frozenset[str]], ...] = (
 # straight off the split path.
 _PAGINATION_QUERY = re.compile(r"(?:^|&)page=\d+(?:&|$)", re.IGNORECASE)
 
+# Translated copies of a site (kubernetes.io serves /vi/docs, /zh-cn/docs and
+# dozens more) would otherwise fill the file with duplicates of pages the crawl
+# already keeps, so a first path segment naming a locale other than the crawl
+# root's own is refused. A segment counts as a locale when it pairs a language
+# with a region (zh-cn, en_us) or when it is a bare ISO 639-1 code. Bare codes
+# that read as ordinary English URL words stay crawlable: /it/ can be IT
+# services and /id/ identifiers, and a rare missed locale beats a dropped
+# legitimate section. Words like "on", "at" or "do" are not ISO 639-1 codes at
+# all, so only the real collisions need listing.
+# All 183 codes carrying an ISO 639-1 value in the Library of Congress
+# registry. Withdrawn codes like bh have no 639-1 entry there, so they are
+# absent here too.
+_ISO_639_1 = frozenset(
+    "aa ab ae af ak am an ar as av ay az ba be bg bi bm bn bo br bs ca ce ch "
+    "co cr cs cu cv cy da de dv dz ee el en eo es et eu fa ff fi fj fo fr fy "
+    "ga gd gl gn gu gv ha he hi ho hr ht hu hy hz ia id ie ig ii ik io is it "
+    "iu ja jv ka kg ki kj kk kl km kn ko kr ks ku kv kw ky la lb lg li ln lo "
+    "lt lu lv mg mh mi mk ml mn mr ms mt my na nb nd ne ng nl nn no nr nv ny "
+    "oc oj om or os pa pi pl ps pt qu rm rn ro ru rw sa sc sd se sg si sk sl "
+    "sm sn so sq sr ss st su sv sw ta te tg th ti tk tl tn to tr ts tt tw ty "
+    "ug uk ur uz ve vi vo wa wo xh yi yo za zh zu".split()
+)
+_LOCALE_WORD_COLLISIONS = frozenset("am an as be id is it my no or so to".split())
+_BARE_LOCALE_CODES = _ISO_639_1 - _LOCALE_WORD_COLLISIONS
+_LANG_REGION = re.compile(r"^([a-z]{2})[-_][a-z]{2}$")
+
+
+def _is_locale_code(segment: str) -> bool:
+    match = _LANG_REGION.match(segment)
+    if match:
+        # A region suffix settles the ambiguity, so even a collision code
+        # counts when paired: /it-it/ is Italian even though /it/ may not be.
+        return match.group(1) in _ISO_639_1
+    return segment in _BARE_LOCALE_CODES
+
+
+def url_locale(url: str) -> str | None:
+    """The URL's locale, read off its first path segment, or None.
+
+    The crawl computes this once for its root and hands it to
+    `hard_drop_reason`, so a site living under /en/ keeps its own /en/ pages
+    while every other language drops.
+    """
+    segments = [seg.lower() for seg in urlsplit(url).path.split("/") if seg]
+    if segments and _is_locale_code(segments[0]):
+        return segments[0]
+    return None
+
 # (bucket, set of path segments, title/heading keyword set). First matching
 # row wins. Segments match on path boundaries, never as substrings, so
 # /docs/authentication is docs and not an auth page. The keyword set only
@@ -162,13 +210,16 @@ def frontier_prior(url: str, nav_urls: frozenset[str]) -> tuple[int, bool]:
     return (_BUCKET_RANK[_bucket_for_url(url)], url in nav_urls)
 
 
-def hard_drop_reason(url: str) -> str | None:
+def hard_drop_reason(url: str, root_locale: str | None = None) -> str | None:
     """Why the crawl should skip this URL, or None to keep it in play.
 
     The frontier and curation both call this, so a URL the crawler refuses to
     fetch and a page classification would discard are judged the same way. The
     URL is split first, so a /cart sitting inside a query value never counts:
     only the real path, and for pagination the real query, is read.
+    `root_locale` is the crawl's effective root locale, read off the root URL
+    or adopted from the root's links, so a page in the site's own language is
+    never a locale variant of itself.
     """
     parts = urlsplit(url)
     segments = [seg.lower() for seg in parts.path.split("/") if seg]
@@ -181,6 +232,8 @@ def hard_drop_reason(url: str) -> str | None:
         if any(segment in listing for segment in segments):
             return reason
     if segments:
+        if _is_locale_code(segments[0]) and segments[0] != root_locale:
+            return "locale variant"
         for reason, noise in _NOISE_FIRST_SEGMENT:
             if segments[0] in noise:
                 return reason
@@ -238,10 +291,10 @@ def _value_score(page: CrawledPage, bucket: str, description_ok: bool) -> float:
     ))
 
 
-def _decide(page: CrawledPage, boilerplate: set[str]) -> PageDecision:
+def _decide(page: CrawledPage, boilerplate: set[str], root_locale: str | None) -> PageDecision:
     url = page.url
     bucket = _bucket_for_url(url, page)
-    reason = hard_drop_reason(url)
+    reason = hard_drop_reason(url, root_locale)
     if reason is not None:
         # A hard drop keeps its bucket for the record but never scores, and its
         # description never gets a say.
@@ -277,7 +330,10 @@ def classify(result: CrawlResult) -> ClassifyResult:
     pages = result.pages
     boilerplate = _boilerplate_descriptions(pages)
     thin_pages = [page.url for page in pages if _is_thin(page)]
-    decisions = {page.url: _decide(page, boilerplate) for page in pages}
+    # The crawl already settled the effective root locale, including the case
+    # where it adopted one from the root's links, so reuse it rather than
+    # rederiving a value the frontier may not have filtered against.
+    decisions = {page.url: _decide(page, boilerplate, result.root_locale) for page in pages}
     root_decision = decisions.get(result.root_url)
     if root_decision is not None and root_decision.disposition == "drop":
         # The root is the front door of the site, so it ships no matter how it
