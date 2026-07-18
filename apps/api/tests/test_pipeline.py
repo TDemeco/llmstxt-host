@@ -60,6 +60,20 @@ async def test_outcome_no_html():
     assert exit_code(result) == 5
 
 
+async def test_empty_extract_root_is_no_html():
+    # A 200 text/html whose body extracts to nothing (no title, text, headings,
+    # or links) is a shell. The run keeps zero pages and reports no_html.
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": httpx.Response(200, text="", headers={"content-type": "text/html"}),
+    }
+    result = await _run(routes)
+    assert result.outcome == "no_html"
+    assert result.counters["kept"] == 0
+    assert exit_code(result) == 5
+
+
 async def test_outcome_timeout_budget():
     routes = {
         "site.test/robots.txt": httpx.Response(404),

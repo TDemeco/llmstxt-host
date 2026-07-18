@@ -86,6 +86,21 @@ def validate_generated_output(text: str) -> LintReport:
         if not ln.startswith("- "):
             errors.append(f"Non-entry line in section: {ln!r}")
             break
+    # Our renderer only emits a section when it has entries, so a header with no
+    # "- " line under it means a broken render. Walk the sections and flag any
+    # that reach the next header or the end of the file empty.
+    current_section: str | None = None
+    section_has_entry = False
+    for ln in content:
+        if ln.startswith("## "):
+            if current_section is not None and not section_has_entry:
+                errors.append(f"Section has no entries: {current_section!r}")
+            current_section = ln[3:].strip()
+            section_has_entry = False
+        elif ln.startswith("- "):
+            section_has_entry = True
+    if current_section is not None and not section_has_entry:
+        errors.append(f"Section has no entries: {current_section!r}")
     h2_names = [ln[3:].strip() for ln in lines if ln.startswith("## ")]
     if "" in h2_names:
         errors.append("Section name is empty")

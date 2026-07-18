@@ -15,6 +15,8 @@ dependencies = [
   "uvicorn>=0.51.0",
   "protego>=0.6",
   "tldextract>=5.3.1",
+  "brotli>=1.2.0",
+  "zstandard>=0.25.0",
 ]
 
 [dependency-groups]
@@ -48,5 +50,5 @@ files = ["src"]
 strict = true
 
 [[tool.mypy.overrides]]
-module = ["trafilatura.*", "selectolax.*", "protego.*", "lxml.*"]
+module = ["trafilatura.*", "selectolax.*", "protego.*", "lxml.*", "brotli"]
 ignore_missing_imports = true

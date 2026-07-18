@@ -39,8 +39,9 @@ _LISTING_SEGMENT: tuple[tuple[str, frozenset[str]], ...] = (
 )
 # Pagination shows up either as a /page/<n> path segment or a page=<n> query,
 # so the query form gets its own anchored match while the segment form is read
-# straight off the split path.
-_PAGINATION_QUERY = re.compile(r"(?:^|&)page=\d+(?:&|$)", re.IGNORECASE)
+# straight off the split path. WordPress spells the query form paged=<n>, so the
+# optional d covers both without reaching for cursor, offset, or date forms.
+_PAGINATION_QUERY = re.compile(r"(?:^|&)paged?=\d+(?:&|$)", re.IGNORECASE)
 
 # Translated copies of a site (kubernetes.io serves /vi/docs, /zh-cn/docs and
 # dozens more) would otherwise fill the file with duplicates of pages the crawl

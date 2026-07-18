@@ -49,6 +49,11 @@ PREFIX_DEQUEUE_CAP = 20
 _SIBLING_PROBE_BUDGET = 3
 _SITEMAP_CHILD_CAP = 20
 _DECLARED_SITEMAP_CAP = 10
+# A sitemap of section roots can seed only a handful of pages, since sitemap
+# mode never follows links. Under this many kept pages the crawl expands links
+# from what it already fetched, the way BFS would, so a thin sitemap still
+# yields a usable file.
+_SITEMAP_LINK_RECOVERY_FLOOR = 5
 
 # The cap for each prefix bounds how many URLs get dequeued, not how many get
 # enqueued, so one page linking tens of thousands of URLs could still pile its
@@ -267,6 +272,13 @@ class CrawledPage:
         return len(self.links)
 
 
+def _unusable_page(page: CrawledPage) -> bool:
+    # A 200 text/html can still carry nothing to render: no title, no text, no
+    # headings, no links. That shell is no better than a page with no HTML.
+    extract = page.extract
+    return not (extract.title or extract.truncated_text or extract.headings or page.links)
+
+
 @dataclass
 class CrawlResult:
     pages: list[CrawledPage]
@@ -315,9 +327,17 @@ class _Crawl:
         self.root_invalid = normalized_root is None
         self.root_input = normalized_root if normalized_root is not None else root_url
         self.root_url = self.root_input
-        self.primary_host = _host(self.root_input)
-        self.sibling_host: str | None = sibling_host(self.primary_host)
-        self.root_locale: str | None = url_locale(self.root_input)
+        if self.root_invalid:
+            # A root that never parsed has no host to read. run() turns
+            # root_invalid into a root error before any of these matter, so
+            # leave them empty rather than parse a URL that raises.
+            self.primary_host = ""
+            self.sibling_host: str | None = None
+            self.root_locale: str | None = None
+        else:
+            self.primary_host = _host(self.root_input)
+            self.sibling_host = sibling_host(self.primary_host)
+            self.root_locale = url_locale(self.root_input)
         self.nav_urls: frozenset[str] = frozenset()
         self.pages: list[CrawledPage] = []
         self.provisional_pages: list[CrawledPage] = []
@@ -337,6 +357,9 @@ class _Crawl:
         self.discovered = 0
         self.fetched = 0
         self.discovery = "bfs"
+        # Whether a crawled page's own links feed back into the frontier. BFS
+        # sets it, and a thin sitemap flips it on to recover.
+        self.expand_links = False
         self.robots_denied = False
         # Reason the last robots fetch forced a policy disallow, None otherwise.
         # Copied to robots_denied_reason when the root fetch is refused.
@@ -409,10 +432,30 @@ class _Crawl:
                 self._enqueue(url)
         elif self.limit_hit is None:
             # No usable sitemap and budget left, so fall back to the root's links.
+            self.expand_links = True
             for link in root_page.links:
                 self._enqueue(link.url)
 
         await self._loop()
+        if (
+            self.discovery == "sitemap"
+            and len(self.pages) < _SITEMAP_LINK_RECOVERY_FLOOR
+            and self.limit_hit is None
+        ):
+            # Budget is still left but the seed set turned out too thin, so walk
+            # the kept pages' own links the way BFS would.
+            self.expand_links = True
+            self.diagnostics.append((self.root_url, "sitemap yielded few pages, expanded links to recover"))
+            for page in list(self.pages):
+                for link in page.links:
+                    self._enqueue(link.url)
+            await self._loop()
+        if _unusable_page(root_page) and len(self.pages) == 1:
+            # The root extract was empty and discovery turned up nothing else, so
+            # there is no real page to render. Drop the shell root so the run
+            # reports no_html instead of shipping a file that is only an empty
+            # home entry.
+            self.pages = []
         return self._result()
 
     async def _allow_robots(self, url: str) -> bool:
@@ -477,8 +520,9 @@ class _Crawl:
         if len(declared) > _DECLARED_SITEMAP_CAP:
             # A hostile robots.txt can list thousands of Sitemap lines and drain
             # the whole attempt budget before any BFS runs. Try only the first
-            # few and record that the rest were left alone.
-            self.errors.append(
+            # few and note that the rest were left alone. This is a policy note,
+            # not a fetch failure, so it never marks the run partial.
+            self.diagnostics.append(
                 (root_final, f"robots declared {len(declared)} sitemaps, only first {_DECLARED_SITEMAP_CAP} tried")
             )
             declared = declared[:_DECLARED_SITEMAP_CAP]
@@ -553,14 +597,18 @@ class _Crawl:
                 self.errors.append((sitemap_url, f"sitemap parse error: {exc}"))
             return []
         if tree.tag == f"{_SITEMAP_NS}sitemapindex" and depth == 0:
-            child_locs = [
-                loc.text.strip()
-                for loc in tree.findall(f"{_SITEMAP_NS}sitemap/{_SITEMAP_NS}loc")
-                if loc.text
-            ]
+            child_entries = _loc_lastmod_entries(tree, "sitemap")
+            # Rank children by depth then recency before the cap, so a recently
+            # changed child sitting past the source order cut is still swept.
+            ranked = _bound_entries(child_entries, _SITEMAP_CHILD_CAP)
+            distinct = len({loc for loc, _ in child_entries})
+            if distinct > _SITEMAP_CHILD_CAP:
+                self.diagnostics.append(
+                    (sitemap_url, f"sitemap index listed {distinct} children, only {_SITEMAP_CHILD_CAP} fetched")
+                )
             entries: list[tuple[str, str | None]] = []
             bound = 5 * self.limits.page_cap
-            for child in child_locs[:_SITEMAP_CHILD_CAP]:
+            for child, _ in ranked:
                 entries.extend(await self._read_sitemap(child, depth=1))
                 if self.limit_hit is not None:
                     # A child drained the budget, so stop sweeping the rest.
@@ -571,7 +619,7 @@ class _Crawl:
                     # memory before the cut runs.
                     entries = _bound_entries(entries, bound)
             return entries
-        return _urlset_entries(tree)
+        return _loc_lastmod_entries(tree, "url")
 
     def _select_candidates(self, entries: list[tuple[str, str | None]]) -> list[str]:
         # Normalize, keep in-scope URLs that pass the hard-drop filter, collapse
@@ -605,12 +653,13 @@ class _Crawl:
             locale = url_locale(normalized)
             if locale is not None:
                 counts[locale] = counts.get(locale, 0) + 1
-        # Adopt only when locale links are a strong majority, over two thirds
-        # of the root's in scope links. The trade-off: lower and a handful of
-        # translated copies on a site whose real content sits unprefixed would
-        # adopt a language the site does not live under, higher and a language
-        # chooser root whose links are all locale variants would still starve.
-        if 3 * sum(counts.values()) <= 2 * total:
+        # Adopt only when locale links are a strong majority, at least two
+        # thirds of the root's in scope links. The trade-off: lower and a
+        # handful of translated copies on a site whose real content sits
+        # unprefixed would adopt a language the site does not live under, higher
+        # and a language chooser root whose links are all locale variants would
+        # still starve. A root with no in scope links has nothing to adopt.
+        if total == 0 or 3 * sum(counts.values()) < 2 * total:
             return None
         # Highest count wins and a tie falls to the alphabetically first
         # code, so the choice never depends on link order.
@@ -685,7 +734,9 @@ class _Crawl:
         if page is None:
             return
         self.pages.append(page)
-        if self.discovery == "bfs":
+        if self.expand_links:
+            # Every kept page feeds its own links back, so recovery follows links
+            # transitively instead of stopping one hop from the seeds.
             for link in page.links:
                 self._enqueue(link.url)
 
@@ -775,6 +826,9 @@ class _Crawl:
         if final in self.final_seen:
             return None
         page = await self._build_page(final, response)
+        if _unusable_page(page):
+            # Empty extract, nothing to render. Drop it and keep crawling.
+            return None
         identity = self._identity(page, final)
         if identity in self.identities:
             # Same content already kept under another URL, whether or not that
@@ -845,13 +899,15 @@ class _Crawl:
         )
 
 
-def _urlset_entries(tree: ElementTree.Element) -> list[tuple[str, str | None]]:
+def _loc_lastmod_entries(tree: ElementTree.Element, parent_tag: str) -> list[tuple[str, str | None]]:
+    # Pull (loc, lastmod) pairs from a sitemap tree. A urlset holds them under
+    # <url> and a sitemap index under <sitemap>, so the caller names the tag.
     entries: list[tuple[str, str | None]] = []
-    for url_el in tree.findall(f"{_SITEMAP_NS}url"):
-        loc_el = url_el.find(f"{_SITEMAP_NS}loc")
+    for parent in tree.findall(f"{_SITEMAP_NS}{parent_tag}"):
+        loc_el = parent.find(f"{_SITEMAP_NS}loc")
         if loc_el is None or not loc_el.text:
             continue
-        lastmod_el = url_el.find(f"{_SITEMAP_NS}lastmod")
+        lastmod_el = parent.find(f"{_SITEMAP_NS}lastmod")
         lastmod = lastmod_el.text.strip() if lastmod_el is not None and lastmod_el.text else None
         entries.append((loc_el.text.strip(), lastmod))
     return entries
