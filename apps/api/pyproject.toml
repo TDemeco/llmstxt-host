@@ -30,6 +30,7 @@ dev = [
 [project.scripts]
 export-openapi = "api.export_openapi:main"
 migrate = "api.migrate:main"
+crawl-preview = "llmstxt_core.pipeline:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -47,5 +48,5 @@ files = ["src"]
 strict = true
 
 [[tool.mypy.overrides]]
-module = ["trafilatura.*", "selectolax.*", "protego.*"]
+module = ["trafilatura.*", "selectolax.*", "protego.*", "lxml.*"]
 ignore_missing_imports = true

@@ -8,7 +8,7 @@ ties break on the normalized URL.
 """
 import heapq
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree
@@ -16,7 +16,7 @@ from xml.etree import ElementTree
 import tldextract
 from protego import Protego
 
-from llmstxt_core.classify import frontier_prior, hard_drop_reason
+from llmstxt_core.classify import frontier_prior, hard_drop_reason, url_locale
 from llmstxt_core.extract import (
     PageExtract,
     TaggedLink,
@@ -202,6 +202,9 @@ class CrawledPage:
     last_modified: str | None
     redirect_chain: list[str]
     links: list[TaggedLink]
+    # The body was cut at the fetch cap, so the extract covers only the top
+    # of the page.
+    truncated: bool = False
 
     @property
     def url(self) -> str:
@@ -230,10 +233,22 @@ class CrawlResult:
     fetched: int
     kept: int
     non_html: list[tuple[str, str]]
+    # Fetch failures and truncation, the signals that pages may be missing.
     errors: list[tuple[str, str]]
+    # Policy notes on things deliberately not crawled. The crawl is still
+    # complete, so these never mark a run as partial.
+    diagnostics: list[tuple[str, str]]
     root_error: bool
     robots_denied: bool
     limit_hit: str | None
+    # The locale the frontier filtered against: the root URL's own first
+    # segment, or the dominant locale of the root's links when the root
+    # carries none. Classification reads this instead of recomputing it, so
+    # the frontier and curation judge locale variants identically.
+    root_locale: str | None = None
+    # Kept pages whose bodies were cut at the fetch cap. The file still
+    # renders, but these entries were generated from incomplete content.
+    truncated_pages: list[str] = field(default_factory=list)
 
 
 class _Crawl:
@@ -251,6 +266,7 @@ class _Crawl:
         self.root_url = self.root_input
         self.primary_host = _host(self.root_input)
         self.sibling_host: str | None = _sibling_host(self.primary_host)
+        self.root_locale: str | None = url_locale(self.root_input)
         self.nav_urls: frozenset[str] = frozenset()
         self.pages: list[CrawledPage] = []
         self.provisional_pages: list[CrawledPage] = []
@@ -265,6 +281,7 @@ class _Crawl:
         self.prefix_counts: dict[str, int] = {}
         self.robots: dict[str, Protego] = {}
         self.errors: list[tuple[str, str]] = []
+        self.diagnostics: list[tuple[str, str]] = []
         self.non_html: list[tuple[str, str]] = []
         self.discovered = 0
         self.fetched = 0
@@ -296,6 +313,9 @@ class _Crawl:
         self.root_url = final
         self.primary_host = _host(final)
         self.sibling_host = _sibling_host(self.primary_host)
+        # A redirect can land the root under a locale prefix, so read the
+        # locale off the final URL, same as the host.
+        self.root_locale = url_locale(final)
         if 200 <= root_outcome.status < 300:
             self.fetched += 1
         if root_outcome.status >= 400:
@@ -316,6 +336,12 @@ class _Crawl:
         self.nav_urls = frozenset(
             n for n in (_safe_normalize(link.url) for link in root_page.links if link.region == "nav") if n is not None
         )
+        if self.root_locale is None:
+            # A site can keep its root at the bare domain while every page
+            # lives under /en/. Refusing /en/ as a foreign locale would then
+            # starve the crawl at one page, so a root with no locale of its
+            # own adopts the one its links clearly point at.
+            self.root_locale = self._dominant_locale(root_page.links)
 
         robots = await self._robots_for(_origin(final))
         candidates = await self._gather_sitemap(robots, final)
@@ -380,7 +406,7 @@ class _Crawl:
                 # scope. The sitemaps protocol only honors a cross-host sitemap
                 # under cross-submission verification, which we do not do, so
                 # drop it and record the skip.
-                self.errors.append((sitemap_url, "out of scope sitemap skipped"))
+                self.diagnostics.append((sitemap_url, "out of scope sitemap skipped"))
                 continue
             entries = await self._read_sitemap(sitemap_url, depth=0)
             if self.limit_hit is not None:
@@ -467,7 +493,7 @@ class _Crawl:
         best: dict[str, datetime | None] = {}
         for loc, lastmod in entries:
             normalized = _safe_normalize(loc)
-            if normalized is None or not self._in_scope(normalized) or hard_drop_reason(normalized) is not None:
+            if normalized is None or not self._in_scope(normalized) or hard_drop_reason(normalized, self.root_locale) is not None:
                 continue
             parsed = _parse_lastmod(lastmod)
             if normalized not in best or _more_recent(parsed, best[normalized]):
@@ -479,9 +505,31 @@ class _Crawl:
         host = _host(url)
         return host == self.primary_host or host == self.sibling_host
 
+    def _dominant_locale(self, links: list[TaggedLink]) -> str | None:
+        counts: dict[str, int] = {}
+        total = 0
+        for link in links:
+            normalized = _safe_normalize(link.url)
+            if normalized is None or not self._in_scope(normalized):
+                continue
+            total += 1
+            locale = url_locale(normalized)
+            if locale is not None:
+                counts[locale] = counts.get(locale, 0) + 1
+        # Adopt only when locale links are a strong majority, over two thirds
+        # of the root's in scope links. The trade-off: lower and a handful of
+        # translated copies on a site whose real content sits unprefixed would
+        # adopt a language the site does not live under, higher and a language
+        # chooser root whose links are all locale variants would still starve.
+        if 3 * sum(counts.values()) <= 2 * total:
+            return None
+        # Highest count wins and a tie falls to the alphabetically first
+        # code, so the choice never depends on link order.
+        return min(counts, key=lambda code: (-counts[code], code))
+
     def _enqueue(self, url: str) -> None:
         normalized = _safe_normalize(url)
-        if normalized is None or normalized in self.enqueued or not self._in_scope(normalized) or hard_drop_reason(normalized) is not None:
+        if normalized is None or normalized in self.enqueued or not self._in_scope(normalized) or hard_drop_reason(normalized, self.root_locale) is not None:
             return
         if len(self.enqueued) >= self.frontier_cap:
             # The frontier is full. Drop this candidate and count it so one page
@@ -581,7 +629,7 @@ class _Crawl:
         self.sibling_dropped = True
         self.provisional_pages = []
         assert self.sibling_host is not None  # only reached after probing a sibling
-        self.errors.append((self.sibling_host, "sibling equivalence unconfirmed, dropped"))
+        self.diagnostics.append((self.sibling_host, "sibling equivalence unconfirmed, dropped"))
 
     async def _raw_fetch(self, url: str) -> FetchedResponse | str | None:
         outcome = await self.fetcher.fetch(url, allow_url=self._allow_scoped)
@@ -634,6 +682,7 @@ class _Crawl:
             last_modified=response.last_modified,
             redirect_chain=response.redirect_chain,
             links=extract_links(url, response.text),
+            truncated=response.truncated,
         )
 
     def _identity(self, page: CrawledPage, final: str) -> str:
@@ -667,9 +716,14 @@ class _Crawl:
             kept=len(self.pages),
             non_html=self.non_html,
             errors=self.errors,
+            diagnostics=self.diagnostics,
             root_error=self.root_error,
             robots_denied=self.robots_denied,
             limit_hit=self.limit_hit,
+            root_locale=self.root_locale,
+            # Read off the kept pages at the end, so a provisional sibling
+            # page that got dropped never counts.
+            truncated_pages=[page.url for page in self.pages if page.truncated],
         )
 
 
