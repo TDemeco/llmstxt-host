@@ -1,0 +1,443 @@
+"""The public site endpoints: submit a URL, read a site's state, read its
+current llms.txt.
+
+Submit runs a probe through the fetcher that already guards against SSRF and
+reads no body, to learn the canonical host a site lands on after redirects
+before committing a row, then defers the run. The reads never touch the queue's outbound capacity,
+so a cap that closes the door on new sites still lets an existing one be
+inspected.
+"""
+import asyncio
+from collections.abc import Callable
+from datetime import datetime
+from typing import Any, Literal
+from urllib.parse import urlsplit
+
+import httpx
+from fastapi import APIRouter, Depends, Request, Response
+from fastapi.responses import JSONResponse, PlainTextResponse
+from pydantic import BaseModel
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+from api import tasks
+from api.config import Settings
+from api.db import get_engine
+from api.orm import Check, Site, Version
+from api.store import canonical_host
+from llmstxt_core.fetch import CrawlLimits, Fetcher, FetchFailure, ProbeResult
+
+router = APIRouter()
+
+
+# Response Models
+
+class SubmitRequest(BaseModel):
+    url: str
+
+
+class SubmitAccepted(BaseModel):
+    host: str
+    action: Literal["created", "requeued", "in_progress", "tracked"]
+
+
+class ApiError(BaseModel):
+    reason: str
+    message: str
+
+
+class CheckInfo(BaseModel):
+    outcome: str
+    reason: str | None
+    finished_at: datetime
+    detail: dict[str, Any]
+
+
+class VersionInfo(BaseModel):
+    number: int
+    created_at: datetime
+    trigger: str
+    generator_version: str
+    degraded_reason: str | None
+
+
+class SiteInfo(BaseModel):
+    host: str
+    root_url: str
+    status: str
+    check_interval_s: int
+    next_check_at: datetime
+    generation_state: Literal["queued", "running", "ready", "failed", "pending"]
+    current_version: VersionInfo | None
+    last_check: CheckInfo | None
+
+
+# Dependency Seams
+# Both are overridable through app.dependency_overrides so tests can hand the
+# endpoints a stub fetcher and an engine pointed at a test database without
+# patching imports.
+
+def get_engine_dep() -> AsyncEngine:
+    return get_engine()
+
+
+def get_fetcher_factory() -> Callable[[], Fetcher]:
+    # A probe reads no body, so one page and the deadline are all it needs.
+    settings = Settings()
+    limits = CrawlLimits(page_cap=1, crawl_deadline=settings.probe_deadline_s)
+    return lambda: Fetcher(limits)
+
+
+# Error Handling
+
+def _error(status: int, reason: str, message: str) -> JSONResponse:
+    return JSONResponse(status_code=status, content=ApiError(reason=reason, message=message).model_dump())
+
+
+_ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
+    422: {"model": ApiError},
+    429: {"model": ApiError},
+    502: {"model": ApiError},
+    503: {"model": ApiError},
+    504: {"model": ApiError},
+}
+
+
+# URL Validation
+
+def _validate_url(raw: str) -> str | JSONResponse:
+    """Turn a submitted URL into the origin root to probe, or an ApiError.
+
+    Submitting a URL is submitting its host, so path, query, and fragment are
+    dropped down to `/` before the probe. The four rejections here are the
+    ones on the caller's side that the probe cannot report with a precise
+    reason: it folds them all into one blocked kind, so the endpoint checks
+    them itself.
+    """
+    text = raw.strip()
+    scheme = urlsplit(text).scheme
+    # urlsplit reads the label before a colon as the scheme, so "example.com:8080"
+    # parses with scheme "example.com". A real scheme is one written "scheme://"
+    # or a bare scheme with no authority, like mailto: or ftp:, whose name
+    # carries no dot. A dotted label with no "//" is a host and port, so treat
+    # it as schemeless and default to https.
+    has_scheme = bool(scheme) and (text.startswith(scheme + "://") or "." not in scheme)
+    if has_scheme:
+        if scheme not in ("http", "https"):
+            return _error(422, "unsupported_scheme", "Only http and https URLs can be tracked.")
+    else:
+        text = "https://" + text
+    try:
+        parsed = httpx.URL(text)
+    except httpx.InvalidURL:
+        return _error(422, "invalid_url", "The submitted value is not a URL.")
+    if not parsed.host:
+        return _error(422, "invalid_url", "The submitted URL has no host.")
+    if parsed.username or parsed.password:
+        return _error(422, "userinfo", "A URL with embedded credentials is not accepted.")
+    port = parsed.port
+    if port is not None and port not in (80, 443):
+        return _error(422, "forbidden_port", f"Port {port} is not allowed.")
+    return str(parsed.copy_with(raw_path=b"/", query=None, fragment=None))
+
+
+# Probe Result Mapping
+
+# Kinds a probe can hand back, mapped to a public reason and status. disallowed,
+# body_cap, and encoding cannot occur on a probe that skips robots and never
+# reads a body, so they fall through to the upstream arm below rather than crash.
+_PROBE_KIND_MAP: dict[str, tuple[str, int]] = {
+    "blocked": ("blocked_address", 422),
+    "transport": ("upstream_unreachable", 502),
+    "redirect": ("upstream_unreachable", 502),
+    "deadline": ("probe_timeout", 504),
+    "attempt_cap": ("probe_timeout", 504),
+}
+
+_PROBE_MESSAGES: dict[str, str] = {
+    "blocked_address": "The origin resolved to an address that is not allowed.",
+    "upstream_unreachable": "The origin could not be reached.",
+    "probe_timeout": "The origin did not answer within the probe deadline.",
+    "root_error": "The origin answered with an error status.",
+}
+
+
+def _probe_failure_error(failure: FetchFailure) -> JSONResponse:
+    reason, status = _PROBE_KIND_MAP.get(failure.kind, ("upstream_unreachable", 502))
+    return _error(status, reason, _PROBE_MESSAGES[reason])
+
+
+def _probe_status_error(status_code: int) -> JSONResponse | None:
+    # A 5xx root is an upstream failure, a 4xx root is the origin refusing:
+    # tracking either would recheck a bad answer on every interval.
+    if 500 <= status_code <= 599:
+        return _error(502, "upstream_unreachable", _PROBE_MESSAGES["upstream_unreachable"])
+    if 400 <= status_code <= 499:
+        return _error(422, "root_error", _PROBE_MESSAGES["root_error"])
+    return None
+
+
+# API Endpoints
+
+@router.post(
+    "/api/sites",
+    status_code=201,
+    response_model=SubmitAccepted,
+    responses={200: {"model": SubmitAccepted}, 202: {"model": SubmitAccepted}, **_ERROR_RESPONSES},
+)
+async def submit_site(
+    payload: SubmitRequest,
+    request: Request,
+    response: Response,
+    engine: AsyncEngine = Depends(get_engine_dep),
+    make_fetcher: Callable[[], Fetcher] = Depends(get_fetcher_factory),
+) -> SubmitAccepted | JSONResponse:
+    origin = _validate_url(payload.url)
+    if isinstance(origin, JSONResponse):
+        return origin
+
+    probe = await _run_probe(request, make_fetcher, origin)
+    if isinstance(probe, JSONResponse):
+        return probe
+    status_error = _probe_status_error(probe.status)
+    if status_error is not None:
+        return status_error
+
+    final = httpx.URL(probe.final_url)
+    host = canonical_host(final.raw_host.decode("ascii"))
+    root_url = str(final.copy_with(query=None, fragment=None))
+    return await _upsert_and_defer(engine, response, host, root_url)
+
+
+async def _run_probe(
+    request: Request, make_fetcher: Callable[[], Fetcher], origin: str
+) -> ProbeResult | JSONResponse:
+    semaphore: asyncio.Semaphore = request.app.state.probe_semaphore
+    # A full semaphore means every outbound slot is busy. Reject rather than
+    # queue the submit behind the probes: on one event loop the locked() check
+    # and the acquire below have no yield point between them when a slot is
+    # free, so a caller that passes the check always gets the permit.
+    if semaphore.locked():
+        return _error(429, "at_capacity", "The service is at capacity, try again shortly.")
+    await semaphore.acquire()
+    try:
+        fetcher = make_fetcher()
+        try:
+            result = await fetcher.probe(origin)
+        finally:
+            await fetcher.aclose()
+    finally:
+        semaphore.release()
+    if isinstance(result, FetchFailure):
+        return _probe_failure_error(result)
+    return result
+
+
+async def _upsert_and_defer(
+    engine: AsyncEngine, response: Response, host: str, root_url: str
+) -> SubmitAccepted | JSONResponse:
+    settings = Settings()
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        existing = (
+            await session.execute(select(Site).where(Site.host == host))
+        ).scalar_one_or_none()
+
+        if existing is None:
+            # Caps guard new admissions only. Both are best-effort: a couple of
+            # concurrent submits can overshoot by a bounded handful.
+            tracked = (await session.execute(select(func.count()).select_from(Site))).scalar_one()
+            if tracked >= settings.max_tracked_sites:
+                return _error(429, "at_capacity", "The tracked site limit is reached.")
+            if await _active_jobs() >= settings.max_pending_jobs:
+                return _error(429, "at_capacity", "The pending job limit is reached.")
+            site = Site(host=host, root_url=root_url, check_interval_s=settings.check_interval_s)
+            session.add(site)
+            try:
+                await session.commit()
+            except IntegrityError:
+                # A concurrent submit won the unique constraint. Fall through and
+                # treat the row it created as the established site.
+                await session.rollback()
+                existing = (
+                    await session.execute(select(Site).where(Site.host == host))
+                ).scalar_one()
+            else:
+                deferred = await _defer(site.id)
+                if isinstance(deferred, JSONResponse):
+                    return deferred
+                # False here means a scheduler tick claimed the job between the
+                # commit and the defer, so the job exists and the create still
+                # succeeded.
+                response.status_code = 201
+                response.headers["Location"] = f"/api/sites/{host}"
+                return SubmitAccepted(host=host, action="created")
+
+        has_version = (
+            await session.execute(select(Version.id).where(Version.site_id == existing.id).limit(1))
+        ).first() is not None
+
+    if has_version:
+        # An established site with a live file. Resubmit does not force a check right now.
+        response.status_code = 200
+        return SubmitAccepted(host=host, action="tracked")
+
+    # A site with no version has a failed run or one still running its initial,
+    # so defer it again. A job already queued or running for this site
+    # collapses to in_progress without touching the cap: no new work is
+    # admitted, so the cap cannot block it. Only a defer that would enqueue a
+    # fresh job is guarded, so the cap is checked after looking at this site
+    # and before the defer.
+    if await _site_has_active_job(existing.id):
+        response.status_code = 200
+        return SubmitAccepted(host=host, action="in_progress")
+    if await _active_jobs() >= settings.max_pending_jobs:
+        return _error(429, "at_capacity", "The pending job limit is reached.")
+    deferred = await _defer(existing.id)
+    if isinstance(deferred, JSONResponse):
+        return deferred
+    if deferred:
+        response.status_code = 202
+        return SubmitAccepted(host=host, action="requeued")
+    response.status_code = 200
+    return SubmitAccepted(host=host, action="in_progress")
+
+
+async def _defer(site_id: int) -> bool | JSONResponse:
+    # The row is committed already, so a queue that cannot take the job leaves a
+    # site that is due now for the scheduler to heal on its next tick.
+    try:
+        return await tasks.defer_run_pipeline(tasks.app, site_id)
+    except Exception:
+        return _error(503, "queue_unavailable", "The job queue is unavailable, the site will be retried.")
+
+
+async def _active_jobs() -> int:
+    manager = tasks.app.job_manager
+    todo = await manager.list_jobs_async(task="run_pipeline", status="todo")
+    doing = await manager.list_jobs_async(task="run_pipeline", status="doing")
+    return len(list(todo)) + len(list(doing))
+
+
+async def _site_has_active_job(site_id: int) -> bool:
+    lock = f"site:{site_id}"
+    manager = tasks.app.job_manager
+    todo = await manager.list_jobs_async(task="run_pipeline", lock=lock, status="todo")
+    doing = await manager.list_jobs_async(task="run_pipeline", lock=lock, status="doing")
+    return bool(list(todo) or list(doing))
+
+
+@router.get(
+    "/api/sites/{host}",
+    response_model=SiteInfo,
+    responses={404: {"model": ApiError}},
+)
+async def get_site(
+    host: str,
+    engine: AsyncEngine = Depends(get_engine_dep),
+) -> SiteInfo | JSONResponse:
+    key = canonical_host(host)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        site = (await session.execute(select(Site).where(Site.host == key))).scalar_one_or_none()
+        if site is None:
+            return _error(404, "not_found", "No site is tracked under that host.")
+        version = (
+            await session.execute(
+                select(Version)
+                .where(Version.site_id == site.id)
+                .order_by(Version.number.desc())
+                .limit(1)
+            )
+        ).scalars().first()
+        last_check = (
+            await session.execute(
+                select(Check)
+                .where(Check.site_id == site.id)
+                .order_by(Check.finished_at.desc(), Check.id.desc())
+                .limit(1)
+            )
+        ).scalars().first()
+
+    state = await _generation_state(site.id, version is not None, last_check)
+    return SiteInfo(
+        host=site.host,
+        root_url=site.root_url,
+        status=site.status,
+        check_interval_s=site.check_interval_s,
+        next_check_at=site.next_check_at,
+        generation_state=state,
+        current_version=(
+            VersionInfo(
+                number=version.number,
+                created_at=version.created_at,
+                trigger=version.trigger,
+                generator_version=version.generator_version,
+                degraded_reason=version.degraded_reason,
+            )
+            if version is not None
+            else None
+        ),
+        last_check=(
+            CheckInfo(
+                outcome=last_check.outcome,
+                reason=last_check.reason,
+                finished_at=last_check.finished_at,
+                detail=last_check.detail,
+            )
+            if last_check is not None
+            else None
+        ),
+    )
+
+
+async def _generation_state(
+    site_id: int, has_version: bool, last_check: Check | None
+) -> Literal["queued", "running", "ready", "failed", "pending"]:
+    # The queue answers monitoring health, the version answers artifact health.
+    # A queued or running job wins, then a live version, then a failed run, then
+    # a row waiting for the scheduler to pick it up.
+    lock = f"site:{site_id}"
+    manager = tasks.app.job_manager
+    if list(await manager.list_jobs_async(task="run_pipeline", lock=lock, status="todo")):
+        return "queued"
+    if list(await manager.list_jobs_async(task="run_pipeline", lock=lock, status="doing")):
+        return "running"
+    if has_version:
+        return "ready"
+    if last_check is not None and last_check.outcome == "failed":
+        return "failed"
+    return "pending"
+
+
+@router.get(
+    "/api/sites/{host}/llms.txt",
+    response_class=PlainTextResponse,
+    responses={
+        200: {"content": {"text/plain": {}}},
+        # The route class renders text/plain, so a plain `model` here would key
+        # the 404 under text/plain. The miss actually returns a JSON ApiError,
+        # so declare its schema under application/json to match what runs.
+        404: {
+            "description": "No version has been generated for that host yet.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}},
+        },
+    },
+)
+async def get_llms_txt(
+    host: str,
+    engine: AsyncEngine = Depends(get_engine_dep),
+) -> Response:
+    key = canonical_host(host)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        text = (
+            await session.execute(
+                select(Version.rendered_text)
+                .join(Site, Site.id == Version.site_id)
+                .where(Site.host == key)
+                .order_by(Version.number.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+    if text is None:
+        return _error(404, "not_found", "No version has been generated for that host yet.")
+    return PlainTextResponse(text)

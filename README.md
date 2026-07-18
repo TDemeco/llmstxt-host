@@ -111,6 +111,64 @@ changing any route:
 
     cd apps/api && uv run export-openapi
 
+### Site endpoints
+
+Submit a URL to start tracking it. The service runs a quick probe through the
+crawler that reads only headers, resolving the real host the site lands on after
+any redirect, then queues the first generation:
+
+    curl -X POST https://llmstxt.host/api/sites \
+      -H 'content-type: application/json' \
+      -d '{"url": "https://example.com"}'
+
+    {"host": "example.com", "action": "created"}
+
+A `201` means a new site was created and its first run queued (the response
+carries a `Location` header pointing at the site resource). A `202` requeues a
+site whose earlier initial run failed, and a `200` means the site is already
+tracked (`tracked`) or its initial run is already under way (`in_progress`).
+Rejections return a JSON body of `{"reason", "message"}`: `422` for a bad URL or
+an origin that refuses (`4xx`), `502` for an unreachable origin, `504` for a
+probe that ran out of time, `429` when the service is at capacity, and `503`
+when the queue is briefly unavailable (the row is still created and picked up on
+the next scheduler tick).
+
+Three things worth knowing about submit:
+
+- Submitting a URL submits its host. The path, query, and fragment you send are
+  discarded before the probe, and the probe's own landing path (after any
+  redirect) is what the crawl starts from.
+- The capacity limits are soft admission guards, not hard ceilings. Concurrent
+  submits can overshoot them by a small bounded amount.
+- `CHECK_INTERVAL_S` sets the recheck cadence stamped on a site when it is first
+  created. Changing it later does not rewrite the interval on sites that already
+  exist.
+
+Read a site's state, including a coarse `generation_state` (`queued`, `running`,
+`ready`, `failed`, or `pending`), its current version metadata, and its last
+check:
+
+    curl https://llmstxt.host/api/sites/example.com
+
+Fetch the current rendered file as `text/plain` (a `404` until the first version
+exists):
+
+    curl https://llmstxt.host/api/sites/example.com/llms.txt
+
+### Configuration
+
+All settings are read from the environment with the defaults below:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DATABASE_URL` | local dev Postgres | Postgres connection string, shared by the API, the worker, and migrations. |
+| `CHECK_INTERVAL_S` | `86400` | Seconds between rechecks, stamped on a site at creation time. |
+| `MAX_TRACKED_SITES` | `10000` | Soft cap on how many sites may be tracked. New submits over the cap get `429`. |
+| `MAX_PENDING_JOBS` | `100` | Soft cap on queued and running generation jobs. New submits over the cap get `429`. |
+| `PROBE_DEADLINE_S` | `10` | Time budget for a single probe at submit time. |
+| `PROBE_CONCURRENCY` | `10` | How many submit probes may run at once. A full slate returns `429`. |
+| `PAGE_CAP` | `100` | Maximum pages a crawl keeps for one site. |
+
 ## CLI generator preview
 
 `crawl-preview` runs the whole generation pipeline against a live site and
