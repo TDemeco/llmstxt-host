@@ -72,18 +72,26 @@ def _sha(*parts: str) -> str:
 
 def extract_page(url: str, html: str, truncate_chars: int = 5000) -> PageExtract:
     tree = HTMLParser(html)
+    # These fields come straight off an untrusted page and land in the manifest
+    # and the stored rows, so cap them here: one hostile page cannot store a
+    # giant title, description, or heading list. truncated_text has its own cap.
     title_node = tree.css_first("title")
-    title = title_node.text(strip=True) if title_node else ""
+    title = _truncate(title_node.text(strip=True), 500) if title_node else ""
     meta = ""
     for sel in ('meta[name="description"]', 'meta[property="og:description"]'):
         node = tree.css_first(sel)
         content = node.attributes.get("content") if node else None
         if content:
-            meta = content.strip()
+            meta = _truncate(content.strip(), 500)
             break
-    headings = [
-        n.text(strip=True) for n in tree.css("h1, h2, h3") if n.text(strip=True)
-    ]
+    headings: list[str] = []
+    for n in tree.css("h1, h2, h3"):
+        text = n.text(strip=True)
+        if not text:
+            continue
+        headings.append(_truncate(text, 300))
+        if len(headings) == 100:
+            break
     canonical = None
     # rel is a space-separated token set, so an exact attribute match misses
     # values like "alternate canonical". We check membership and keep the first

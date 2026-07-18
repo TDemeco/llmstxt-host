@@ -20,6 +20,10 @@ from llmstxt_core.fetch import CrawlLimits, Fetcher
 from llmstxt_core.linter import LintReport, validate_generated_output
 from llmstxt_core.models import ManifestEntry, RenderManifest, Section
 
+# Bumped by hand when a renderer change should reach sites whose content did
+# not move. The publish gate republishes any live version stamped older.
+GENERATOR_VERSION = "gen-1"
+
 _SECTION_NAMES = {
     "docs": "Documentation",
     "api": "API Reference",
@@ -49,13 +53,50 @@ Outcome = Literal[
     "render_invalid",
 ]
 
+Reason = Literal["partial_crawl", "truncated_content"]
+
+
+def outcome_of(
+    crawl_result: CrawlResult, report: LintReport | None
+) -> tuple[Outcome, Reason | RobotsDenyReason | None] | None:
+    """Map a finished crawl and its lint report to a terminal outcome.
+
+    Called in two phases so the CLI and the queue task share one mapping. With
+    report=None it reads only the crawl outcome and returns None to mean "the
+    render is worth attempting". With a real report it reads the endings that
+    depend on the render, which always resolve to a terminal outcome.
+    """
+    if report is None:
+        if crawl_result.robots_denied:
+            # Carry why our policy refused the site, so diagnostics and the
+            # stored run tell an unreachable robots apart from a real Disallow: /.
+            return "robots_disallowed", crawl_result.robots_denied_reason
+        if crawl_result.root_error:
+            return "unreachable", None
+        if crawl_result.kept == 0:
+            budget_hit = crawl_result.limit_hit in ("deadline", "attempt_cap")
+            return ("timeout_budget" if budget_hit else "no_html"), None
+        return None
+    if report.errors or report.warnings:
+        # The builder guarantees a lintable file, so this is a bug surfacing,
+        # not a property of the site.
+        return "render_invalid", None
+    if crawl_result.errors or crawl_result.limit_hit in ("deadline", "attempt_cap"):
+        return "succeeded_degraded", "partial_crawl"
+    if crawl_result.truncated_pages:
+        # Every page landed, but at least one body was cut at the fetch cap, so
+        # its entry was generated from incomplete content. A partial crawl
+        # outranks it above: missing pages are the bigger loss.
+        return "succeeded_degraded", "truncated_content"
+    return "succeeded", None
+
 
 @dataclass
 class OfflineResult:
     outcome: Outcome
     # A short qualifier printed in parens after the outcome. The degraded
     # reasons plus, for a robots denial, why our policy refused the site.
-    reason: Literal["partial_crawl", "truncated_content"] | RobotsDenyReason | None
+    reason: Reason | RobotsDenyReason | None
     text: str  # rendered llms.txt, empty when the run fails before rendering
     manifest: RenderManifest | None  # None when the run fails before rendering
     report: LintReport | None  # None when the run fails before rendering
@@ -226,35 +267,19 @@ async def generate_offline(url: str, limits: CrawlLimits, *, fetcher: Fetcher | 
         "frontier_dropped": crawl_result.frontier_dropped,
     }
     discovery = crawl_result.discovery
-    if crawl_result.robots_denied:
-        return OfflineResult(
-            "robots_disallowed", crawl_result.robots_denied_reason, "", None, None, counters, discovery
-        )
-    if crawl_result.root_error:
-        return OfflineResult("unreachable", None, "", None, None, counters, discovery)
-    if crawl_result.kept == 0:
-        budget_hit = crawl_result.limit_hit in ("deadline", "attempt_cap")
-        return OfflineResult("timeout_budget" if budget_hit else "no_html", None, "", None, None, counters, discovery)
+    crawl_ending = outcome_of(crawl_result, None)
+    if crawl_ending is not None:
+        outcome, reason = crawl_ending
+        return OfflineResult(outcome, reason, "", None, None, counters, discovery)
     classify_result = classify(crawl_result)
     manifest = build_manifest(crawl_result, classify_result)
     text = render(manifest)
     report = validate_generated_output(text)
     thin = classify_result.thin_pages
-    if report.errors or report.warnings:
-        # The builder guarantees a lintable file, so this is a bug surfacing,
-        # not a property of the site.
-        return OfflineResult("render_invalid", None, text, manifest, report, counters, discovery, thin)
-    if crawl_result.errors or crawl_result.limit_hit in ("deadline", "attempt_cap"):
-        return OfflineResult("succeeded_degraded", "partial_crawl", text, manifest, report, counters, discovery, thin)
-    if crawl_result.truncated_pages:
-        # Every page landed, but at least one body was cut at the fetch cap,
-        # so its entry was generated from incomplete content. That is a
-        # different honesty problem than missing pages, hence its own reason.
-        # A partial crawl outranks it above: missing pages are the bigger loss.
-        return OfflineResult(
-            "succeeded_degraded", "truncated_content", text, manifest, report, counters, discovery, thin
-        )
-    return OfflineResult("succeeded", None, text, manifest, report, counters, discovery, thin)
+    ending = outcome_of(crawl_result, report)
+    assert ending is not None  # a real report always maps to a terminal outcome
+    outcome, reason = ending
+    return OfflineResult(outcome, reason, text, manifest, report, counters, discovery, thin)
 
 
 def _diagnostics(result: OfflineResult) -> None:

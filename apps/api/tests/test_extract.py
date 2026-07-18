@@ -38,6 +38,26 @@ def test_two_hashes_diverge_on_body_change(fixture_html):
     assert a.generation_input_hash == b.generation_input_hash
 
 
+def test_untrusted_fields_are_capped():
+    # A hostile page could carry a megabyte title or thousands of headings.
+    # Extraction bounds each field so nothing unbounded reaches the manifest
+    # or the stored rows.
+    huge = "word " * 4000
+    body_headings = "".join(f"<h2>{huge}</h2>" for _ in range(150))
+    html = (
+        f"<html><head><title>{huge}</title>"
+        f'<meta name="description" content="{huge}">'
+        f"</head><body><main>{body_headings}"
+        "<p>Enough real prose here so the extractor keeps the page body.</p>"
+        "</main></body></html>"
+    )
+    page = extract_page("https://x.test/", html)
+    assert len(page.title) <= 500
+    assert len(page.meta_description) <= 500
+    assert len(page.headings) <= 100
+    assert all(len(h) <= 300 for h in page.headings)
+
+
 def test_title_change_flips_generation_hash(fixture_html):
     html = fixture_html("blog_post.html")
     a = extract_page("https://example.com/p", html)
