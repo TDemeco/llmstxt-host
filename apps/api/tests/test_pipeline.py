@@ -5,13 +5,25 @@ that caused it, stated in the description of the change that updates it,
 never as a silent refresh.
 """
 import json
+from dataclasses import asdict
 
 import httpx
 import pytest
 
+from llmstxt_core.classify import classify
 from llmstxt_core.fetch import CrawlLimits
-from llmstxt_core.pipeline import exit_code, generate_offline
+from llmstxt_core.linter import validate_generated_output
+from llmstxt_core.pipeline import (
+    build_synthesized_manifest,
+    exit_code,
+    generate_offline,
+    manifest_from_dict,
+    render_validated,
+)
+from llmstxt_core.synthesize import SynthesisResponse, SynthesisSection, parse_synthesis
 from support import CORPUS_PAGE_CAP, FIXTURES, CorpusReplay
+from test_classify import page as _cpage
+from test_classify import result_of
 from test_discover import routed_fetcher, sitemap
 
 _HTML = "<html><head><title>Acme Docs</title></head><body><p>hello world content here</p></body></html>"
@@ -184,6 +196,131 @@ async def test_to_json_failure_shape():
     assert decoded["outcome"] == "unreachable"
     assert decoded["text"] == ""
     assert decoded["manifest"] is None and decoded["report"] is None
+
+
+# --- synthesized manifest ---
+
+_ROOT = "https://s.test/"
+_DOCS = "https://s.test/docs"
+
+
+def _synth_crawl():
+    return result_of(
+        _cpage(_ROOT),
+        _cpage(_DOCS),
+        *[_cpage(f"https://s.test/f/{i}") for i in range(9)],
+    )
+
+
+def _final_descriptions(crawl, classified):
+    decisions = classified.decisions
+    return {
+        page.url: page.extract.meta_description
+        for page in crawl.pages
+        if decisions[page.url].disposition in ("keep", "optional")
+    }
+
+
+def _cover_all(crawl, classified):
+    decisions = classified.decisions
+    keep = [p.url for p in crawl.pages if decisions[p.url].disposition == "keep"]
+    optional = [p.url for p in crawl.pages if decisions[p.url].disposition == "optional"]
+    sections = []
+    if keep:
+        sections.append(SynthesisSection(name="Pages", optional=False, urls=keep))
+    if optional:
+        sections.append(SynthesisSection(name="Optional", optional=True, urls=optional))
+    return SynthesisResponse(
+        site_name="Example Site", summary="A short summary of the example site.", sections=sections
+    )
+
+
+def test_synthesized_manifest_renders_strictly_valid_output():
+    crawl = _synth_crawl()
+    classified = classify(crawl)
+    descriptions = _final_descriptions(crawl, classified)
+    synthesis = _cover_all(crawl, classified)
+    manifest = build_synthesized_manifest(crawl, classified, descriptions, synthesis)
+    from llmstxt_core.assemble import render
+
+    report = validate_generated_output(render(manifest))
+    assert report.errors == []
+    assert report.warnings == []
+
+
+def test_synthesized_manifest_keeps_the_optional_section_last():
+    # The model may return the Optional section anywhere. The builder always
+    # renders it last so the strict validator accepts the file.
+    crawl = _synth_crawl()
+    classified = classify(crawl)
+    decisions = classified.decisions
+    keep = [p.url for p in crawl.pages if decisions[p.url].disposition == "keep"]
+    optional = [p.url for p in crawl.pages if decisions[p.url].disposition == "optional"]
+    if not optional:
+        pytest.skip("no optional survivors to reorder")
+    synthesis = SynthesisResponse(
+        site_name="Example Site",
+        summary="A short summary of the example site.",
+        sections=[
+            SynthesisSection(name="Optional", optional=True, urls=optional),
+            SynthesisSection(name="Pages", optional=False, urls=keep),
+        ],
+    )
+    descriptions = _final_descriptions(crawl, classified)
+    manifest = build_synthesized_manifest(crawl, classified, descriptions, synthesis)
+    assert manifest.sections[-1].name == "Optional"
+
+
+@pytest.mark.parametrize(
+    "site_name, summary, section_name",
+    [
+        ("Docs [beta] <v2>", "Guides & notes: read [here] first.", "Section \\ one"),
+        ("  Spaced   Name  ", "  lots   of   spaces   here  ", "  Trimmed  "),
+        ("Café Ünïcode", "A short unicode summary of the site.", "Naïve Docs"),
+        ("CleanName", "Summary with a  control char inside.", "BellSection"),
+    ],
+)
+def test_parsed_synthesis_always_survives_the_render_gate(site_name, summary, section_name):
+    # Whatever parse_synthesis accepts has to clear the strict render gate too,
+    # so a parsed response can never trip RenderInvalid at render time. These
+    # inputs carry the characters the renderer rewrites or strips.
+    crawl = _synth_crawl()
+    classified = classify(crawl)
+    descriptions = _final_descriptions(crawl, classified)
+    decisions = classified.decisions
+    keep = [p.url for p in crawl.pages if decisions[p.url].disposition == "keep"]
+    optional = [p.url for p in crawl.pages if decisions[p.url].disposition == "optional"]
+    sections = []
+    if keep:
+        sections.append({"name": section_name, "optional": False, "urls": keep})
+    if optional:
+        sections.append({"name": "Optional", "optional": True, "urls": optional})
+    payload = json.dumps({"site_name": site_name, "summary": summary, "sections": sections})
+    parsed = parse_synthesis(payload, keep_urls=keep, optional_urls=optional)
+    manifest = build_synthesized_manifest(crawl, classified, descriptions, parsed)
+    text = render_validated(manifest)  # raises RenderInvalid if the gate rejects
+    assert text.startswith("# ")
+
+
+def test_manifest_round_trip_for_fast_path():
+    crawl = _synth_crawl()
+    classified = classify(crawl)
+    descriptions = _final_descriptions(crawl, classified)
+    synthesis = _cover_all(crawl, classified)
+    manifest = build_synthesized_manifest(crawl, classified, descriptions, synthesis)
+    assert manifest_from_dict(asdict(manifest)) == manifest
+
+
+def test_manifest_from_dict_rejects_a_missing_field():
+    with pytest.raises(ValueError):
+        manifest_from_dict({"site_name": "x", "summary": "y"})
+
+
+def test_manifest_from_dict_rejects_an_extra_field():
+    with pytest.raises(ValueError):
+        manifest_from_dict(
+            {"site_name": "x", "summary": "y", "sections": [], "extra": True}
+        )
 
 
 # --- recorded corpus ---

@@ -10,7 +10,7 @@ import json
 import re
 import sys
 from dataclasses import asdict, dataclass, field
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from llmstxt_core.assemble import render
@@ -19,6 +19,7 @@ from llmstxt_core.discover import CrawledPage, CrawlResult, RobotsDenyReason, cr
 from llmstxt_core.fetch import CrawlLimits, Fetcher
 from llmstxt_core.linter import LintReport, validate_generated_output
 from llmstxt_core.models import ManifestEntry, RenderManifest, Section
+from llmstxt_core.synthesize import SynthesisResponse
 
 # Bumped by hand when a renderer change should reach sites whose content did
 # not move. The publish gate republishes any live version stamped older.
@@ -250,6 +251,93 @@ def build_manifest(crawl_result: CrawlResult, classify_result: ClassifyResult) -
         summary=_summary(home, classify_result.boilerplate_descriptions, host),
         sections=sections,
     )
+
+
+class RenderInvalid(Exception):
+    """A manifest we built rendered to a file the strict validator rejects.
+
+    That points at a bug in our own builder, not at provider unreliability, so a
+    run never absorbs it by falling back to deterministic output.
+    """
+
+    def __init__(self, report: LintReport) -> None:
+        self.report = report
+        super().__init__("; ".join(report.errors + report.warnings))
+
+
+def render_validated(manifest: RenderManifest) -> str:
+    """Render a manifest and confirm it passes the strict validator, or raise."""
+    text = render(manifest)
+    report = validate_generated_output(text)
+    if report.errors or report.warnings:
+        raise RenderInvalid(report)
+    return text
+
+
+def build_synthesized_manifest(
+    crawl_result: CrawlResult,
+    classify_result: ClassifyResult,
+    descriptions: dict[str, str],
+    synthesis: SynthesisResponse,
+) -> RenderManifest:
+    """Turn a validated synthesis into a manifest.
+
+    Each supplied URL maps to its crawled title and final description. The model
+    text only names the site, groups pages, and orders sections. It never
+    becomes unchecked markdown. The Optional section renders last so the output
+    matches the deterministic format.
+    """
+    decisions = classify_result.decisions
+    survivors = {
+        page.url: page
+        for page in crawl_result.pages
+        if decisions[page.url].disposition in ("keep", "optional")
+    }
+    ordered = [section for section in synthesis.sections if not section.optional]
+    ordered += [section for section in synthesis.sections if section.optional]
+    sections = [
+        Section(
+            name=section.name,
+            entries=[
+                ManifestEntry(
+                    url=url,
+                    name=survivors[url].extract.title,
+                    note=_clean_cut(descriptions[url], _SUMMARY_CAP) or None,
+                    optional=section.optional,
+                )
+                for url in section.urls
+            ],
+        )
+        for section in ordered
+    ]
+    return RenderManifest(site_name=synthesis.site_name, summary=synthesis.summary, sections=sections)
+
+
+def _require_exact_keys(data: dict[str, Any], keys: set[str], label: str) -> None:
+    if set(data) != keys:
+        raise ValueError(f"{label} keys {sorted(data)} do not match {sorted(keys)}")
+
+
+def manifest_from_dict(data: dict[str, Any]) -> RenderManifest:
+    """Rebuild a RenderManifest from its `asdict` form, checking every field.
+
+    Used by the fast path that re-renders a stored manifest without new model
+    calls. A missing or unexpected field raises rather than guessing a
+    conversion, which would let a stale schema slip through as a live manifest.
+    """
+    _require_exact_keys(data, {"site_name", "summary", "sections"}, "manifest")
+    sections = [_section_from_dict(section) for section in data["sections"]]
+    return RenderManifest(site_name=data["site_name"], summary=data["summary"], sections=sections)
+
+
+def _section_from_dict(data: dict[str, Any]) -> Section:
+    _require_exact_keys(data, {"name", "entries"}, "section")
+    return Section(name=data["name"], entries=[_entry_from_dict(entry) for entry in data["entries"]])
+
+
+def _entry_from_dict(data: dict[str, Any]) -> ManifestEntry:
+    _require_exact_keys(data, {"url", "name", "note", "optional"}, "entry")
+    return ManifestEntry(url=data["url"], name=data["name"], note=data["note"], optional=data["optional"])
 
 
 async def generate_offline(url: str, limits: CrawlLimits, *, fetcher: Fetcher | None = None) -> OfflineResult:

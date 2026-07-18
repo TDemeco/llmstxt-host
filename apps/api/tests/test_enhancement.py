@@ -11,12 +11,19 @@ from api.description_cache import (
     DescriptionCacheKey,
     write_description_batch,
 )
-from api.enhancement import describe_pages
+from api.enhancement import (
+    DescriptionPass,
+    build_enhancement_detail,
+    describe_pages,
+    enhance,
+    enhancement_state,
+)
 from api.llm_runner import ModelSuccess, ModelUnavailable
 from api.orm import DescriptionCache, Site
 from llmstxt_core.classify import classify
 from llmstxt_core.describe import ParsedDescriptions
-from llmstxt_core.pipeline import PIPELINE_VERSION
+from llmstxt_core.pipeline import PIPELINE_VERSION, RenderInvalid
+from llmstxt_core.synthesize import SynthesisResponse, SynthesisSection
 from test_classify import page as _classify_page
 from test_classify import result_of
 
@@ -133,7 +140,7 @@ async def test_describe_pages_caches_success_before_later_failure(engine, site_i
     assert result.sources[DOCS] == "llm"
     assert result.sources[GUIDE] == "extracted"
     assert result.descriptions[GUIDE] == "Also sparse."
-    assert result.needed_count == 2
+    assert len(result.needed_urls) == 2
     assert result.generated_count == 1
     assert GUIDE in result.fallback_urls
     assert result.reasons == ("llm_failed",)
@@ -293,3 +300,281 @@ async def test_budget_hit_stops_remaining_batches(engine, site_id):
     assert result.reasons == ("budget_hit",)
     # The second batch is never dispatched once the budget is hit.
     assert len(runner.operations) == 1
+
+
+# --- enhancement state ---
+
+
+def test_full_state_all_needed_descriptions_resolved():
+    assert enhancement_state(needed={DOCS}, fallback=set(), synthesis_valid=True) == "full"
+
+
+def test_good_extracted_page_does_not_make_state_partial():
+    assert enhancement_state(needed=set(), fallback=set(), synthesis_valid=True) == "full"
+
+
+def test_partial_state_only_for_needed_fallback():
+    assert enhancement_state(needed={DOCS}, fallback={DOCS}, synthesis_valid=True) == "partial"
+
+
+def test_none_state_without_valid_synthesis():
+    assert enhancement_state(needed=set(), fallback=set(), synthesis_valid=False) == "none"
+
+
+# --- full enhancement orchestration ---
+
+
+def _survivors(crawl, classified):
+    decisions = classified.decisions
+    keep = [p.url for p in crawl.pages if decisions[p.url].disposition == "keep"]
+    optional = [p.url for p in crawl.pages if decisions[p.url].disposition == "optional"]
+    return keep, optional
+
+
+def cover_all(crawl, classified):
+    keep, optional = _survivors(crawl, classified)
+    sections = []
+    if keep:
+        sections.append(SynthesisSection(name="Pages", optional=False, urls=keep))
+    if optional:
+        sections.append(SynthesisSection(name="Optional", optional=True, urls=optional))
+    return SynthesisResponse(
+        site_name="Example Site", summary="A short summary of the example site.", sections=sections
+    )
+
+
+def synth_success(crawl, classified):
+    return ModelSuccess(cover_all(crawl, classified), uuid4(), 1)
+
+
+async def _enhance(engine, runner, site_id, *, crawl=None, **kw):
+    crawl = crawl or needy_crawl()
+    return await enhance(
+        engine=engine,
+        runner=runner,
+        settings=settings(**kw),
+        crawl_result=crawl,
+        classify_result=classify(crawl),
+        site_id=site_id,
+        job_id=1,
+    )
+
+
+async def test_enhance_full_publishes_enhanced_candidate(engine, site_id):
+    crawl = needy_crawl()
+    classified = classify(crawl)
+    runner = StubRunner(
+        [
+            success(
+                {
+                    DOCS: "Install and configure the package for a first project today.",
+                    GUIDE: "Follow the guide from install to a first working project here.",
+                }
+            ),
+            synth_success(crawl, classified),
+        ]
+    )
+    result = await _enhance(engine, runner, site_id, crawl=crawl)
+    assert result.candidate is not None
+    assert result.candidate.enhancement_state == "full"
+    assert result.candidate.degraded_reason is None
+    assert result.reasons == ()
+    assert result.candidate.text.startswith("# ")
+    assert result.candidate.enhancement_detail == {
+        "reasons": [],
+        "provider": "openrouter",
+        "describe": {
+            "model": MODEL,
+            "attempted": True,
+            "needed": 2,
+            "cache_hits": 0,
+            "generated": 2,
+            "fallback": 0,
+        },
+        "synthesize": {"model": "synth-m", "attempted": True, "succeeded": True},
+    }
+
+
+async def test_enhance_partial_when_a_needed_page_falls_back(engine, site_id):
+    crawl = needy_crawl()
+    classified = classify(crawl)
+    runner = StubRunner(
+        [
+            success(
+                {DOCS: "Install and configure the package for a first project today."},
+                invalid=frozenset({GUIDE}),
+            ),
+            synth_success(crawl, classified),
+        ]
+    )
+    result = await _enhance(engine, runner, site_id, crawl=crawl)
+    assert result.candidate is not None
+    assert result.candidate.enhancement_state == "partial"
+    assert result.candidate.degraded_reason == "llm_failed"
+    assert result.candidate.enhancement_detail["describe"]["fallback"] == 1
+    assert result.candidate.description_sources[GUIDE] == "extracted"
+
+
+async def test_enhance_none_when_synthesis_unavailable(engine, site_id):
+    runner = StubRunner(
+        [
+            success(
+                {
+                    DOCS: "Install and configure the package for a first project today.",
+                    GUIDE: "Follow the guide from install to a first working project here.",
+                }
+            ),
+            unavailable("llm_failed", halt_job=False),
+        ]
+    )
+    result = await _enhance(engine, runner, site_id)
+    assert result.candidate is None
+    assert "llm_failed" in result.reasons
+    # The described pages are still cached for the next run.
+    assert await cached(engine, DOCS) is not None
+
+
+async def test_enhance_skips_synthesis_after_a_describe_budget_halt(engine, site_id):
+    runner = StubRunner([unavailable("budget_hit", halt_job=True)])
+    result = await _enhance(engine, runner, site_id)
+    assert result.candidate is None
+    assert result.reasons == ("budget_hit",)
+    # Describe halted, so synthesis is never dispatched.
+    assert len(runner.operations) == 1
+
+
+async def test_enhance_orders_reasons_by_precedence(engine, site_id):
+    crawl = needy_crawl()
+    crawl.truncated_pages = [DOCS]
+    classified = classify(crawl)
+    runner = StubRunner(
+        [
+            success(
+                {DOCS: "Install and configure the package for a first project today."},
+                invalid=frozenset({GUIDE}),
+            ),
+            synth_success(crawl, classified),
+        ]
+    )
+    result = await _enhance(engine, runner, site_id, crawl=crawl)
+    assert result.reasons == ("llm_failed", "truncated_content")
+    assert result.candidate is not None
+    assert result.candidate.degraded_reason == "llm_failed"
+
+
+async def test_enhance_raises_render_invalid_for_a_bad_structure(engine, site_id):
+    crawl = needy_crawl()
+    classified = classify(crawl)
+    keep, optional = _survivors(crawl, classified)
+    assert len(keep) >= 2
+    half = len(keep) // 2
+    sections = [
+        SynthesisSection(name="Docs", optional=False, urls=keep[:half]),
+        SynthesisSection(name="Docs", optional=False, urls=keep[half:]),
+    ]
+    if optional:
+        sections.append(SynthesisSection(name="Optional", optional=True, urls=optional))
+    duplicate_names = ModelSuccess(
+        SynthesisResponse(site_name="Example", summary="Duplicate section names.", sections=sections),
+        uuid4(),
+        1,
+    )
+    runner = StubRunner(
+        [
+            success(
+                {
+                    DOCS: "Install and configure the package for a first project today.",
+                    GUIDE: "Follow the guide from install to a first working project here.",
+                }
+            ),
+            duplicate_names,
+        ]
+    )
+    with pytest.raises(RenderInvalid):
+        await _enhance(engine, runner, site_id, crawl=crawl)
+
+
+# --- detail builder ---
+
+
+def _pass(**overrides) -> DescriptionPass:
+    base = dict(
+        descriptions={},
+        sources={},
+        needed_urls=frozenset(),
+        cache_hits=0,
+        generated_count=0,
+        fallback_urls=frozenset(),
+        reasons=(),
+        halted=False,
+    )
+    base.update(overrides)
+    return DescriptionPass(**base)
+
+
+def test_detail_builder_attempted_but_failed_synthesis():
+    detail = build_enhancement_detail(
+        settings=settings(),
+        reasons=("llm_failed",),
+        describe=_pass(
+            needed_urls=frozenset({DOCS, GUIDE}),
+            cache_hits=1,
+            generated_count=1,
+            fallback_urls=frozenset({GUIDE}),
+        ),
+        describe_attempted=True,
+        synthesize_attempted=True,
+        synthesize_succeeded=False,
+    )
+    assert detail == {
+        "reasons": ["llm_failed"],
+        "provider": "openrouter",
+        "describe": {
+            "model": MODEL,
+            "attempted": True,
+            "needed": 2,
+            "cache_hits": 1,
+            "generated": 1,
+            "fallback": 1,
+        },
+        "synthesize": {"model": "synth-m", "attempted": True, "succeeded": False},
+    }
+
+
+def test_detail_builder_canonicalizes_raw_reasons():
+    # The builder is exported so integrations reuse it. Handed reasons in
+    # encounter order with repeats, it stores them in publication precedence
+    # with no duplicates, so a caller cannot drift from the contract.
+    detail = build_enhancement_detail(
+        settings=settings(),
+        reasons=("llm_failed", "partial_crawl", "llm_failed", "budget_hit"),
+        describe=_pass(),
+        describe_attempted=True,
+        synthesize_attempted=True,
+        synthesize_succeeded=True,
+    )
+    assert detail["reasons"] == ["partial_crawl", "budget_hit", "llm_failed"]
+
+
+def test_detail_builder_not_attempted_matches_partial_crawl_shape():
+    detail = build_enhancement_detail(
+        settings=settings(),
+        reasons=("partial_crawl",),
+        describe=_pass(),
+        describe_attempted=False,
+        synthesize_attempted=False,
+        synthesize_succeeded=False,
+    )
+    assert detail == {
+        "reasons": ["partial_crawl"],
+        "provider": None,
+        "describe": {
+            "model": None,
+            "attempted": False,
+            "needed": 0,
+            "cache_hits": 0,
+            "generated": 0,
+            "fallback": 0,
+        },
+        "synthesize": {"model": None, "attempted": False, "succeeded": False},
+    }
