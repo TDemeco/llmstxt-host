@@ -402,12 +402,15 @@ than failing silently, and a domain that does not resolve is refused at submit
 time before any run starts.
 
 Counting outcomes across the roughly forty sites tried: thirty two produced a
-published file. Eight of those cleared the strictest bar, an accurate summary
-plus at least one promoted section whose entries a reader would actually want to
-open. Most of the rest were valid files whose entries all landed in the Optional
-section with less structure, and a handful of the hostile cases were refused
-with an explanation, as intended. These counts come from a single pass over a
-hand picked corpus, so they describe that corpus and not the web.
+published file and the rest were refused with an explanation, as intended for
+the hostile cases among them. Eight of the thirty two cleared the strictest
+bar, an accurate summary plus at least one promoted section whose entries a
+reader would actually want to open. Most of the rest were valid files whose
+entries all landed in the Optional section with less structure, and one site's
+file missed its real content entirely (a crawl of Wikipedia surfaced its
+internal project pages rather than articles).
+These counts come from a single pass over a hand picked corpus, so they
+describe that corpus and not the web.
 
 ### Known limitations
 
@@ -417,8 +420,10 @@ so each is described by its mechanism:
 - Sites that render their content in the browser: the crawler reads the server
   HTML only, so their files are built from what the server sends, often little
   more than titles and links. When most of a version's pages carried little
-  extractable text relative to their size, the site page shows a thin content
-  notice so a sparse file is not mistaken for a complete one. Headless rendering
+  extractable text relative to their size, the site page notes it, so the
+  reader knows how much text the crawl actually saw. The ratio is about page
+  weight, not completeness: a file can be genuinely useful and still carry the
+  note when the site wraps its text in heavy markup. Headless rendering
   is the known fix and is deliberately left out.
 - Sites behind bot protection or a WAF: when the protection answers with an
   error status, the crawl is reported as failed or refused rather than bypassed.
