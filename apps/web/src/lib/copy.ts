@@ -167,7 +167,7 @@ export const filePanelCopy = {
 };
 
 export function generatedAtText(createdAt: string): string {
-  return `Generated ${formatUtc(createdAt)} UTC`;
+  return `Generated ${formatUtc(createdAt)} UTC.`;
 }
 
 export function nextCheckText(nextCheckAt: string): string {

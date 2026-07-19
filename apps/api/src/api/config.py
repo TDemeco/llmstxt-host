@@ -14,6 +14,13 @@ class Settings(BaseSettings):
     page_cap: int = Field(default=100, gt=0)
     progress_stale_after_s: int = Field(default=600, gt=0)
 
+    # When set, both the submit probe and the crawl read their bytes from a
+    # recorded corpus in this directory instead of the live network. Empty by
+    # default, so dev and prod always fetch the real internet. A walkthrough
+    # stack points it at a small fixture so the demo plays out the same way
+    # every time.
+    fetcher_replay_dir: str = ""
+
     # Model enhancement. Every secret and rate defaults to empty or zero, so a
     # stack with no configuration runs the deterministic pipeline and never
     # contacts a provider. The live deployment fills these in after the model

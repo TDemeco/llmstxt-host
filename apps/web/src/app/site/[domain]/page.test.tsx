@@ -73,6 +73,31 @@ describe("SitePage", () => {
       "href",
       "/api/sites/example.com/llms.txt",
     );
+    // The raw text is served as text/plain, so it must be read as text or
+    // openapi-fetch would try to JSON.parse the Markdown.
+    expect(getMock).toHaveBeenCalledWith("/api/sites/{host}/llms.txt", {
+      params: { path: { host: "example.com" } },
+      parseAs: "text",
+    });
+  });
+
+  it("falls back to the raw link when the file text comes back empty", async () => {
+    getMock.mockImplementation((path: string) => {
+      if (path === "/api/sites/{host}") {
+        return Promise.resolve({ data: siteInfo(), response: { status: 200 } });
+      }
+      return Promise.resolve({ data: null, response: { status: 502 } });
+    });
+
+    const { container } = render(await SitePage(pageProps("example.com")));
+
+    expect(screen.getByText(siteCopy.readyBody)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: siteCopy.readyLinkLabel })).toHaveAttribute(
+      "href",
+      "/api/sites/example.com/llms.txt",
+    );
+    // No empty panel: without file text there is nothing to copy or download.
+    expect(container.querySelector("pre")).toBeNull();
   });
 
   it("turns a 404 into a funnel with a prefilled submit form", async () => {
@@ -82,5 +107,13 @@ describe("SitePage", () => {
 
     expect(screen.getByText(siteCopy.notFoundHeading)).toBeInTheDocument();
     expect(screen.getByRole("textbox")).toHaveValue("missing.example");
+  });
+
+  it("brackets an IPv6 host when prefilling the funnel form", async () => {
+    getMock.mockResolvedValue({ data: null, response: { status: 404 } });
+
+    render(await SitePage(pageProps("2001:db8::1")));
+
+    expect(screen.getByRole("textbox")).toHaveValue("[2001:db8::1]");
   });
 });

@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -81,6 +81,48 @@ describe("FilePanel", () => {
     expect(await screen.findByText(filePanelCopy.copyConfirmation)).toBeInTheDocument();
   });
 
+  it("clears the confirmation after a short delay", async () => {
+    vi.useFakeTimers();
+    try {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+
+      render(<FilePanel site={siteInfo()} fileText={fileText} />);
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: filePanelCopy.copyButton }));
+      });
+      expect(screen.getByText(filePanelCopy.copyConfirmation)).toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(2000);
+      });
+      expect(screen.queryByText(filePanelCopy.copyConfirmation)).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops a stale confirmation when a later copy fails", async () => {
+    const user = userEvent.setup();
+    const writeText = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("denied"));
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+
+    render(<FilePanel site={siteInfo()} fileText={fileText} />);
+
+    const button = screen.getByRole("button", { name: filePanelCopy.copyButton });
+    await user.click(button);
+    expect(await screen.findByText(filePanelCopy.copyConfirmation)).toBeInTheDocument();
+
+    await user.click(button);
+    await waitFor(() =>
+      expect(screen.queryByText(filePanelCopy.copyConfirmation)).not.toBeInTheDocument(),
+    );
+  });
+
   it("offers a keyboard operable download of the rendered text", () => {
     render(<FilePanel site={siteInfo()} fileText={fileText} />);
     const download = screen.getByRole("link", { name: filePanelCopy.downloadButton });
@@ -122,6 +164,61 @@ describe("FilePanel", () => {
       <FilePanel site={siteInfo({ enhancement: { state: "none" } as SiteInfo["enhancement"] })} fileText={fileText} />,
     );
     expect(screen.getByText(enhancementCopy.none)).toBeInTheDocument();
+  });
+
+  it("shows only the enhancement banner when a total model failure also degraded the version", () => {
+    render(
+      <FilePanel
+        site={siteInfo({
+          current_version: versionInfo({ degraded_reason: "llm_failed" }),
+          enhancement: { state: "none" } as SiteInfo["enhancement"],
+        })}
+        fileText={fileText}
+      />,
+    );
+    expect(screen.getByText(enhancementCopy.none)).toBeInTheDocument();
+    expect(screen.queryByText(degradedCopy.llm_failed)).not.toBeInTheDocument();
+  });
+
+  it("shows only the partial enhancement banner when the run also reported llm_failed", () => {
+    render(
+      <FilePanel
+        site={siteInfo({
+          current_version: versionInfo({ degraded_reason: "llm_failed" }),
+          enhancement: { state: "partial" } as SiteInfo["enhancement"],
+        })}
+        fileText={fileText}
+      />,
+    );
+    expect(screen.getByText(enhancementCopy.partial)).toBeInTheDocument();
+    expect(screen.queryByText(degradedCopy.llm_failed)).not.toBeInTheDocument();
+  });
+
+  it("keeps both banners when a non enhancement degrade lands with an enhancement note", () => {
+    render(
+      <FilePanel
+        site={siteInfo({
+          current_version: versionInfo({ degraded_reason: "truncated_content" }),
+          enhancement: { state: "none" } as SiteInfo["enhancement"],
+        })}
+        fileText={fileText}
+      />,
+    );
+    expect(screen.getByText(degradedCopy.truncated_content)).toBeInTheDocument();
+    expect(screen.getByText(enhancementCopy.none)).toBeInTheDocument();
+  });
+
+  it("still banners llm_failed on its own when no enhancement block is present", () => {
+    render(
+      <FilePanel
+        site={siteInfo({
+          current_version: versionInfo({ degraded_reason: "llm_failed" }),
+          enhancement: null,
+        })}
+        fileText={fileText}
+      />,
+    );
+    expect(screen.getByText(degradedCopy.llm_failed)).toBeInTheDocument();
   });
 
   it("shows no enhancement banner for a full or absent enhancement", () => {

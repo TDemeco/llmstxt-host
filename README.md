@@ -400,6 +400,29 @@ That reads `apps/api/openapi.json` and rewrites `src/lib/api/schema.d.ts`. Run
 schema and the generated types together so the checked-in client matches the
 API.
 
+## End to end check
+
+One Playwright test drives a real browser through the whole generate flow:
+submit a URL, watch the crawl step advance, then read the finished file. It runs
+against an overlay stack that replays a small recorded crawl of a fictional site
+from disk, so the run is deterministic and never touches the network. The
+overlay mounts the recording into the api and worker and sets `FETCHER_REPLAY_DIR`
+on both, which switches the submit probe and the crawl over to reading their
+bytes from the recording. The switch is off by default, so dev and prod always
+fetch the live internet.
+
+Boot the overlay stack, install the browser once, and run the test:
+
+    docker compose -f docker/compose.yml -f docker/compose.e2e.yml up -d --build --wait
+    cd apps/web
+    pnpm install
+    pnpm exec playwright install --with-deps chromium
+    pnpm e2e
+
+It drives http://localhost:3000 by default; point it elsewhere with the
+`E2E_BASE_URL` environment variable. Tear the stack down with
+`docker compose -f docker/compose.yml -f docker/compose.e2e.yml down -v`.
+
 ## Tests
 
 The API suite runs from the repo root:
@@ -408,5 +431,6 @@ The API suite runs from the repo root:
 
 On pushes to main and on every pull request, GitHub Actions runs the suite against a
 Postgres service and adds a type check, a lint pass, an OpenAPI drift check, a
-web build, and a smoke test that boots the full stack and probes the health
-endpoint through the web proxy.
+web build, and a smoke test that boots the full stack, probes the health
+endpoint through the web proxy, and drives the browser end to end flow described
+above against the replay overlay.

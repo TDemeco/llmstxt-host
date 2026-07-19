@@ -1,7 +1,9 @@
 import { FilePanel } from "@/components/FilePanel";
+import { RawFileFallback } from "@/components/RawFileFallback";
 import { SubmitForm } from "@/components/SubmitForm";
 import { serverApi } from "@/lib/api/server";
 import { siteCopy, trackedNoticeText } from "@/lib/copy";
+import { bracketHost } from "@/lib/submit";
 
 import { SiteLive } from "./SiteLive";
 
@@ -32,7 +34,7 @@ export default async function SitePage({ params, searchParams }: SitePageProps) 
         <div className="flex w-full max-w-xl flex-col items-center gap-6 text-center">
           <h1 className="text-2xl font-semibold sm:text-3xl">{siteCopy.notFoundHeading}</h1>
           <p className="text-neutral-600 dark:text-neutral-400">{siteCopy.notFoundBody}</p>
-          <SubmitForm initialUrl={host} />
+          <SubmitForm initialUrl={bracketHost(host)} />
         </div>
       </main>
     );
@@ -49,7 +51,15 @@ export default async function SitePage({ params, searchParams }: SitePageProps) 
       params: { path: { host } },
       parseAs: "text",
     });
-    body = <FilePanel site={data} fileText={fileText ?? ""} />;
+    body =
+      typeof fileText === "string" ? (
+        <FilePanel site={data} fileText={fileText} />
+      ) : (
+        // The metadata says a file exists but the text fetch came back empty, so
+        // show the same minimal ready view the client falls back on rather than
+        // a panel with nothing to copy or download.
+        <RawFileFallback host={host} body={siteCopy.readyBody} />
+      );
   }
 
   return (

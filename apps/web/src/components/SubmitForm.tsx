@@ -8,7 +8,7 @@ import { api } from "@/lib/api/client";
 import { submitErrorText, submitFormCopy } from "@/lib/copy";
 import { normalizeUrl, routeForSubmit } from "@/lib/submit";
 
-export function SubmitForm({ initialUrl = "" }: { initialUrl?: string } = {}) {
+export function SubmitForm({ initialUrl = "" }: { initialUrl?: string }) {
   const router = useRouter();
   const errorId = useId();
   const [url, setUrl] = useState(initialUrl);

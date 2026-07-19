@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import type { components } from "@/lib/api/schema";
 import {
@@ -30,23 +30,41 @@ function downloadHref(fileText: string): string {
 export function FilePanel({ site, fileText }: { site: SiteInfo; fileText: string }) {
   const [copied, setCopied] = useState(false);
 
+  // Let the confirmation fade on its own so a stale "Copied" never lingers, and
+  // drop the timer if the panel unmounts first.
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 2000);
+    return () => clearTimeout(timer);
+  }, [copied]);
+
   async function copy() {
     try {
       await navigator.clipboard.writeText(fileText);
       setCopied(true);
     } catch {
-      // The clipboard can be denied by the browser. The file stays on screen to
-      // select by hand, so there is nothing to recover here.
+      // The clipboard can be denied by the browser. Clear any earlier
+      // confirmation so it cannot sit over a failure, and leave the file on
+      // screen to select by hand.
+      setCopied(false);
     }
   }
 
   const version = site.current_version;
   const enhancement = readEnhancement(site);
   const enhancementNote = enhancement ? enhancementCopy[enhancement.state] : "";
-  const warnings = [
-    version?.degraded_reason ? degradedText(version.degraded_reason) : null,
-    enhancementNote || null,
-  ].filter((note): note is string => Boolean(note));
+  const degradedReason = version?.degraded_reason ?? null;
+  // When an enhancement banner is showing, it already states the enhancement
+  // outcome with an accurate count, so the llm_failed banner would only repeat
+  // that fact with a wrong count. Drop it in that case. Every other degraded
+  // reason carries something the enhancement copy does not, so it stays.
+  const degradedNote =
+    degradedReason && !(enhancementNote && degradedReason === "llm_failed")
+      ? degradedText(degradedReason)
+      : null;
+  const warnings = [degradedNote, enhancementNote || null].filter(
+    (note): note is string => Boolean(note),
+  );
 
   return (
     <div className="flex w-full max-w-xl flex-col gap-4">

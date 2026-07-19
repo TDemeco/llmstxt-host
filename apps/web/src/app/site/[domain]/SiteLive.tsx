@@ -5,9 +5,11 @@ import { useEffect, useState } from "react";
 import { FilePanel } from "@/components/FilePanel";
 import { OutcomeNotice } from "@/components/OutcomeNotice";
 import { ProgressStepper } from "@/components/ProgressStepper";
+import { RawFileFallback } from "@/components/RawFileFallback";
 import { api } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
 import { siteCopy, submitErrorText } from "@/lib/copy";
+import { bracketHost } from "@/lib/submit";
 import { useSiteProgress, type SiteProgress } from "@/lib/useSiteProgress";
 
 type SiteInfo = components["schemas"]["SiteInfo"];
@@ -52,19 +54,7 @@ function ReadyFile({ host }: { host: string }) {
     return <FilePanel site={loaded.site} fileText={loaded.fileText} />;
   }
 
-  return (
-    <div className="flex w-full max-w-xl flex-col gap-3">
-      <p className="text-neutral-600 dark:text-neutral-400">
-        {failed ? siteCopy.readyBody : siteCopy.preparingFile}
-      </p>
-      <a
-        href={`/api/sites/${encodeURIComponent(host)}/llms.txt`}
-        className="text-sm font-medium underline underline-offset-4 hover:no-underline"
-      >
-        {siteCopy.readyLinkLabel}
-      </a>
-    </div>
-  );
+  return <RawFileFallback host={host} body={failed ? siteCopy.readyBody : siteCopy.preparingFile} />;
 }
 
 type SiteLiveProps = {
@@ -116,12 +106,11 @@ type LiveViewProps = {
 };
 
 // The address to resubmit on retry. The stored root URL is the exact thing the
-// site was first submitted with, so prefer it. Falling back to the bare host
-// covers a remounted retry with no snapshot: an IPv6 host is stored without
-// brackets, so wrap it back in the brackets a URL needs.
+// site was first submitted with, so prefer it. Falling back to the bracketed
+// host covers a remounted retry with no snapshot.
 function retrySubmitUrl(initialSite: SiteInfo | null, host: string): string {
   if (initialSite?.root_url) return initialSite.root_url;
-  return host.includes(":") ? `[${host}]` : host;
+  return bracketHost(host);
 }
 
 function LiveView({ host, initialSite, onRetried }: LiveViewProps) {

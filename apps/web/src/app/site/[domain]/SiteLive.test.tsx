@@ -184,5 +184,11 @@ describe("SiteLive", () => {
       "href",
       "/api/sites/example.com/llms.txt",
     );
+    // The raw text is served as text/plain, so it must be read as text or
+    // openapi-fetch would try to JSON.parse the Markdown.
+    expect(getMock).toHaveBeenCalledWith("/api/sites/{host}/llms.txt", {
+      params: { path: { host: "example.com" } },
+      parseAs: "text",
+    });
   });
 });
