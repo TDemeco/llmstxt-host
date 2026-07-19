@@ -170,8 +170,9 @@ export function degradedText(reason: string): string {
 // progress, a run that failed, a finished file, or a site we do not track yet.
 // The words live here with the rest of the product copy.
 export const siteCopy = {
-  notFoundHeading: "We are not tracking that site yet",
-  notFoundBody: "Enter its address below to generate one now.",
+  prompt: "~/web $",
+  notFoundHeading: "We do not track that site yet.",
+  notFoundBody: "Enter its address below and we will crawl it and generate an llms.txt now.",
   readyBody: "The generated file lives at its stable address.",
   readyLinkLabel: "Open the raw llms.txt",
   preparingFile: "Preparing the file.",
@@ -225,9 +226,9 @@ export const failureCard: Record<string, FailureCardCopy> = {
 // a recheck that could not complete, and the throttle reply the API sends when
 // checks come too fast.
 export const checkNowCopy = {
-  button: "Check now",
-  checking: "Checking for updates.",
-  upToDate: "Up to date.",
+  button: "check now",
+  checking: "checking for updates…",
+  upToDate: "✓ up to date",
   // Shown when a recheck ends in failure but the API gave no specific reason.
   // The last good file is still on the page, so this points back to it.
   recheckFailed: "We could not finish the recheck this time. The file above is the last version we generated.",
@@ -254,7 +255,7 @@ function formatUtc(iso: string): string {
 
 // The banner shown when someone resubmits a site we already track.
 export function trackedNoticeText(nextCheckAt: string): string {
-  return `We already track this site. The next check is scheduled for ${formatUtc(nextCheckAt)} UTC.`;
+  return `This site is already tracked. The next check is scheduled for ${formatUtc(nextCheckAt)} UTC.`;
 }
 
 // The words on the finished file panel. Grouped here so the component stays copy
@@ -401,12 +402,13 @@ export const thinContentCopy = {
 // The curated page list for one version. Kept copy free like the rest of the
 // product surface so the component only arranges what these strings say.
 export const curatedCopy = {
+  tree: "$ tree --sections",
   empty: "This version lists no pages.",
   error: "Could not load the page list.",
   retry: "Try again",
   // Some pages are marked optional by the generator. The label flags them in
   // place rather than moving them into a section of their own.
-  optional: "Optional",
+  optional: "optional",
 };
 
 type ChangeCounts = components["schemas"]["ChangeCounts"];
@@ -419,11 +421,12 @@ function pageWord(count: number): string {
 // readable sentence, tolerating the nulls the API sends (version 1 has no byte
 // delta, and a version with no publishing check has no counts at all).
 export const timelineCopy = {
-  heading: "Version history",
+  gitLog: "$ git log --versions",
   error: "Could not load the version history.",
   retry: "Try again",
-  current: "Current",
-  degraded: "Generated with limitations",
+  current: "● current",
+  view: "view →",
+  degraded: "△ generated with limitations",
   changeLine(change: ChangeCounts | null): string | null {
     if (change === null) return null;
     const parts: string[] = [];

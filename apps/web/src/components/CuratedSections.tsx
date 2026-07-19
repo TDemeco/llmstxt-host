@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { api } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
 import { curatedCopy } from "@/lib/copy";
+import { btnSecondary, Command } from "@/lib/ui";
 
 type VersionDetail = components["schemas"]["VersionDetail"];
 
@@ -52,12 +53,12 @@ export function CuratedSections({ host, number }: { host: string; number: number
 
   if (state.status === "error") {
     return (
-      <div className="flex w-full max-w-xl flex-col gap-3">
-        <p className="text-sm text-neutral-600 dark:text-neutral-400">{curatedCopy.error}</p>
+      <div className="flex w-full flex-col gap-3">
+        <p className="text-[13px] text-mute">{curatedCopy.error}</p>
         <button
           type="button"
           onClick={() => setReload((n) => n + 1)}
-          className="self-start rounded-lg border border-neutral-300 px-4 py-2 text-sm font-medium text-neutral-800 transition-colors hover:bg-neutral-100 focus:outline-none focus:ring-2 focus:ring-neutral-400 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
+          className={`${btnSecondary} self-start`}
         >
           {curatedCopy.retry}
         </button>
@@ -69,41 +70,47 @@ export function CuratedSections({ host, number }: { host: string; number: number
   const hasEntries = detail.sections.some((section) => section.entries.length > 0);
 
   return (
-    <section className="flex w-full max-w-xl flex-col gap-4">
+    <section className="flex w-full flex-col gap-4">
       <header className="flex flex-col gap-1">
-        <h2 className="text-xl font-semibold break-words">{detail.site_name}</h2>
-        {detail.summary ? (
-          <p className="text-sm text-neutral-600 dark:text-neutral-400">{detail.summary}</p>
-        ) : null}
+        <h2 className="text-[18px] font-bold break-words text-hi">{detail.site_name}</h2>
+        {detail.summary ? <p className="text-[14px] leading-relaxed text-mute">{detail.summary}</p> : null}
       </header>
 
+      <Command>{curatedCopy.tree}</Command>
+
       {!hasEntries ? (
-        <p className="text-sm text-neutral-500 dark:text-neutral-400">{curatedCopy.empty}</p>
+        <p className="text-[13px] text-mute">{curatedCopy.empty}</p>
       ) : (
-        <div className="flex flex-col gap-6">
+        <div className="grid [grid-template-columns:repeat(auto-fit,minmax(260px,1fr))] gap-px overflow-hidden rounded-md border border-border bg-border">
           {detail.sections.map((section, sectionIndex) => (
-            <div key={`${section.name}-${sectionIndex}`} className="flex flex-col gap-2">
-              <h3 className="text-sm font-medium uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
-                {section.name}
-              </h3>
-              <ul aria-label={section.name} className="flex flex-col gap-2">
+            <div key={`${section.name}-${sectionIndex}`} className="bg-bg px-[30px] py-[26px]">
+              <div className="mb-3.5 flex items-baseline gap-1.5">
+                <h3 className="text-[12px] uppercase tracking-[0.06em] text-accent">{section.name}</h3>
+                <span aria-hidden="true" className="text-[12px] text-accent">
+                  · {section.entries.length}
+                </span>
+              </div>
+              <ul aria-label={section.name} className="flex flex-col gap-2.5 text-[13px] leading-relaxed">
                 {section.entries.map((entry, entryIndex) => (
-                  <li key={`${entry.url}-${entryIndex}`} className="text-sm leading-relaxed">
+                  <li key={`${entry.url}-${entryIndex}`}>
                     <a
                       href={entry.url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="font-medium underline underline-offset-4 hover:no-underline"
+                      className="text-fg hover:text-accent"
                     >
                       {entry.name}
                     </a>
+                    {entry.note ? (
+                      <>
+                        <span aria-hidden="true" className="text-faint"> · </span>
+                        <span className="text-faint">{entry.note}</span>
+                      </>
+                    ) : null}
                     {entry.optional ? (
-                      <span className="ml-2 rounded bg-neutral-100 px-1.5 py-0.5 text-xs font-medium text-neutral-500 dark:bg-neutral-800 dark:text-neutral-400">
+                      <span className="ml-2 rounded-[3px] border border-border-soft px-1.5 py-px text-[10px] text-dim">
                         {curatedCopy.optional}
                       </span>
-                    ) : null}
-                    {entry.note ? (
-                      <span className="text-neutral-600 dark:text-neutral-400"> {entry.note}</span>
                     ) : null}
                   </li>
                 ))}
@@ -120,10 +127,10 @@ export function CuratedSections({ host, number }: { host: string; number: number
 // when the real list arrives.
 function CuratedSkeleton() {
   return (
-    <div className="flex w-full max-w-xl flex-col gap-3" aria-hidden="true">
-      <div className="h-6 w-40 animate-pulse rounded bg-neutral-200 dark:bg-neutral-800" />
-      <div className="h-4 w-full animate-pulse rounded bg-neutral-200 dark:bg-neutral-800" />
-      <div className="h-4 w-3/4 animate-pulse rounded bg-neutral-200 dark:bg-neutral-800" />
+    <div className="flex w-full flex-col gap-3" aria-hidden="true">
+      <div className="h-6 w-40 animate-pulse rounded bg-raised" />
+      <div className="h-4 w-full animate-pulse rounded bg-raised" />
+      <div className="h-4 w-3/4 animate-pulse rounded bg-raised" />
     </div>
   );
 }

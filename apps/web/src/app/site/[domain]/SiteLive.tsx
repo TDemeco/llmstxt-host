@@ -24,7 +24,7 @@ import {
   successCtaLabel,
 } from "@/lib/copy";
 import { bracketHost } from "@/lib/submit";
-import { btnPrimary } from "@/lib/ui";
+import { btnPrimary, btnSecondary } from "@/lib/ui";
 import { useSiteProgress, type SiteProgress } from "@/lib/useSiteProgress";
 
 type SiteInfo = components["schemas"]["SiteInfo"];
@@ -174,9 +174,9 @@ function CheckWatch({
     <div
       role="status"
       aria-live="polite"
-      className="flex items-center gap-2 text-sm text-neutral-600 dark:text-neutral-400"
+      className="flex items-center gap-2 text-[13px] text-mute"
     >
-      <span aria-hidden="true" className="h-3 w-3 animate-pulse rounded-full bg-neutral-400" />
+      <span aria-hidden="true" className="h-2.5 w-2.5 animate-pulse rounded-full bg-accent" />
       {checkNowCopy.checking}
     </div>
   );
@@ -249,23 +249,23 @@ function CheckNow({
   const busy = phase === "submitting" || phase === "checking";
 
   return (
-    <div className="flex w-full max-w-xl flex-col gap-3">
+    <div className="flex w-full flex-col gap-3">
       <button
         type="button"
         onClick={start}
         disabled={busy}
-        className="self-start rounded-lg bg-neutral-900 px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-neutral-700 focus:outline-none focus:ring-2 focus:ring-neutral-400 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
+        className={`${btnSecondary} self-start disabled:cursor-not-allowed disabled:opacity-60`}
       >
         {checkNowCopy.button}
       </button>
       {phase === "checking" ? <CheckWatch key={run} host={host} onDone={settle} /> : null}
       {phase === "done" && update.state !== "pending" ? (
-        <p role="status" aria-live="polite" className="text-sm text-neutral-600 dark:text-neutral-400">
+        <p role="status" aria-live="polite" className="text-[13px] text-accent">
           {checkNowCopy.upToDate}
         </p>
       ) : null}
       {notice ? (
-        <p role="status" aria-live="polite" className="text-sm text-neutral-600 dark:text-neutral-400">
+        <p role="status" aria-live="polite" className="text-[13px] text-mute">
           {notice}
         </p>
       ) : null}

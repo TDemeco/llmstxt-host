@@ -2,6 +2,7 @@ import { SubmitForm } from "@/components/SubmitForm";
 import { serverApi } from "@/lib/api/server";
 import { siteCopy, trackedNoticeText } from "@/lib/copy";
 import { bracketHost } from "@/lib/submit";
+import { Command } from "@/lib/ui";
 
 import { ReadyFileView, SiteLive } from "./SiteLive";
 
@@ -28,13 +29,16 @@ export default async function SitePage({ params, searchParams }: SitePageProps) 
       throw new Error(`Failed to load site ${host}: ${response.status}`);
     }
     return (
-      <main className="flex min-h-screen flex-col items-center justify-center px-6 py-16">
-        <div className="flex w-full max-w-xl flex-col items-center gap-6 text-center">
-          <h1 className="text-2xl font-semibold sm:text-3xl">{siteCopy.notFoundHeading}</h1>
-          <p className="text-neutral-600 dark:text-neutral-400">{siteCopy.notFoundBody}</p>
-          <SubmitForm initialUrl={bracketHost(host)} />
-        </div>
-      </main>
+      <div className="mx-auto max-w-[860px] px-[clamp(20px,5vw,40px)] pt-[clamp(44px,8vw,72px)] pb-20">
+        <Command className="mb-5">{siteCopy.prompt}</Command>
+        <h1 className="mb-5 text-[clamp(22px,5vw,30px)] font-bold leading-[1.15] tracking-[-0.02em] text-hi">
+          {siteCopy.notFoundHeading}
+        </h1>
+        <p className="mb-8 max-w-[620px] text-[15px] leading-[1.7] text-mute">
+          {siteCopy.notFoundBody}
+        </p>
+        <SubmitForm initialUrl={bracketHost(host)} />
+      </div>
     );
   }
 
@@ -68,18 +72,16 @@ export default async function SitePage({ params, searchParams }: SitePageProps) 
   }
 
   return (
-    <main className="flex min-h-screen flex-col items-center px-6 py-16">
-      <div className="flex w-full max-w-xl flex-col gap-6">
-        {tracked ? (
-          <div
-            role="status"
-            className="rounded-lg border border-neutral-200 bg-neutral-50 px-4 py-3 text-sm text-neutral-700 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-300"
-          >
-            {trackedNoticeText(data.next_check_at)}
-          </div>
-        ) : null}
-        {body}
-      </div>
-    </main>
+    <div className="mx-auto flex max-w-[860px] flex-col gap-6 px-[clamp(20px,5vw,40px)] pt-[clamp(44px,8vw,72px)] pb-20">
+      {tracked ? (
+        <div
+          role="status"
+          className="rounded-md border border-border bg-raised px-4 py-3 text-[13px] text-mute"
+        >
+          {trackedNoticeText(data.next_check_at)}
+        </div>
+      ) : null}
+      {body}
+    </div>
   );
 }

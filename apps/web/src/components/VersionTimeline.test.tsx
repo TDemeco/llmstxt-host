@@ -88,9 +88,9 @@ describe("VersionTimeline", () => {
     render(<VersionTimeline host="example.com" />);
 
     const rows = await screen.findAllByRole("listitem");
-    expect(within(rows[0]).getByText("Version 3")).toBeInTheDocument();
-    expect(within(rows[1]).getByText("Version 2")).toBeInTheDocument();
-    expect(within(rows[2]).getByText("Version 1")).toBeInTheDocument();
+    expect(within(rows[0]).getByText("v3")).toBeInTheDocument();
+    expect(within(rows[1]).getByText("v2")).toBeInTheDocument();
+    expect(within(rows[2]).getByText("v1")).toBeInTheDocument();
 
     // The current row is marked and not a link.
     expect(within(rows[0]).getByText(timelineCopy.current)).toBeInTheDocument();
@@ -146,7 +146,7 @@ describe("VersionTimeline", () => {
 
     expect(await screen.findByText(timelineCopy.error)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: timelineCopy.retry }));
-    expect(await screen.findByText("Version 1")).toBeInTheDocument();
+    expect(await screen.findByText("v1")).toBeInTheDocument();
   });
 
   it("shows the error copy when the fetch rejects", async () => {
