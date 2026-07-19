@@ -98,6 +98,46 @@ async def add_check(engine, site_id, *, outcome="failed", reason="internal"):
             )
 
 
+def _min_manifest() -> dict:
+    return {"site_name": "s", "summary": "", "sections": []}
+
+
+async def seed_version(engine, host, *, number, text, trigger="scheduled",
+                       degraded_reason=None, manifest=None) -> int:
+    # Insert one version for an existing site, keyed by host so the tests read
+    # the way the endpoints do, and return its id so a publishing check can point
+    # at it. Stores a full manifest, since the detail endpoint reads site_name
+    # and summary out of it (the existing add_version stores {} and would raise).
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        async with session.begin():
+            site_id = (
+                await session.execute(select(Site.id).where(Site.host == host))
+            ).scalar_one()
+            version = Version(
+                site_id=site_id, number=number, rendered_text=text,
+                render_manifest=manifest if manifest is not None else _min_manifest(),
+                trigger=trigger, generator_version="g1", degraded_reason=degraded_reason,
+            )
+            session.add(version)
+            await session.flush()
+            return version.id
+
+
+async def add_publishing_check(engine, host, version_id, *, detail) -> None:
+    # The one check that published a version carries its id. The timeline joins
+    # on this, so its detail is where the change counts live.
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        async with session.begin():
+            site_id = (
+                await session.execute(select(Site.id).where(Site.host == host))
+            ).scalar_one()
+            session.add(Check(
+                site_id=site_id, started_at=utcnow(), finished_at=utcnow(),
+                trigger="scheduled", outcome="changed", reason=None,
+                detail=detail, version_id=version_id,
+            ))
+
+
 async def add_enhanced_version(
     engine, site_id, *, number=1, state="full", reasons=None, degraded=None,
     pipeline_version="pipe-1",
@@ -559,6 +599,77 @@ async def test_llms_txt_404_before_first_version(engine):
     assert response.json()["reason"] == "not_found"
 
 
+# --- GET llms.txt: caching, ETag, and provenance ----------------------------
+
+async def test_current_file_carries_cache_etag_and_provenance(engine):
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=3, text="# Example\n")
+    async with api_client(engine) as client:
+        res = await client.get("/api/sites/example.com/llms.txt")
+    assert res.status_code == 200
+    assert res.text == "# Example\n"
+    assert res.headers["cache-control"] == "public, max-age=3600"
+    assert res.headers["etag"] == '"3"'
+    assert res.headers["llms-txt-provenance"] == (
+        'unofficial; generator="llmstxt.host"; removal="https://llmstxt.host/removal"'
+    )
+
+
+async def test_current_file_conditional_get_returns_304_with_headers(engine):
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=3, text="# Example\n")
+    async with api_client(engine) as client:
+        res = await client.get(
+            "/api/sites/example.com/llms.txt", headers={"If-None-Match": '"3"'}
+        )
+    assert res.status_code == 304
+    assert res.text == ""
+    assert res.headers["etag"] == '"3"'
+    assert res.headers["cache-control"] == "public, max-age=3600"
+    assert res.headers["llms-txt-provenance"].startswith("unofficial;")
+
+
+async def test_current_file_stale_etag_returns_the_body(engine):
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=3, text="# Example\n")
+    async with api_client(engine) as client:
+        res = await client.get(
+            "/api/sites/example.com/llms.txt", headers={"If-None-Match": '"2"'}
+        )
+    assert res.status_code == 200
+    assert res.text == "# Example\n"
+
+
+async def test_current_file_conditional_get_variant_validators(engine):
+    # Proxying caches send more than a single strong tag: a wildcard, the weak
+    # form, and a list of several tags joined by commas all have to hit the
+    # 304 path.
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=3, text="# Example\n")
+    for header in ('*', 'W/"3"', '"1", "3"'):
+        async with api_client(engine) as client:
+            res = await client.get(
+                "/api/sites/example.com/llms.txt", headers={"If-None-Match": header}
+            )
+        assert res.status_code == 304, header
+
+
+async def test_current_file_declares_text_plain_utf8(engine):
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=3, text="# Example\n")
+    async with api_client(engine) as client:
+        res = await client.get("/api/sites/example.com/llms.txt")
+    assert res.headers["content-type"] == "text/plain; charset=utf-8"
+
+
+async def test_current_file_404_is_still_json(engine):
+    await seed_site(engine, host="bare.example")  # tracked, no version
+    async with api_client(engine) as client:
+        res = await client.get("/api/sites/bare.example/llms.txt")
+    assert res.status_code == 404
+    assert res.json()["reason"] == "not_found"
+
+
 # --- lifespan builds the probe semaphore and the limiter --------------------
 
 async def test_lifespan_builds_probe_semaphore(monkeypatch):
@@ -939,3 +1050,328 @@ async def test_progress_route_withheld_fields_serialize_as_null(engine):
     assert body["counters"]["discovered"] == 0
     assert body["counters"]["fetched"] == 0
     assert body["counters"]["described"] == 0
+
+
+# ===========================================================================
+# Version timeline
+# ===========================================================================
+
+async def test_timeline_newest_first_with_current_marked(engine):
+    await seed_site(engine, host="example.com")
+    v1 = await seed_version(engine, "example.com", number=1, text="a\n", trigger="initial")
+    await add_publishing_check(engine, "example.com", v1, detail={"pages_added": 5, "pages_removed": 0})
+    v2 = await seed_version(engine, "example.com", number=2, text="ab\n")
+    await add_publishing_check(
+        engine, "example.com", v2,
+        detail={"pages_added": 2, "pages_removed": 1, "rendered_bytes_delta": 12},
+    )
+    async with api_client(engine) as client:
+        res = await client.get("/api/sites/example.com/versions")
+    assert res.status_code == 200
+    body = res.json()["versions"]
+    assert [v["number"] for v in body] == [2, 1]
+    assert body[0]["is_current"] is True and body[1]["is_current"] is False
+    assert body[0]["change"] == {"pages_added": 2, "pages_removed": 1, "rendered_bytes_delta": 12}
+    # Version 1's publishing check carries no rendered_bytes_delta, so it is null.
+    assert body[1]["change"] == {"pages_added": 5, "pages_removed": 0, "rendered_bytes_delta": None}
+
+
+async def test_timeline_change_is_null_when_no_publishing_check(engine):
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=1, text="a\n")  # no publishing check
+    async with api_client(engine) as client:
+        body = (await client.get("/api/sites/example.com/versions")).json()["versions"]
+    assert body[0]["change"] is None
+
+
+async def test_timeline_empty_for_tracked_site_with_no_version(engine):
+    await seed_site(engine, host="bare.example")
+    async with api_client(engine) as client:
+        res = await client.get("/api/sites/bare.example/versions")
+    assert res.status_code == 200
+    assert res.json() == {"versions": []}
+
+
+async def test_timeline_404_for_unknown_host(engine):
+    async with api_client(engine) as client:
+        res = await client.get("/api/sites/nope.example/versions")
+    assert res.status_code == 404 and res.json()["reason"] == "not_found"
+
+
+async def test_timeline_canonicalizes_host(engine):
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=1, text="a\n")
+    async with api_client(engine) as client:
+        res = await client.get("/api/sites/Example.com./versions")
+    assert res.status_code == 200 and res.json()["versions"][0]["number"] == 1
+
+
+async def test_timeline_projects_trigger_generator_and_degraded_reason(engine):
+    # Without this a swapped or dropped field mapping (trigger vs
+    # generator_version, or degraded_reason never projected) passes every other
+    # timeline test while the UI degraded marker silently breaks.
+    await seed_site(engine, host="example.com")
+    await seed_version(
+        engine, "example.com", number=1, text="a\n",
+        trigger="initial", degraded_reason="partial_crawl",
+    )
+    async with api_client(engine) as client:
+        item = (await client.get("/api/sites/example.com/versions")).json()["versions"][0]
+    assert item["trigger"] == "initial"
+    assert item["generator_version"] == "g1"  # seed_version sets g1
+    assert item["degraded_reason"] == "partial_crawl"
+
+
+# ===========================================================================
+# Version detail
+# ===========================================================================
+
+async def test_version_detail_maps_manifest_to_sections(engine):
+    manifest = {
+        "site_name": "Example Docs",
+        "summary": "A summary.",
+        "sections": [
+            {"name": "Documentation", "entries": [
+                {"url": "https://x/a", "name": "A", "note": "note a", "optional": False},
+                {"url": "https://x/b", "name": "B", "note": None, "optional": True},
+            ]},
+        ],
+    }
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=1, text="# Example Docs\n", manifest=manifest)
+    async with api_client(engine) as client:
+        body = (await client.get("/api/sites/example.com/versions/1")).json()
+    assert body["number"] == 1 and body["is_current"] is True
+    assert body["site_name"] == "Example Docs" and body["summary"] == "A summary."
+    section = body["sections"][0]
+    assert section["name"] == "Documentation"
+    assert section["entries"][0] == {"url": "https://x/a", "name": "A", "note": "note a", "optional": False}
+    assert section["entries"][1] == {"url": "https://x/b", "name": "B", "note": None, "optional": True}
+
+
+async def test_version_detail_is_current_false_for_older(engine):
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=1, text="a\n")
+    await seed_version(engine, "example.com", number=2, text="b\n")
+    async with api_client(engine) as client:
+        body = (await client.get("/api/sites/example.com/versions/1")).json()
+    assert body["is_current"] is False
+
+
+async def test_version_detail_404_unknown_number(engine):
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=1, text="a\n")
+    async with api_client(engine) as client:
+        res = await client.get("/api/sites/example.com/versions/9")
+    assert res.status_code == 404 and res.json()["reason"] == "not_found"
+
+
+async def test_version_detail_404_unknown_host(engine):
+    async with api_client(engine) as client:
+        res = await client.get("/api/sites/nope.example/versions/1")
+    assert res.status_code == 404 and res.json()["reason"] == "not_found"
+
+
+# ===========================================================================
+# Version file
+# ===========================================================================
+
+async def test_version_file_serves_exact_bytes_immutably(engine):
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=2, text="# v2 body\n")
+    async with api_client(engine) as client:
+        res = await client.get("/api/sites/example.com/versions/2/llms.txt")
+    assert res.status_code == 200 and res.text == "# v2 body\n"
+    assert res.headers["cache-control"] == "public, max-age=31536000, immutable"
+    assert res.headers["etag"] == '"2"'
+    assert res.headers["llms-txt-provenance"].startswith("unofficial;")
+
+
+async def test_version_file_conditional_get(engine):
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=2, text="# v2 body\n")
+    async with api_client(engine) as client:
+        res = await client.get(
+            "/api/sites/example.com/versions/2/llms.txt", headers={"If-None-Match": '"2"'}
+        )
+    assert res.status_code == 304
+    assert res.headers["llms-txt-provenance"].startswith("unofficial;")
+
+
+async def test_version_file_404_unknown_number_is_json(engine):
+    await seed_site(engine, host="example.com")
+    async with api_client(engine) as client:
+        res = await client.get("/api/sites/example.com/versions/9/llms.txt")
+    assert res.status_code == 404 and res.json()["reason"] == "not_found"
+
+
+# ===========================================================================
+# Version diff
+# ===========================================================================
+
+async def test_diff_between_two_versions_shows_the_change(engine):
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=1, text="line one\nline two\n")
+    await seed_version(engine, "example.com", number=2, text="line one\nline two changed\n")
+    async with api_client(engine) as client:
+        body = (await client.get("/api/sites/example.com/versions/2/diff")).json()
+    assert body["number"] == 2 and body["previous_number"] == 1
+    assert body["previous_created_at"] is not None
+    assert "-line two" in body["diff"] and "+line two changed" in body["diff"]
+
+
+async def test_diff_of_version_one_is_empty_with_null_predecessor(engine):
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=1, text="only\n")
+    async with api_client(engine) as client:
+        body = (await client.get("/api/sites/example.com/versions/1/diff")).json()
+    assert body["previous_number"] is None
+    assert body["previous_created_at"] is None
+    assert body["diff"] == ""
+
+
+async def test_diff_predecessor_is_highest_below_not_number_minus_one(engine):
+    # The predecessor is looked up as the highest number below N, not computed as
+    # N - 1, so a history with a gap still diffs against the real prior version.
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=1, text="a\n")
+    await seed_version(engine, "example.com", number=3, text="c\n")
+    async with api_client(engine) as client:
+        body = (await client.get("/api/sites/example.com/versions/3/diff")).json()
+    assert body["previous_number"] == 1
+
+
+async def test_diff_is_empty_when_bytes_are_identical(engine):
+    # Two consecutive versions can share byte-identical text (a generator or
+    # pipeline bump, or a provenance improvement, mints a new number without a
+    # byte change). The diff is then empty but the predecessor is still set,
+    # which the UI must tell apart from the version one case.
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=1, text="same\n")
+    await seed_version(engine, "example.com", number=2, text="same\n")
+    async with api_client(engine) as client:
+        body = (await client.get("/api/sites/example.com/versions/2/diff")).json()
+    assert body["previous_number"] == 2 - 1
+    assert body["diff"] == ""
+
+
+async def test_diff_carries_version_labels(engine):
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=1, text="a\n")
+    await seed_version(engine, "example.com", number=2, text="b\n")
+    async with api_client(engine) as client:
+        body = (await client.get("/api/sites/example.com/versions/2/diff")).json()
+    assert "--- version 1" in body["diff"] and "+++ version 2" in body["diff"]
+
+
+async def test_diff_is_immutably_cached(engine):
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=1, text="a\n")
+    await seed_version(engine, "example.com", number=2, text="b\n")
+    async with api_client(engine) as client:
+        res = await client.get("/api/sites/example.com/versions/2/diff")
+    assert res.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+
+async def test_diff_404_unknown_number_and_host(engine):
+    await seed_site(engine, host="example.com")
+    async with api_client(engine) as client:
+        assert (await client.get("/api/sites/example.com/versions/9/diff")).status_code == 404
+        assert (await client.get("/api/sites/nope.example/versions/1/diff")).status_code == 404
+
+
+async def test_pretty_route_serves_current_bytes(engine):
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=4, text="# Example\n")
+    async with api_client(engine) as client:
+        res = await client.get("/example.com/llms.txt")
+    assert res.status_code == 200 and res.text == "# Example\n"
+    assert res.headers["cache-control"] == "public, max-age=3600"
+    assert res.headers["etag"] == '"4"'
+    assert res.headers["llms-txt-provenance"].startswith("unofficial;")
+
+
+async def test_pretty_route_conditional_get(engine):
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=4, text="# Example\n")
+    async with api_client(engine) as client:
+        res = await client.get("/example.com/llms.txt", headers={"If-None-Match": '"4"'})
+    assert res.status_code == 304
+    assert res.headers["llms-txt-provenance"].startswith("unofficial;")
+
+
+async def test_pretty_route_404_is_plain_text_not_json(engine):
+    await seed_site(engine, host="bare.example")  # tracked, zero versions
+    async with api_client(engine) as client:
+        res = await client.get("/bare.example/llms.txt")
+    assert res.status_code == 404
+    assert res.headers["content-type"].startswith("text/plain")
+    assert res.headers["cache-control"] == "no-store"
+    assert "bare.example" in res.text
+
+
+async def test_pretty_route_404_for_untracked_host_is_plain_text(engine):
+    async with api_client(engine) as client:
+        res = await client.get("/never.example/llms.txt")
+    assert res.status_code == 404
+    assert res.headers["content-type"].startswith("text/plain")
+
+
+async def test_api_llms_txt_route_still_wins_over_pretty(engine):
+    # The /api current route must not be shadowed by the root pretty route.
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=4, text="# Example\n")
+    async with api_client(engine) as client:
+        res = await client.get("/api/sites/example.com/llms.txt")
+    assert res.status_code == 200 and res.text == "# Example\n"
+
+
+async def test_current_file_404_sets_no_store(engine):
+    await seed_site(engine, host="bare.example")  # tracked, no version
+    async with api_client(engine) as client:
+        res = await client.get("/api/sites/bare.example/llms.txt")
+    assert res.status_code == 404
+    assert res.headers["cache-control"] == "no-store"
+
+
+async def test_version_file_404_sets_no_store(engine):
+    await seed_site(engine, host="example.com")
+    async with api_client(engine) as client:
+        res = await client.get("/api/sites/example.com/versions/9/llms.txt")
+    assert res.status_code == 404
+    assert res.headers["cache-control"] == "no-store"
+
+
+async def test_timeline_404_sets_no_store(engine):
+    # The list changes without any row changing, so a miss must not be cached
+    # either, or a proxy would keep serving it after the site is tracked.
+    async with api_client(engine) as client:
+        res = await client.get("/api/sites/nope.example/versions")
+    assert res.status_code == 404
+    assert res.headers["cache-control"] == "no-store"
+
+
+async def test_version_detail_404_sets_no_store(engine):
+    await seed_site(engine, host="example.com")
+    async with api_client(engine) as client:
+        res = await client.get("/api/sites/example.com/versions/9")
+    assert res.status_code == 404
+    assert res.headers["cache-control"] == "no-store"
+
+
+async def test_version_diff_404_sets_no_store(engine):
+    await seed_site(engine, host="example.com")
+    async with api_client(engine) as client:
+        res = await client.get("/api/sites/example.com/versions/9/diff")
+    assert res.status_code == 404
+    assert res.headers["cache-control"] == "no-store"
+
+
+async def test_versions_non_numeric_number_is_api_error_422(engine):
+    # The global request validation handler folds a {number} that isn't an
+    # integer into the ApiError shape, so the numbered routes answer 422 with
+    # a reason field rather than FastAPI's default validation body.
+    async with api_client(engine) as client:
+        res = await client.get("/api/sites/example.com/versions/not-a-number")
+    assert res.status_code == 422
+    assert "reason" in res.json()

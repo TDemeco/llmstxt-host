@@ -130,11 +130,20 @@ describe("FilePanel", () => {
     expect(download.getAttribute("href")).toMatch(/^data:text\/plain/);
   });
 
-  it("links to the raw file at its stable address", () => {
+  it("links to the raw file at its hosted domain shaped address", () => {
     render(<FilePanel site={siteInfo()} fileText={fileText} />);
     expect(screen.getByRole("link", { name: filePanelCopy.rawLinkLabel })).toHaveAttribute(
       "href",
-      "/api/sites/example.com/llms.txt",
+      "/example.com/llms.txt",
+    );
+  });
+
+  it("states the file's provenance and links to the removal page", () => {
+    render(<FilePanel site={siteInfo()} fileText={fileText} />);
+    expect(screen.getByText(filePanelCopy.provenance)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: filePanelCopy.removalLinkLabel })).toHaveAttribute(
+      "href",
+      "/removal",
     );
   });
 

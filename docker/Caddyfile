@@ -6,8 +6,26 @@
 llmstxt.host {
 	# API calls go straight to the service. Everything else is the web app,
 	# which serves its own /api/* proxy for the browser but never sees these.
+	# header_up with no leading + overwrites Llms-Txt-Client-Ip with the real peer
+	# address, so a client supplied value never survives the edge and a downstream
+	# limiter can trust it. The + form appends instead, which would let a spoofed
+	# value ride along next to the real one.
 	handle /api/* {
-		reverse_proxy api:8000
+		reverse_proxy api:8000 {
+			header_up Llms-Txt-Client-Ip {remote_host}
+		}
+	}
+
+	# The hosted file lives at a top level domain shaped path so an owner can
+	# proxy it. The regex is anchored to exactly one path segment (the class
+	# excludes /) followed by /llms.txt, so it can only match a two segment path
+	# and never the API's own /api/sites/.../llms.txt (four segments) or a
+	# /site/.../ page. Everything it does not match falls through to the web app.
+	@rawfile path_regexp ^/[A-Za-z0-9.-]+/llms\.txt$
+	handle @rawfile {
+		reverse_proxy api:8000 {
+			header_up Llms-Txt-Client-Ip {remote_host}
+		}
 	}
 
 	handle {

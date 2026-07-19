@@ -89,6 +89,91 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/sites/{host}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Versions */
+        get: operations["get_versions_api_sites__host__versions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sites/{host}/versions/{number}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Version Detail */
+        get: operations["get_version_detail_api_sites__host__versions__number__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sites/{host}/versions/{number}/diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Version Diff */
+        get: operations["get_version_diff_api_sites__host__versions__number__diff_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sites/{host}/versions/{number}/llms.txt": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Version Llms Txt */
+        get: operations["get_version_llms_txt_api_sites__host__versions__number__llms_txt_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/{host}/llms.txt": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Hosted Llms Txt */
+        get: operations["get_hosted_llms_txt__host__llms_txt_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -99,6 +184,15 @@ export interface components {
             message: string;
             /** Reason */
             reason: string;
+        };
+        /** ChangeCounts */
+        ChangeCounts: {
+            /** Pages Added */
+            pages_added: number | null;
+            /** Pages Removed */
+            pages_removed: number | null;
+            /** Rendered Bytes Delta */
+            rendered_bytes_delta: number | null;
         };
         /** CheckInfo */
         CheckInfo: {
@@ -201,6 +295,24 @@ export interface components {
             /** Malformed */
             malformed: number;
         };
+        /** SectionEntry */
+        SectionEntry: {
+            /** Name */
+            name: string;
+            /** Note */
+            note: string | null;
+            /** Optional */
+            optional: boolean;
+            /** Url */
+            url: string;
+        };
+        /** SectionOut */
+        SectionOut: {
+            /** Entries */
+            entries: components["schemas"]["SectionEntry"][];
+            /** Name */
+            name: string;
+        };
         /** SiteInfo */
         SiteInfo: {
             /** Check Interval S */
@@ -269,6 +381,46 @@ export interface components {
             /** Error Type */
             type: string;
         };
+        /** VersionDetail */
+        VersionDetail: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Degraded Reason */
+            degraded_reason: string | null;
+            /** Generator Version */
+            generator_version: string;
+            /** Is Current */
+            is_current: boolean;
+            /** Number */
+            number: number;
+            /** Sections */
+            sections: components["schemas"]["SectionOut"][];
+            /** Site Name */
+            site_name: string;
+            /** Summary */
+            summary: string;
+            /** Trigger */
+            trigger: string;
+        };
+        /** VersionDiff */
+        VersionDiff: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Diff */
+            diff: string;
+            /** Number */
+            number: number;
+            /** Previous Created At */
+            previous_created_at: string | null;
+            /** Previous Number */
+            previous_number: number | null;
+        };
         /** VersionInfo */
         VersionInfo: {
             /**
@@ -280,6 +432,30 @@ export interface components {
             degraded_reason: string | null;
             /** Generator Version */
             generator_version: string;
+            /** Number */
+            number: number;
+            /** Trigger */
+            trigger: string;
+        };
+        /** VersionTimeline */
+        VersionTimeline: {
+            /** Versions */
+            versions: components["schemas"]["VersionTimelineItem"][];
+        };
+        /** VersionTimelineItem */
+        VersionTimelineItem: {
+            change: components["schemas"]["ChangeCounts"] | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Degraded Reason */
+            degraded_reason: string | null;
+            /** Generator Version */
+            generator_version: string;
+            /** Is Current */
+            is_current: boolean;
             /** Number */
             number: number;
             /** Trigger */
@@ -453,7 +629,10 @@ export interface operations {
     get_llms_txt_api_sites__host__llms_txt_get: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description A prior ETag. A match returns a bodyless 304. */
+                "If-None-Match"?: string;
+            };
             path: {
                 host: string;
             };
@@ -464,11 +643,30 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description How long a shared cache may hold this reply. */
+                    "Cache-Control"?: string;
+                    /** @description The version number in quotes. A matching If-None-Match returns a 304. */
+                    ETag?: string;
+                    /** @description The unofficial provenance claim, carried on every 200 and 304 alike. */
+                    "Llms-Txt-Provenance"?: string;
                     [name: string]: unknown;
                 };
                 content: {
                     "text/plain": string;
                 };
+            };
+            /** @description The client's If-None-Match matched the current ETag, so no body is sent. */
+            304: {
+                headers: {
+                    /** @description How long a shared cache may hold this reply. */
+                    "Cache-Control"?: string;
+                    /** @description The version number in quotes. A matching If-None-Match returns a 304. */
+                    ETag?: string;
+                    /** @description The unofficial provenance claim, carried on every 200 and 304 alike. */
+                    "Llms-Txt-Provenance"?: string;
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description No version has been generated for that host yet. */
             404: {
@@ -517,6 +715,253 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_versions_api_sites__host__versions_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                host: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VersionTimeline"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_version_detail_api_sites__host__versions__number__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                host: string;
+                number: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VersionDetail"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_version_diff_api_sites__host__versions__number__diff_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                host: string;
+                number: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VersionDiff"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_version_llms_txt_api_sites__host__versions__number__llms_txt_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description A prior ETag. A match returns a bodyless 304. */
+                "If-None-Match"?: string;
+            };
+            path: {
+                host: string;
+                number: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    /** @description How long a shared cache may hold this reply. */
+                    "Cache-Control"?: string;
+                    /** @description The version number in quotes. A matching If-None-Match returns a 304. */
+                    ETag?: string;
+                    /** @description The unofficial provenance claim, carried on every 200 and 304 alike. */
+                    "Llms-Txt-Provenance"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            /** @description The client's If-None-Match matched the current ETag, so no body is sent. */
+            304: {
+                headers: {
+                    /** @description How long a shared cache may hold this reply. */
+                    "Cache-Control"?: string;
+                    /** @description The version number in quotes. A matching If-None-Match returns a 304. */
+                    ETag?: string;
+                    /** @description The unofficial provenance claim, carried on every 200 and 304 alike. */
+                    "Llms-Txt-Provenance"?: string;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such version for that host. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description The version number in the path was not an integer. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_hosted_llms_txt__host__llms_txt_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description A prior ETag. A match returns a bodyless 304. */
+                "If-None-Match"?: string;
+            };
+            path: {
+                host: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    /** @description How long a shared cache may hold this reply. */
+                    "Cache-Control"?: string;
+                    /** @description The version number in quotes. A matching If-None-Match returns a 304. */
+                    ETag?: string;
+                    /** @description The unofficial provenance claim, carried on every 200 and 304 alike. */
+                    "Llms-Txt-Provenance"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            /** @description The client's If-None-Match matched the current ETag, so no body is sent. */
+            304: {
+                headers: {
+                    /** @description How long a shared cache may hold this reply. */
+                    "Cache-Control"?: string;
+                    /** @description The version number in quotes. A matching If-None-Match returns a 304. */
+                    ETag?: string;
+                    /** @description The unofficial provenance claim, carried on every 200 and 304 alike. */
+                    "Llms-Txt-Provenance"?: string;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": unknown;
                 };
             };
             /** @description Validation Error */
