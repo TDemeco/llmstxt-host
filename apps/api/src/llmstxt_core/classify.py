@@ -152,6 +152,7 @@ class ClassifyResult:
     decisions: dict[str, PageDecision]
     boilerplate_descriptions: set[str]
     thin_pages: list[str]
+    thin_density_share: float
 
 
 def _disposition(score: float) -> str:
@@ -272,6 +273,17 @@ def _is_thin(page: CrawledPage) -> bool:
     )
 
 
+def _thin_density_share(pages: list[CrawledPage]) -> float:
+    # Share of pages whose extracted text is sparse, on density alone. Unlike
+    # _is_thin this ignores link count and text length, so an SPA that ships a
+    # full nav still counts as thin when its real content never rendered. Empty
+    # crawls score 0.0 rather than dividing by zero.
+    if not pages:
+        return 0.0
+    sparse = sum(1 for page in pages if page.extract.extraction_density < _THIN_DENSITY)
+    return sparse / len(pages)
+
+
 def _value_score(page: CrawledPage, bucket: str, description_ok: bool) -> float:
     extract = page.extract
     bucket_signal = 1 - _BUCKET_RANK[bucket] / _MAX_RANK
@@ -355,4 +367,9 @@ def classify(result: CrawlResult) -> ClassifyResult:
                 continue
             decisions[url] = replace(decisions[url], disposition="optional")
             surviving += 1
-    return ClassifyResult(decisions=decisions, boilerplate_descriptions=boilerplate, thin_pages=thin_pages)
+    return ClassifyResult(
+        decisions=decisions,
+        boilerplate_descriptions=boilerplate,
+        thin_pages=thin_pages,
+        thin_density_share=_thin_density_share(pages),
+    )

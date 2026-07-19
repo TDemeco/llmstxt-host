@@ -213,6 +213,7 @@ async def close_run(engine: AsyncEngine, site_id: int, run: RunResult, *, starte
                     enhancement_state=candidate.enhancement_state,
                     enhancement_detail=candidate.enhancement_detail,
                     degraded_reason=candidate.degraded_reason,
+                    thin_share=run.classify_result.thin_density_share,
                 )
                 session.add(version)
                 await session.flush()

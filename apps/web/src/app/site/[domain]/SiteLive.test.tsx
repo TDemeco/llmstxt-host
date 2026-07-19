@@ -179,6 +179,7 @@ describe("SiteLive", () => {
       generator_version: "1.0.0",
       trigger: "submit",
       degraded_reason: null,
+      thin_share: null,
     };
     getMock.mockImplementation((path: string) => {
       if (path === "/api/sites/{host}") {

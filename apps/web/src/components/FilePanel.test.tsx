@@ -23,6 +23,7 @@ function versionInfo(overrides: Partial<VersionInfo> = {}): VersionInfo {
     generator_version: "1.0.0",
     trigger: "submit",
     degraded_reason: null,
+    thin_share: null,
     ...overrides,
   };
 }

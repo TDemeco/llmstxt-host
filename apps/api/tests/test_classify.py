@@ -291,6 +291,29 @@ def test_thin_page_separated_from_link_dense_index():
     assert "https://s.test/index" not in r.thin_pages
 
 
+def test_thin_density_share_counts_link_rich_sparse_pages():
+    # Every page reads sparse on density but ships a full nav, so the thin
+    # conjunction never fires and thin_pages stays empty. The density share is
+    # what catches an all sparse crawl the SPA case would otherwise hide.
+    pages = [
+        page(f"https://s.test/p{i}", density=0.01,
+             links=[(f"https://s.test/nav{j}", "content") for j in range(30)])
+        for i in range(5)
+    ]
+    r = classify(result_of(*pages))
+    assert r.thin_pages == []
+    assert r.thin_density_share == 1.0
+
+
+def test_thin_density_share_low_for_healthy_pages():
+    r = classify(result_of(*[page(f"https://s.test/docs/p{i}", density=0.4) for i in range(5)]))
+    assert r.thin_density_share == 0.0
+
+
+def test_thin_density_share_empty_crawl_is_zero():
+    assert classify(result_of()).thin_density_share == 0.0
+
+
 def test_legal_routed_to_optional():
     # A legal page strong enough to score into the keep band: high density plus
     # a content link and a real description. The legal override is what pulls it

@@ -723,6 +723,17 @@
             "title": "Number",
             "type": "integer"
           },
+          "thin_share": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thin Share"
+          },
           "trigger": {
             "title": "Trigger",
             "type": "string"
@@ -733,7 +744,8 @@
           "created_at",
           "trigger",
           "generator_version",
-          "degraded_reason"
+          "degraded_reason",
+          "thin_share"
         ],
         "title": "VersionInfo",
         "type": "object"

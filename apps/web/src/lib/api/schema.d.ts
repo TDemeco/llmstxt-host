@@ -459,6 +459,8 @@ export interface components {
             generator_version: string;
             /** Number */
             number: number;
+            /** Thin Share */
+            thin_share: number | null;
             /** Trigger */
             trigger: string;
         };
