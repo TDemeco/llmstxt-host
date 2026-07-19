@@ -523,20 +523,46 @@
       "UpdateInfo": {
         "properties": {
           "next_retry_at": {
-            "title": "Next Retry At",
-            "type": "null"
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Retry At"
           },
           "pending_since": {
-            "title": "Pending Since",
-            "type": "null"
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Since"
           },
           "reason": {
-            "title": "Reason",
-            "type": "null"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
           },
           "state": {
-            "const": "current",
             "default": "current",
+            "enum": [
+              "current",
+              "pending"
+            ],
             "title": "State",
             "type": "string"
           }

@@ -78,13 +78,14 @@ class EnhancementInfo(BaseModel):
 
 
 class UpdateInfo(BaseModel):
-    # Today every site serves a current file with nothing waiting. The pending
-    # form, for when a newer crawl cannot yet produce a valid enhanced update,
-    # arrives with monitored hold handling.
-    state: Literal["current"] = "current"
-    pending_since: None = None
-    next_retry_at: None = None
-    reason: None = None
+    # A site normally serves a current file with nothing waiting. When a newer
+    # crawl detects a change but cannot yet produce a valid enhanced update, the
+    # form flips to pending and carries when the wait began, the reason, and the
+    # next retry time when one is known.
+    state: Literal["current", "pending"] = "current"
+    pending_since: datetime | None = None
+    next_retry_at: datetime | None = None
+    reason: str | None = None
 
 
 class SiteInfo(BaseModel):
@@ -549,8 +550,17 @@ async def get_site(
     key = canonical_host(host)
     async with AsyncSession(engine, expire_on_commit=False) as session:
         site = (await session.execute(select(Site).where(Site.host == key))).scalar_one_or_none()
-        if site is None:
-            return _error(404, "not_found", "No site is tracked under that host.")
+    if site is None:
+        return _error(404, "not_found", "No site is tracked under that host.")
+
+    # Read the queue state before the database snapshot, the same ordering the
+    # progress endpoint uses. A retry that commits its final check and leaves the
+    # queue between the two reads would otherwise let this report ready while the
+    # update still says pending with a stale retry time, and the ready page does
+    # not poll to correct it. With the queue read first, a job still todo or
+    # doing outranks the snapshot.
+    has_todo, doing_id = await _job_states(site.id)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
         version = (
             await session.execute(
                 select(Version)
@@ -575,8 +585,9 @@ async def get_site(
                 .limit(1)
             )
         ).scalars().first() if version is not None else None
+        db_now = (await session.execute(select(func.now()))).scalar_one()
 
-    state = await _generation_state(site.id, version is not None, last_check)
+    state = _generation_state(has_todo, doing_id, version is not None, last_check)
     return SiteInfo(
         host=site.host,
         root_url=site.root_url,
@@ -607,7 +618,39 @@ async def get_site(
             else None
         ),
         enhancement=_enhancement_info(version, publishing_check),
-        update=UpdateInfo(),
+        update=_update_info(last_check, site, state, db_now),
+    )
+
+
+def _update_info(
+    last_check: Check | None, site: Site, generation_state: str, now: datetime
+) -> UpdateInfo:
+    # A pending marker on the newest check means a newer crawl changed the site
+    # but its improved file is not ready yet. Without the marker the served file
+    # is the current one and nothing is waiting. The stored detail is a boundary,
+    # so a marker that is missing, not a string, or unparseable reads as current
+    # rather than crashing the page.
+    detail = last_check.detail if last_check is not None else {}
+    raw = detail.get("pending_since")
+    if not isinstance(raw, str):
+        return UpdateInfo(state="current")
+    try:
+        pending_since = datetime.fromisoformat(raw)
+    except ValueError:
+        return UpdateInfo(state="current")
+    # next_retry_at is honest only while the site sits idle with its due time
+    # still ahead. A queued or running retry leaves next_check_at holding the old
+    # due time until the job closes out, and the scheduler can leave a due site
+    # unqueued when the job cap is full, so a past due time is not a real next
+    # attempt. Either case reports no time and the banner drops the line.
+    idle = generation_state not in ("queued", "running")
+    retry_at = site.next_check_at if idle and site.next_check_at > now else None
+    reason = detail.get("pending_reason")
+    return UpdateInfo(
+        state="pending",
+        pending_since=pending_since,
+        next_retry_at=retry_at,
+        reason=reason if isinstance(reason, str) else None,
     )
 
 
@@ -634,17 +677,20 @@ def _enhancement_info(
     )
 
 
-async def _generation_state(
-    site_id: int, has_version: bool, last_check: Check | None
+def _generation_state(
+    has_todo: bool,
+    doing_id: int | None,
+    has_version: bool,
+    last_check: Check | None,
 ) -> Literal["queued", "running", "ready", "failed", "pending"]:
     # The queue answers monitoring health, the version answers artifact health.
     # A queued or running job wins, then a live version, then a failed run, then
-    # a row waiting for the scheduler to pick it up.
-    lock = f"site:{site_id}"
-    manager = tasks.app.job_manager
-    if list(await manager.list_jobs_async(task="run_pipeline", lock=lock, status="todo")):
+    # a row waiting for the scheduler to pick it up. The caller reads the queue
+    # state before the database snapshot, so a retry finishing mid request cannot
+    # rank this ready while the update still reads pending.
+    if has_todo:
         return "queued"
-    if list(await manager.list_jobs_async(task="run_pipeline", lock=lock, status="doing")):
+    if doing_id is not None:
         return "running"
     if has_version:
         return "ready"
@@ -782,8 +828,9 @@ async def get_progress(
 
 
 async def _job_states(site_id: int) -> tuple[bool, int | None]:
-    # Mirrors _generation_state's queue lookups, but reports which run is doing
-    # so the reader can match a progress row to the job that wrote it.
+    # The single queue read both site endpoints share. Reports whether a job
+    # waits in todo and which run is doing, so a progress row can be matched to
+    # the job that wrote it and the site view can rank its generation state.
     lock = f"site:{site_id}"
     manager = tasks.app.job_manager
     todo = list(await manager.list_jobs_async(task="run_pipeline", lock=lock, status="todo"))

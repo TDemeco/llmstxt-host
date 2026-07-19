@@ -7,13 +7,22 @@ import pytest
 from procrastinate.testing import InMemoryConnector
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from support import backdate
+from test_store import _seed_full_version, make_run
 
 from api import sites, tasks
 from api.orm import Check, JobProgress, Site, Version, utcnow
 from api.sites import _derive_progress
+from api.store import close_run
 from llmstxt_core.fetch import FetchFailure, ProbeResult
 
 FINAL = "https://site.test/en"
+HOST = "site.test"
+
+# Fixed markers for the pending update tests. Both are tz aware UTC so the API
+# serializes them the same way the closeout wrote them.
+SINCE = datetime(2026, 1, 1, 9, 0, 0, tzinfo=timezone.utc)
+RETRY = datetime(2026, 1, 1, 10, 0, 0, tzinfo=timezone.utc)
 
 
 # --- stub fetcher over the probe seam ---------------------------------------
@@ -85,7 +94,7 @@ async def add_version(engine, site_id, *, number=1, text="v1 body", degraded_rea
             )
 
 
-async def add_check(engine, site_id, *, outcome="failed", reason="internal", started_at=None):
+async def add_check(engine, site_id, *, outcome="failed", reason="internal", started_at=None, detail=None):
     started = started_at if started_at is not None else utcnow()
     async with AsyncSession(engine) as session:
         async with session.begin():
@@ -97,7 +106,7 @@ async def add_check(engine, site_id, *, outcome="failed", reason="internal", sta
                     trigger="initial",
                     outcome=outcome,
                     reason=reason,
-                    detail={},
+                    detail=detail or {},
                 )
             )
 
@@ -584,6 +593,139 @@ async def test_enhancement_response_omits_operational_fields(engine):
         raw = (await client.get("/api/sites/site.test")).text
     for banned in ("provider", "openrouter", "input_tokens", "reserved_tokens", "cost_micros", "prompt"):
         assert banned not in raw
+
+
+async def test_pending_update_reports_marker_schedule_and_reason(engine):
+    # Seed the next check in the future so the retry time survives: an idle
+    # pending site reports next_check_at only while it is still ahead.
+    site_id = await seed_site(engine, next_check_at=utcnow() + timedelta(hours=1))
+    await add_enhanced_version(engine, site_id)
+    await add_check(
+        engine, site_id, outcome="update_pending",
+        detail={"pending_since": SINCE.isoformat(), "pending_reason": "llm_failed",
+                "next_retry_at": RETRY.isoformat(), "enhancement_result": "unavailable",
+                "job_id": 7, "forced_fallback_evaluated": True, "generation_changed": True},
+    )
+    async with api_client(engine) as client:
+        body = (await client.get(f"/api/sites/{HOST}")).json()
+    assert body["update"]["state"] == "pending"
+    assert body["update"]["pending_since"] == SINCE.isoformat().replace("+00:00", "Z")
+    assert body["update"]["next_retry_at"] == body["next_check_at"]
+    assert body["update"]["reason"] == "llm_failed"
+    # The artifact stays served and ready while its replacement waits.
+    assert body["generation_state"] == "ready"
+
+
+async def test_failed_check_during_episode_still_reports_pending(engine):
+    # A partial crawl mid episode copies the marker, so the API keeps saying
+    # pending rather than flapping back to current.
+    site_id = await seed_site(engine)
+    await add_enhanced_version(engine, site_id)
+    await add_check(
+        engine, site_id, outcome="failed", reason="partial_crawl",
+        detail={"pending_since": SINCE.isoformat(), "pending_reason": "budget_hit"},
+    )
+    async with api_client(engine) as client:
+        body = (await client.get(f"/api/sites/{HOST}")).json()
+    assert body["update"]["state"] == "pending"
+    assert body["update"]["reason"] == "budget_hit"
+
+
+async def test_no_marker_means_current_with_null_fields(engine):
+    site_id = await seed_site(engine)
+    await add_enhanced_version(engine, site_id)
+    async with api_client(engine) as client:
+        body = (await client.get(f"/api/sites/{HOST}")).json()
+    assert body["update"] == {
+        "state": "current", "pending_since": None,
+        "next_retry_at": None, "reason": None,
+    }
+
+
+async def test_pending_with_an_active_retry_job_reports_null_next_retry(engine):
+    # Once the retry is queued or running, next_check_at still holds the old due
+    # time until that job's closeout. Serving it would show a retry time in the
+    # past, so the field goes null while a job is active.
+    site_id = await seed_site(engine)
+    await add_enhanced_version(engine, site_id)
+    await add_check(engine, site_id, outcome="update_pending",
+                    detail={"pending_since": SINCE.isoformat(), "pending_reason": "llm_failed"})
+    async with api_client(engine) as client:
+        # The in-memory queue only exists inside this block, so the retry is
+        # deferred here the same way the generation state tests fake queue state.
+        await tasks.defer_run_pipeline(tasks.app, site_id)
+        body = (await client.get(f"/api/sites/{HOST}")).json()
+    assert body["update"]["state"] == "pending"
+    assert body["update"]["next_retry_at"] is None
+
+
+async def test_pending_idle_with_past_due_time_reports_null_next_retry(engine):
+    # The scheduler can leave a due site unqueued when the job cap is full, so a
+    # pending site sits past its next check with no active job. A past due time is
+    # not a real next attempt, so the field goes null even while the site is idle.
+    site_id = await seed_site(engine, next_check_at=utcnow() - timedelta(hours=2))
+    await add_enhanced_version(engine, site_id)
+    await add_check(engine, site_id, outcome="update_pending",
+                    detail={"pending_since": SINCE.isoformat(), "pending_reason": "llm_failed"})
+    async with api_client(engine) as client:
+        body = (await client.get(f"/api/sites/{HOST}")).json()
+    assert body["update"]["state"] == "pending"
+    assert body["generation_state"] == "ready"
+    assert body["update"]["next_retry_at"] is None
+
+
+@pytest.mark.parametrize("bad_since", ["not-a-timestamp", 12345])
+async def test_unparseable_pending_since_reads_as_current(engine, bad_since):
+    # A hand edited or backfilled row can hold a pending_since that is not a valid
+    # ISO string, or not a string at all. The database is a boundary, so the page
+    # treats it as no marker rather than crashing on the parse.
+    site_id = await seed_site(engine)
+    await add_enhanced_version(engine, site_id)
+    await add_check(engine, site_id, outcome="update_pending",
+                    detail={"pending_since": bad_since, "pending_reason": "llm_failed"})
+    async with api_client(engine) as client:
+        response = await client.get(f"/api/sites/{HOST}")
+    assert response.status_code == 200
+    assert response.json()["update"]["state"] == "current"
+
+
+async def test_nonstring_pending_reason_reads_as_null(engine):
+    # A non string pending_reason must not fail response validation. The marker
+    # still holds, but the reason drops to null rather than taking down the page.
+    site_id = await seed_site(engine)
+    await add_enhanced_version(engine, site_id)
+    await add_check(engine, site_id, outcome="update_pending",
+                    detail={"pending_since": SINCE.isoformat(), "pending_reason": 123})
+    async with api_client(engine) as client:
+        response = await client.get(f"/api/sites/{HOST}")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["update"]["state"] == "pending"
+    assert body["update"]["reason"] is None
+
+
+async def test_pending_responses_omit_operational_fields(engine):
+    # Drive a real update_pending closeout so the served detail is exactly what
+    # the writer records, not a hand picked safe subset. The site response echoes
+    # the newest check's detail verbatim, so a provider, model, token, or cost
+    # internal that ever slipped into that write would surface here.
+    site_id = await seed_site(engine)
+    await _seed_full_version(engine, site_id)
+    await backdate(engine, site_id)
+    await close_run(
+        engine, site_id,
+        make_run(text="brand new deterministic", state="none", degraded="llm_failed",
+                 generation_changed=True),
+        started_at=utcnow(),
+    )
+    async with api_client(engine) as client:
+        site_resp = await client.get(f"/api/sites/{HOST}")
+        progress_raw = (await client.get(f"/api/sites/{HOST}/progress")).text
+    assert site_resp.json()["update"]["state"] == "pending"
+    site_raw = site_resp.text
+    for banned in ("provider", "model", "token", "cost"):
+        assert banned not in site_raw
+        assert banned not in progress_raw
 
 
 async def test_get_site_unknown_host_404(engine):
@@ -1219,6 +1361,34 @@ async def test_progress_route_degraded_initial_partial_crawl(engine):
     body = response.json()
     assert body["state"] == "degraded"
     assert body["outcome"]["degraded_reason"] == "partial_crawl"
+
+
+async def test_progress_route_update_pending_maps_to_succeeded(engine):
+    # A pending update is a terminal success for the run that produced it: the
+    # newest check has no degraded reason, so the progress view reports succeeded
+    # with the served file still ready.
+    site_id = await seed_site(engine)
+    await add_enhanced_version(engine, site_id)
+    await add_check(engine, site_id, outcome="update_pending", reason=None,
+                    detail={"pending_since": SINCE.isoformat(), "pending_reason": "llm_failed"})
+    async with api_client(engine) as client:
+        body = (await client.get("/api/sites/site.test/progress")).json()
+    assert body["state"] == "succeeded"
+    assert body["version_ready"] is True
+
+
+async def test_progress_route_update_pending_with_reason_is_degraded(engine):
+    # A pending update whose check carries a degraded reason maps to degraded,
+    # the same as any other reason bearing terminal check.
+    site_id = await seed_site(engine)
+    await add_enhanced_version(engine, site_id)
+    await add_check(engine, site_id, outcome="update_pending", reason="partial_crawl",
+                    detail={"pending_since": SINCE.isoformat(), "pending_reason": "budget_hit"})
+    async with api_client(engine) as client:
+        body = (await client.get("/api/sites/site.test/progress")).json()
+    assert body["state"] == "degraded"
+    assert body["outcome"]["degraded_reason"] == "partial_crawl"
+    assert body["version_ready"] is True
 
 
 async def test_progress_route_superseded_falls_through_to_check(engine):

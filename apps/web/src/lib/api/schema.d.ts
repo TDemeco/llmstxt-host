@@ -381,17 +381,17 @@ export interface components {
         /** UpdateInfo */
         UpdateInfo: {
             /** Next Retry At */
-            next_retry_at?: null;
+            next_retry_at?: string | null;
             /** Pending Since */
-            pending_since?: null;
+            pending_since?: string | null;
             /** Reason */
-            reason?: null;
+            reason?: string | null;
             /**
              * State
              * @default current
-             * @constant
+             * @enum {string}
              */
-            state: "current";
+            state: "current" | "pending";
         };
         /** ValidationError */
         ValidationError: {

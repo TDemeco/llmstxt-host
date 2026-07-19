@@ -1,3 +1,4 @@
+import { PendingUpdateBanner } from "@/components/PendingUpdateBanner";
 import { SubmitForm } from "@/components/SubmitForm";
 import { serverApi } from "@/lib/api/server";
 import { siteCopy, trackedNoticeText } from "@/lib/copy";
@@ -59,11 +60,14 @@ export default async function SitePage({ params, searchParams }: SitePageProps) 
       },
     );
     body = (
-      <ReadyFileView
-        host={host}
-        initialSite={data}
-        initialFileText={typeof fileText === "string" ? fileText : null}
-      />
+      <>
+        <PendingUpdateBanner update={data.update} />
+        <ReadyFileView
+          host={host}
+          initialSite={data}
+          initialFileText={typeof fileText === "string" ? fileText : null}
+        />
+      </>
     );
   }
 
