@@ -384,7 +384,7 @@ def test_parsed_synthesis_always_survives_the_render_gate(site_name, summary, se
     if optional:
         sections.append({"name": "Optional", "optional": True, "urls": optional})
     payload = json.dumps({"site_name": site_name, "summary": summary, "sections": sections})
-    parsed = parse_synthesis(payload, keep_urls=keep, optional_urls=optional)
+    parsed = parse_synthesis(payload, keep + optional)
     manifest = build_synthesized_manifest(crawl, classified, descriptions, parsed)
     text = render_validated(manifest)  # raises RenderInvalid if the gate rejects
     assert text.startswith("# ")

@@ -470,9 +470,21 @@ class _RecordingRunner:
         self.operation_ids: list[UUID] = []
 
     async def run(
-        self, *, site_id: int, job_id: int, operation: ModelOperation[Any]
+        self,
+        *,
+        site_id: int,
+        job_id: int,
+        operation: ModelOperation[Any],
+        reserve_tokens: int = 0,
+        reserve_micros: int = 0,
     ) -> ModelResult[Any]:
-        result = await self._runner.run(site_id=site_id, job_id=job_id, operation=operation)
+        result = await self._runner.run(
+            site_id=site_id,
+            job_id=job_id,
+            operation=operation,
+            reserve_tokens=reserve_tokens,
+            reserve_micros=reserve_micros,
+        )
         self.operation_ids.append(result.operation_id)
         return result
 
@@ -537,26 +549,24 @@ class SynthesizeRun:
 
 def _synthesis_inputs(
     crawl_result: CrawlResult, classify_result: ClassifyResult
-) -> tuple[list[SynthesisInput], list[str], list[str], dict[str, str]]:
+) -> tuple[list[SynthesisInput], list[str], dict[str, str]]:
     decisions = classify_result.decisions
     survivors = [
         page for page in crawl_result.pages if decisions[page.url].disposition in ("keep", "optional")
     ]
     descriptions = {page.url: collapse_whitespace(page.extract.meta_description) for page in survivors}
-    keep_urls = [page.url for page in survivors if decisions[page.url].disposition == "keep"]
-    optional_urls = [page.url for page in survivors if decisions[page.url].disposition == "optional"]
+    eligible = [page.url for page in survivors]
     inputs = [
         SynthesisInput(
             url=page.url,
             title=page.extract.title,
             description=descriptions[page.url],
             bucket=decisions[page.url].bucket,
-            optional=decisions[page.url].disposition == "optional",
             score=decisions[page.url].score,
         )
         for page in survivors
     ]
-    return inputs, keep_urls, optional_urls, descriptions
+    return inputs, eligible, descriptions
 
 
 async def run_synthesize(
@@ -571,7 +581,7 @@ async def run_synthesize(
     try:
         for case in cases:
             crawl_result, classify_result = _rebuild(case)
-            inputs, keep_urls, optional_urls, descriptions = _synthesis_inputs(crawl_result, classify_result)
+            inputs, eligible, descriptions = _synthesis_inputs(crawl_result, classify_result)
             if not inputs:
                 continue
             request = build_synthesis_request(
@@ -581,7 +591,7 @@ async def run_synthesize(
                 tier="synthesize",
                 purpose="site_synthesis",
                 request=request,
-                parse=lambda text, k=keep_urls, o=optional_urls: parse_synthesis(text, k, o),
+                parse=lambda text, e=eligible: parse_synthesis(text, e),
                 max_output_tokens=settings.llm_synthesize_output_tokens,
                 input_cost_micros_per_million=candidate.input_micros_per_million,
                 output_cost_micros_per_million=candidate.output_micros_per_million,

@@ -10,7 +10,7 @@ import hashlib
 import json
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Callable, Generic, Literal, Protocol, TypeVar
+from typing import Any, Callable, Generic, Literal, Protocol, TypeVar
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ValidationError
@@ -126,6 +126,26 @@ def _clamped_cost(value: int) -> int:
     return min(max(value, 0), _COST_CEILING)
 
 
+def estimate_reservation(operation: ModelOperation[Any]) -> tuple[int, int]:
+    # The reserved tokens and estimated micros for one call, from the exact
+    # canonical request run() dispatches. Building a synthesis operation with
+    # placeholder descriptions and passing it here reserves against every fixed
+    # part of that request, not just the page fields, so a small eligible set
+    # never underbooks the real synthesis call.
+    request = replace(operation.request, max_output_tokens=operation.max_output_tokens)
+    input_upper_bound = len(_canonical_request(request).encode("utf-8"))
+    reserved_tokens = input_upper_bound + operation.max_output_tokens
+    estimated_cost = _clamped_cost(
+        _rate_cost(
+            input_upper_bound,
+            operation.max_output_tokens,
+            operation.input_cost_micros_per_million,
+            operation.output_cost_micros_per_million,
+        )
+    )
+    return reserved_tokens, estimated_cost
+
+
 class LLMRunner:
     def __init__(self, engine: AsyncEngine, client: DispatchClient, settings: Settings) -> None:
         self._engine = engine
@@ -133,28 +153,26 @@ class LLMRunner:
         self._settings = settings
 
     async def run(
-        self, *, site_id: int, job_id: int, operation: ModelOperation[T]
+        self,
+        *,
+        site_id: int,
+        job_id: int,
+        operation: ModelOperation[T],
+        reserve_tokens: int = 0,
+        reserve_micros: int = 0,
     ) -> ModelResult[T]:
+        if reserve_tokens < 0 or reserve_micros < 0:
+            raise ValueError("reserve must be non negative")
         operation_id = uuid4()
         # Carry the configured output ceiling to the wire, so a provider cannot
         # legally bill for more output than the reservation accounted for.
         request = replace(
             operation.request, max_output_tokens=operation.max_output_tokens
         )
-        canonical = _canonical_request(request).encode("utf-8")
-        input_hash = hashlib.sha256(canonical).hexdigest()
-        # Byte length of the serialized request is a conservative upper bound on
-        # input tokens. Bytes always outnumber tokens, so this never underbooks.
-        input_upper_bound = len(canonical)
-        reserved_tokens = input_upper_bound + operation.max_output_tokens
-        estimated_cost = _clamped_cost(
-            _rate_cost(
-                input_upper_bound,
-                operation.max_output_tokens,
-                operation.input_cost_micros_per_million,
-                operation.output_cost_micros_per_million,
-            )
-        )
+        input_hash = hashlib.sha256(
+            _canonical_request(request).encode("utf-8")
+        ).hexdigest()
+        reserved_tokens, estimated_cost = estimate_reservation(operation)
 
         mode = self._tier_mode(operation.tier)
         include_reasoning = True
@@ -173,6 +191,8 @@ class LLMRunner:
                 input_hash=input_hash,
                 reserved_tokens=reserved_tokens,
                 estimated_cost=estimated_cost,
+                reserve_tokens=reserve_tokens,
+                reserve_micros=reserve_micros,
             )
             if row_id is None:
                 return ModelUnavailable("budget_hit", None, operation_id, attempt, halt_job=True)
@@ -244,6 +264,8 @@ class LLMRunner:
         input_hash: str,
         reserved_tokens: int,
         estimated_cost: int,
+        reserve_tokens: int = 0,
+        reserve_micros: int = 0,
     ) -> int | None:
         settings = self._settings
         async with AsyncSession(self._engine, expire_on_commit=False) as session:
@@ -258,10 +280,15 @@ class LLMRunner:
                 started_at = utcnow()
                 used = await self._job_tokens(session, job_id)
                 daily = await self._daily_cost(session, started_at)
+                # The reserve keeps room for a later call this job will make. On
+                # micros it guards the synthesis call against this same job's
+                # describe pass draining the shared daily pool. It cannot guard
+                # against another job draining that pool, no reserve for one job
+                # can, so that residual falls back like any other refused call.
                 skip = (
-                    used + reserved_tokens > settings.llm_generation_token_budget
+                    used + reserved_tokens + reserve_tokens > settings.llm_generation_token_budget
                     or settings.llm_daily_budget_micros <= 0
-                    or daily + estimated_cost > settings.llm_daily_budget_micros
+                    or daily + estimated_cost + reserve_micros > settings.llm_daily_budget_micros
                 )
                 row = LlmCall(
                     site_id=site_id,

@@ -22,7 +22,7 @@ from api.description_cache import (
     read_description_cache,
     write_description_batch,
 )
-from api.llm_runner import ModelOperation, ModelResult, ModelSuccess
+from api.llm_runner import ModelOperation, ModelResult, ModelSuccess, estimate_reservation
 from llmstxt_core.classify import ClassifyResult
 from llmstxt_core.describe import (
     DESCRIPTION_MAX_CHARS,
@@ -56,7 +56,13 @@ _RunnerT = TypeVar("_RunnerT", bound=BaseModel)
 
 class ModelRunner(Protocol):
     async def run(
-        self, *, site_id: int, job_id: int, operation: ModelOperation[_RunnerT]
+        self,
+        *,
+        site_id: int,
+        job_id: int,
+        operation: ModelOperation[_RunnerT],
+        reserve_tokens: int = 0,
+        reserve_micros: int = 0,
     ) -> ModelResult[_RunnerT]: ...
 
 
@@ -69,10 +75,10 @@ class DescriptionPass:
     generated_count: int
     fallback_urls: frozenset[str]
     reasons: tuple[Literal["budget_hit", "llm_failed"], ...]
-    # True when model work stopped for the whole run, either because the budget
-    # was exhausted or a provider wide failure halted it. The synthesis step
-    # reads this to skip a dispatch that would only fail or budget skip again.
-    halted: bool
+    # True only when a provider wide failure halted the run, never on a plain
+    # budget stop. Synthesis may still run past a budget stop because the reserve
+    # kept room for it, but past a provider halt the call would only fail again.
+    provider_halted: bool
 
 
 @dataclass(frozen=True)
@@ -129,6 +135,8 @@ async def describe_pages(
     site_id: int,
     job_id: int,
     batch_size: int,
+    reserve_tokens: int = 0,
+    reserve_micros: int = 0,
 ) -> DescriptionPass:
     """Resolve a final description for every surviving page.
 
@@ -185,6 +193,7 @@ async def describe_pages(
             misses.append(item)
 
     stop = False
+    provider_halted = False
     for batch in _batches(misses, batch_size):
         if stop:
             for item in batch:
@@ -195,6 +204,8 @@ async def describe_pages(
             site_id=site_id,
             job_id=job_id,
             operation=_operation(settings, batch, batch_urls, batch_size),
+            reserve_tokens=reserve_tokens,
+            reserve_micros=reserve_micros,
         )
         if isinstance(result, ModelSuccess):
             valid = result.value.valid
@@ -220,9 +231,13 @@ async def describe_pages(
         if result.reason not in reasons:
             reasons.append(result.reason)
         # A budget stop or a provider wide failure ends model work for this run.
-        # An isolated failure only loses its own batch.
+        # An isolated failure only loses its own batch. Only a provider halt
+        # blocks the later synthesis call, so track that cause on its own: a
+        # budget stop returns halt_job too, so read the reason to tell them apart.
         if result.reason == "budget_hit" or result.halt_job:
             stop = True
+        if result.halt_job and result.reason == "llm_failed":
+            provider_halted = True
         for item in batch:
             fall_back(item)
 
@@ -234,7 +249,7 @@ async def describe_pages(
         generated_count=generated_count,
         fallback_urls=frozenset(fallback_urls),
         reasons=tuple(reasons),
-        halted=stop,
+        provider_halted=provider_halted,
     )
 
 
@@ -290,7 +305,13 @@ def unattempted_enhancement_detail(reason: str) -> dict[str, Any]:
             "generated": 0,
             "fallback": 0,
         },
-        "synthesize": {"model": None, "attempted": False, "succeeded": False},
+        "synthesize": {
+            "model": None,
+            "attempted": False,
+            "succeeded": False,
+            "pruned": 0,
+            "pruned_urls": [],
+        },
     }
 
 
@@ -304,15 +325,13 @@ def _synthesize_operation(
     survivors = [
         page for page in crawl_result.pages if decisions[page.url].disposition in ("keep", "optional")
     ]
-    keep_urls = [page.url for page in survivors if decisions[page.url].disposition == "keep"]
-    optional_urls = [page.url for page in survivors if decisions[page.url].disposition == "optional"]
+    eligible = [page.url for page in survivors]
     inputs = [
         SynthesisInput(
             url=page.url,
             title=page.extract.title,
             description=descriptions[page.url],
             bucket=decisions[page.url].bucket,
-            optional=decisions[page.url].disposition == "optional",
             score=decisions[page.url].score,
         )
         for page in survivors
@@ -327,7 +346,7 @@ def _synthesize_operation(
         tier="synthesize",
         purpose="site_synthesis",
         request=request,
-        parse=lambda text: parse_synthesis(text, keep_urls, optional_urls),
+        parse=lambda text: parse_synthesis(text, eligible),
         max_output_tokens=settings.llm_synthesize_output_tokens,
         input_cost_micros_per_million=settings.llm_synthesize_input_micros_per_million,
         output_cost_micros_per_million=settings.llm_synthesize_output_micros_per_million,
@@ -342,6 +361,7 @@ def build_enhancement_detail(
     describe_attempted: bool,
     synthesize_attempted: bool,
     synthesize_succeeded: bool,
+    pruned_urls: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Assemble the enhancement detail that persistence stores on the version.
 
@@ -349,7 +369,9 @@ def build_enhancement_detail(
     drift. A tier that never ran reports its model as `None` and its counts as
     zero, and the provider is `None` only when neither tier was attempted. The
     reasons are canonicalized here so an integration that hands them in raw still
-    stores them in publication precedence with no repeats.
+    stores them in publication precedence with no repeats. `pruned_urls` records
+    the eligible pages the model left out of the outline, empty on every path
+    that did not run a successful synthesis.
     """
     return {
         "reasons": list(_ordered_reasons(set(reasons))),
@@ -368,6 +390,8 @@ def build_enhancement_detail(
             "model": settings.llm_synthesize_model if synthesize_attempted else None,
             "attempted": synthesize_attempted,
             "succeeded": synthesize_succeeded,
+            "pruned": len(pruned_urls),
+            "pruned_urls": list(pruned_urls),
         },
     }
 
@@ -388,6 +412,28 @@ async def enhance(
     to publish deterministic fallback. Successful describe batches are already
     cached by `describe_pages`, so a synthesis miss never wastes that spend.
     """
+    decisions = classify_result.decisions
+    eligible = [
+        page.url
+        for page in crawl_result.pages
+        if decisions[page.url].disposition in ("keep", "optional")
+    ]
+    # Reserve budget for the single synthesis call before describe starts
+    # spending it. The probe fills every description to the ship cap
+    # (DESCRIPTION_MAX_CHARS characters of "x"), so counted in characters the
+    # reserve is never below what the real, shorter descriptions will need.
+    # Counted in bytes it can still fall short, because a real description can
+    # serialize to more bytes than its character count in two ways: a multibyte
+    # script (CJK, emoji), or plain ASCII carrying many quotes, backslashes, or
+    # control characters that the JSON encoder escapes. Either way, a site under
+    # budget pressure can have synthesis refused and fall back to the
+    # deterministic file like any other refusal. That residual is bounded, the
+    # same shape as the shared daily budget residual the runner already
+    # documents.
+    placeholder = {url: "x" * DESCRIPTION_MAX_CHARS for url in eligible}
+    synth_probe = _synthesize_operation(settings, crawl_result, classify_result, placeholder)
+    reserve_tokens, reserve_micros = estimate_reservation(synth_probe)
+
     describe = await describe_pages(
         engine=engine,
         runner=runner,
@@ -397,22 +443,19 @@ async def enhance(
         site_id=site_id,
         job_id=job_id,
         batch_size=settings.llm_describe_batch_size,
+        reserve_tokens=reserve_tokens,
+        reserve_micros=reserve_micros,
     )
     found: set[DegradedReason] = set()
     found.update(describe.reasons)
     if crawl_result.truncated_pages:
         found.add("truncated_content")
 
-    decisions = classify_result.decisions
-    eligible = [
-        page.url
-        for page in crawl_result.pages
-        if decisions[page.url].disposition in ("keep", "optional")
-    ]
     describe_attempted = bool(describe.needed_urls)
-    # An empty eligible set can never satisfy the exact set equality synthesis
-    # enforces, so dispatching it would burn a call that always fails to parse.
-    synthesize_attempted = not describe.halted and bool(eligible)
+    # The reserve justifies running synthesis past a budget stop, but past a
+    # provider halt the call would only fail again, and an empty eligible set has
+    # nothing to section, so skip in both those cases.
+    synthesize_attempted = bool(eligible) and not describe.provider_halted
     synthesis: SynthesisResponse | None = None
     if synthesize_attempted:
         result = await runner.run(
@@ -442,6 +485,10 @@ async def enhance(
     # A structurally valid synthesis that still renders a bad file is our bug, so
     # this raises rather than quietly dropping to deterministic output.
     text = render_validated(manifest)
+    # The eligible pages the model left out of every section. Recorded so a run
+    # can be reviewed for excessive pruning without running the model again.
+    placed = {url for section in synthesis.sections for url in section.urls}
+    pruned_urls = sorted(set(eligible) - placed)
     state = enhancement_state(
         needed=set(describe.needed_urls),
         fallback=set(describe.fallback_urls),
@@ -454,6 +501,7 @@ async def enhance(
         describe_attempted=describe_attempted,
         synthesize_attempted=synthesize_attempted,
         synthesize_succeeded=True,
+        pruned_urls=pruned_urls,
     )
     candidate = RenderCandidate(
         text=text,
