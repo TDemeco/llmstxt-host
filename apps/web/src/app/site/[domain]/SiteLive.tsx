@@ -1,7 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
+import { FilePanel } from "@/components/FilePanel";
 import { OutcomeNotice } from "@/components/OutcomeNotice";
 import { ProgressStepper } from "@/components/ProgressStepper";
 import { api } from "@/lib/api/client";
@@ -11,18 +12,53 @@ import { useSiteProgress, type SiteProgress } from "@/lib/useSiteProgress";
 
 type SiteInfo = components["schemas"]["SiteInfo"];
 
-// The stable address every finished file answers on. Shown as a minimal note
-// for now, replaced later by the full file panel. Rendered by both the server
-// component and the live view so a page that loads ready and a run that finishes
-// mid view land on the same thing.
-export function ReadyPlaceholder({ host }: { host: string }) {
-  const href = `/api/sites/${encodeURIComponent(host)}/llms.txt`;
+// A run that finished while the visitor watched has a file now but no server
+// snapshot of it, so fetch both the fresh metadata and the raw text and hand
+// them to the same panel the server renders. A degraded run still published a
+// file, so this path covers it too. While the fetch is in flight, or if it
+// stumbles, the raw address is always there to fall back on.
+function ReadyFile({ host }: { host: string }) {
+  const [loaded, setLoaded] = useState<{ site: SiteInfo; fileText: string } | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function load() {
+      try {
+        const [siteRes, textRes] = await Promise.all([
+          api.GET("/api/sites/{host}", { params: { path: { host } } }),
+          api.GET("/api/sites/{host}/llms.txt", {
+            params: { path: { host } },
+            parseAs: "text",
+          }),
+        ]);
+        if (cancelled) return;
+        if (siteRes.data && typeof textRes.data === "string") {
+          setLoaded({ site: siteRes.data, fileText: textRes.data });
+        } else {
+          setFailed(true);
+        }
+      } catch {
+        if (!cancelled) setFailed(true);
+      }
+    }
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, [host]);
+
+  if (loaded) {
+    return <FilePanel site={loaded.site} fileText={loaded.fileText} />;
+  }
+
   return (
     <div className="flex w-full max-w-xl flex-col gap-3">
-      <h1 className="text-2xl font-semibold">{siteCopy.readyHeading}</h1>
-      <p className="text-neutral-600 dark:text-neutral-400">{siteCopy.readyBody}</p>
+      <p className="text-neutral-600 dark:text-neutral-400">
+        {failed ? siteCopy.readyBody : siteCopy.preparingFile}
+      </p>
       <a
-        href={href}
+        href={`/api/sites/${encodeURIComponent(host)}/llms.txt`}
         className="text-sm font-medium underline underline-offset-4 hover:no-underline"
       >
         {siteCopy.readyLinkLabel}
@@ -95,7 +131,7 @@ function LiveView({ host, initialSite, onRetried }: LiveViewProps) {
   const view = viewFor(progress, initialSite);
 
   if (view === "ready") {
-    return <ReadyPlaceholder host={host} />;
+    return <ReadyFile host={host} />;
   }
 
   if (view === "failed") {

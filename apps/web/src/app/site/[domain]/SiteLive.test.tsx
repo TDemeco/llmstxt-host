@@ -2,6 +2,7 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { filePanelCopy } from "@/lib/copy";
 import type { components } from "@/lib/api/schema";
 import { jobFailureCopy, progressStepCopy, siteCopy, submitErrorText } from "@/lib/copy";
 import type { SiteProgress } from "@/lib/useSiteProgress";
@@ -9,17 +10,19 @@ import type { SiteProgress } from "@/lib/useSiteProgress";
 import { SiteLive } from "./SiteLive";
 
 type SiteInfo = components["schemas"]["SiteInfo"];
+type VersionInfo = components["schemas"]["VersionInfo"];
 
-const { useSiteProgressMock, postMock } = vi.hoisted(() => ({
+const { useSiteProgressMock, postMock, getMock } = vi.hoisted(() => ({
   useSiteProgressMock: vi.fn(),
   postMock: vi.fn(),
+  getMock: vi.fn(),
 }));
 
 vi.mock("@/lib/useSiteProgress", () => ({
   useSiteProgress: useSiteProgressMock,
 }));
 vi.mock("@/lib/api/client", () => ({
-  api: { POST: postMock },
+  api: { POST: postMock, GET: getMock },
 }));
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
@@ -159,12 +162,25 @@ describe("SiteLive", () => {
     expect(screen.queryByText(siteCopy.retryHint)).not.toBeInTheDocument();
   });
 
-  it("shows the ready placeholder with the raw file link once a version is ready", () => {
+  it("fetches the file and renders the panel once a version is ready", async () => {
+    const version: VersionInfo = {
+      number: 1,
+      created_at: "2026-07-18T12:00:00Z",
+      generator_version: "1.0.0",
+      trigger: "submit",
+      degraded_reason: null,
+    };
+    getMock.mockImplementation((path: string) => {
+      if (path === "/api/sites/{host}") {
+        return Promise.resolve({ data: siteInfo({ current_version: version }) });
+      }
+      return Promise.resolve({ data: "# Example llms" });
+    });
     useSiteProgressMock.mockReturnValue(siteProgress({ versionReady: true }));
     render(<SiteLive host="example.com" initialSite={siteInfo()} />);
 
-    expect(screen.getByText(siteCopy.readyHeading)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: siteCopy.readyLinkLabel })).toHaveAttribute(
+    expect(await screen.findByText("# Example llms")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: filePanelCopy.rawLinkLabel })).toHaveAttribute(
       "href",
       "/api/sites/example.com/llms.txt",
     );

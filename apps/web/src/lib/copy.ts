@@ -128,11 +128,10 @@ export function degradedText(reason: string): string {
 // The words live here with the rest of the product copy.
 export const siteCopy = {
   notFoundHeading: "We are not tracking that site yet",
-  notFoundBody: "Head back and enter its address to start generating an llms.txt for it.",
-  notFoundHomeLink: "Back to the start",
-  readyHeading: "This site's llms.txt is ready",
+  notFoundBody: "Enter its address below to generate one now.",
   readyBody: "The generated file lives at its stable address.",
   readyLinkLabel: "Open the raw llms.txt",
+  preparingFile: "Preparing the file.",
   retryLabel: "Try again",
   reconnectingHint: "Connection hiccup, retrying.",
   retryHint: "You can start another run now instead of waiting for the next automatic attempt.",
@@ -141,15 +140,38 @@ export const siteCopy = {
   retryHintPolicy: "If the site later allows crawlers, you can start another run here.",
 };
 
-// The banner shown when someone resubmits a site we already track. Formatted in
-// UTC so the sentence reads the same wherever the server renders it.
-export function trackedNoticeText(nextCheckAt: string): string {
-  const formatted = new Intl.DateTimeFormat("en-US", {
+// One UTC formatter for every server rendered timestamp, so the same instant
+// reads identically wherever the page renders.
+function formatUtc(iso: string): string {
+  return new Intl.DateTimeFormat("en-US", {
     dateStyle: "medium",
     timeStyle: "short",
     timeZone: "UTC",
-  }).format(new Date(nextCheckAt));
-  return `We already track this site. The next check is scheduled for ${formatted} UTC.`;
+  }).format(new Date(iso));
+}
+
+// The banner shown when someone resubmits a site we already track.
+export function trackedNoticeText(nextCheckAt: string): string {
+  return `We already track this site. The next check is scheduled for ${formatUtc(nextCheckAt)} UTC.`;
+}
+
+// The words on the finished file panel. Grouped here so the component stays copy
+// free like the rest of the product surface.
+export const filePanelCopy = {
+  machineGeneratedLabel: "Unofficial, machine generated",
+  copyButton: "Copy",
+  copyConfirmation: "Copied to clipboard",
+  downloadButton: "Download",
+  rawLinkLabel: "Open the raw file",
+  formatChecked: "Checked against the llms.txt format before publishing.",
+};
+
+export function generatedAtText(createdAt: string): string {
+  return `Generated ${formatUtc(createdAt)} UTC`;
+}
+
+export function nextCheckText(nextCheckAt: string): string {
+  return `Next check scheduled for ${formatUtc(nextCheckAt)} UTC.`;
 }
 
 export type EnhancementState = "none" | "partial" | "full";

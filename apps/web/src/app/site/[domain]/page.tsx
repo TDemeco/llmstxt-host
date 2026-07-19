@@ -1,9 +1,9 @@
-import Link from "next/link";
-
+import { FilePanel } from "@/components/FilePanel";
+import { SubmitForm } from "@/components/SubmitForm";
 import { serverApi } from "@/lib/api/server";
 import { siteCopy, trackedNoticeText } from "@/lib/copy";
 
-import { ReadyPlaceholder, SiteLive } from "./SiteLive";
+import { SiteLive } from "./SiteLive";
 
 type SitePageProps = {
   params: Promise<{ domain: string }>;
@@ -20,26 +20,37 @@ export default async function SitePage({ params, searchParams }: SitePageProps) 
   });
 
   if (!data) {
-    // A 404 means we simply do not track this site yet, which is a normal path
-    // that invites the visitor to submit it. Any other error is a real failure,
-    // so let it reach the error boundary rather than tell them to resubmit.
+    // A 404 means we simply do not track this site yet, which is a normal path.
+    // Rather than a dead end, offer the submit form prefilled with what they
+    // typed so one click starts the run. Any other error is a real failure, so
+    // let it reach the error boundary instead of inviting a resubmit.
     if (response.status !== 404) {
       throw new Error(`Failed to load site ${host}: ${response.status}`);
     }
     return (
       <main className="flex min-h-screen flex-col items-center justify-center px-6 py-16">
-        <div className="flex w-full max-w-xl flex-col items-center gap-4 text-center">
+        <div className="flex w-full max-w-xl flex-col items-center gap-6 text-center">
           <h1 className="text-2xl font-semibold sm:text-3xl">{siteCopy.notFoundHeading}</h1>
           <p className="text-neutral-600 dark:text-neutral-400">{siteCopy.notFoundBody}</p>
-          <Link href="/" className="text-sm font-medium underline underline-offset-4">
-            {siteCopy.notFoundHomeLink}
-          </Link>
+          <SubmitForm initialUrl={host} />
         </div>
       </main>
     );
   }
 
   const tracked = sp.tracked !== undefined;
+
+  // A site with a published version renders the file straight away. The raw text
+  // is served as text/plain, so read it with parseAs "text" or openapi-fetch
+  // would try to JSON.parse the Markdown and throw.
+  let body = <SiteLive host={host} initialSite={data} />;
+  if (data.current_version) {
+    const { data: fileText } = await serverApi.GET("/api/sites/{host}/llms.txt", {
+      params: { path: { host } },
+      parseAs: "text",
+    });
+    body = <FilePanel site={data} fileText={fileText ?? ""} />;
+  }
 
   return (
     <main className="flex min-h-screen flex-col items-center px-6 py-16">
@@ -52,11 +63,7 @@ export default async function SitePage({ params, searchParams }: SitePageProps) 
             {trackedNoticeText(data.next_check_at)}
           </div>
         ) : null}
-        {data.current_version ? (
-          <ReadyPlaceholder host={host} />
-        ) : (
-          <SiteLive host={host} initialSite={data} />
-        )}
+        {body}
       </div>
     </main>
   );
