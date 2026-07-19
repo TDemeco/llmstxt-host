@@ -280,6 +280,24 @@ def _unusable_page(page: CrawledPage) -> bool:
     return not (extract.title or extract.truncated_text or extract.headings or page.links)
 
 
+# A page can be gone in three final ways: the site returns 404, returns 410, or
+# names a different URL as its canonical and that URL took its place.
+LossKind = Literal["http_404", "http_410", "canonical_replacement"]
+
+
+@dataclass(frozen=True)
+class PermanentLoss:
+    # A linked page the site says is gone for good.
+    url: str
+    kind: LossKind
+    # The URL actually served, when a redirect moved the request. None when the
+    # requested URL was already the final one. A recheck can then match a stored
+    # page by either form.
+    final_url: str | None = None
+    # For a canonical replacement, the live URL that took over. None otherwise.
+    replacement: str | None = None
+
+
 @dataclass
 class CrawlResult:
     pages: list[CrawledPage]
@@ -313,6 +331,9 @@ class CrawlResult:
     # page_cap, this only means the site outgrew the budget, so it is a plain
     # counter and never marks the run degraded.
     frontier_dropped: int = 0
+    # Linked pages the site reports permanently gone: 404, 410, or replaced by
+    # a canonical.
+    permanent_losses: list[PermanentLoss] = field(default_factory=list)
 
 
 class _Crawl:
@@ -360,6 +381,10 @@ class _Crawl:
         self.prefix_counts: dict[str, int] = {}
         self.robots: dict[str, Protego] = {}
         self.errors: list[tuple[str, str]] = []
+        self.permanent_losses: list[PermanentLoss] = []
+        # For each fetched page whose in-scope canonical names a different URL:
+        # (requested form, canonical target), keyed by the page's final URL.
+        self.canonical_declarations: dict[str, tuple[str, str]] = {}
         self.diagnostics: list[tuple[str, str]] = []
         self.non_html: list[tuple[str, str]] = []
         self.discovered = 0
@@ -760,7 +785,7 @@ class _Crawl:
             return
         if outcome is None:
             return
-        page = await self._keep(outcome)
+        page = await self._keep(outcome, requested=url, record_losses=True)
         if page is None:
             return
         self.pages.append(page)
@@ -787,7 +812,10 @@ class _Crawl:
             # A redirect that lands back on the primary host proves the sibling
             # is the same site.
             confirmed = _host(final) == self.primary_host
-            page = await self._keep(outcome)
+            # A sibling probe never records losses: its URLs are never in a
+            # published manifest, and a host that may be dropped a moment later
+            # must not pollute the evidence.
+            page = await self._keep(outcome, requested=url, record_losses=False)
             if not confirmed and page is not None:
                 canonical = self._canonical_of(page, final)
                 confirmed = canonical is not None and _host(canonical) == self.primary_host
@@ -841,8 +869,18 @@ class _Crawl:
             await self._emit()
         return outcome
 
-    async def _keep(self, response: FetchedResponse) -> CrawledPage | None:
+    async def _keep(self, response: FetchedResponse, requested: str, record_losses: bool) -> CrawledPage | None:
         final = _normalize(response.url)
+        if response.status in (404, 410) and record_losses:
+            # A page the site says is gone for good. A final fact, not a fetch
+            # failure, so it never marks the crawl partial.
+            kind: LossKind = "http_404" if response.status == 404 else "http_410"
+            self.permanent_losses.append(PermanentLoss(
+                url=requested,
+                kind=kind,
+                final_url=final if final != requested else None,
+            ))
+            return None
         if response.status >= 400:
             self.errors.append((final, f"HTTP {response.status}"))
             return None
@@ -857,10 +895,18 @@ class _Crawl:
         if final in self.final_seen:
             return None
         page = await self._build_page(final, response)
+        canonical = self._canonical_of(page, final)
+        in_scope_canonical = canonical if canonical is not None and self._in_scope(canonical) else None
+        if record_losses and in_scope_canonical is not None and in_scope_canonical != final:
+            # This page names another in-scope URL as its canonical. Whether that
+            # becomes a replacement is decided at crawl end, when the kept set is
+            # known. Recorded before any early return that drops this page, since
+            # the pages dropped here are exactly the ones that matter.
+            self.canonical_declarations.setdefault(final, (requested, in_scope_canonical))
         if _unusable_page(page):
             # Empty extract, nothing to render. Drop it and keep crawling.
             return None
-        identity = self._identity(page, final)
+        identity = in_scope_canonical or final
         if identity in self.identities:
             # Same content already kept under another URL, whether or not that
             # canonical target was itself fetched.
@@ -890,14 +936,6 @@ class _Crawl:
             truncated=response.truncated,
         )
 
-    def _identity(self, page: CrawledPage, final: str) -> str:
-        # Two URLs that name the same in-scope canonical are one page. Fall back
-        # to the URL itself when there is no usable in-scope canonical.
-        canonical = self._canonical_of(page, final)
-        if canonical is not None and self._in_scope(canonical):
-            return canonical
-        return final
-
     def _canonical_of(self, page: CrawledPage, base: str) -> str | None:
         raw = page.extract.canonical
         if not raw:
@@ -907,6 +945,19 @@ class _Crawl:
     def _result(self) -> CrawlResult:
         if self.limit_hit is None and len(self.pages) >= self.limits.page_cap:
             self.limit_hit = "page_cap"
+        kept_urls = {page.extract.url for page in self.pages}
+        for declared_final, (requested, target) in sorted(self.canonical_declarations.items()):
+            # A confirmed replacement: the page that declared this canonical
+            # dropped out of the kept set, and the target it named is live in it.
+            # A page still served under its own URL was not replaced, and an
+            # unfetched target is not confirmed live, so both conditions matter.
+            if declared_final not in kept_urls and target in kept_urls:
+                self.permanent_losses.append(PermanentLoss(
+                    url=requested,
+                    kind="canonical_replacement",
+                    final_url=declared_final if declared_final != requested else None,
+                    replacement=target,
+                ))
         return CrawlResult(
             pages=self.pages,
             root_url=self.root_url,
@@ -927,6 +978,7 @@ class _Crawl:
             # page that got dropped never counts.
             truncated_pages=[page.url for page in self.pages if page.truncated],
             frontier_dropped=self.frontier_dropped,
+            permanent_losses=self.permanent_losses,
         )
 
 

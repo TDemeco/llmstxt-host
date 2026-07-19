@@ -1,5 +1,6 @@
 import gzip
 import time
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -7,6 +8,7 @@ import pytest
 from llmstxt_core.classify import classify
 from llmstxt_core.discover import (
     CrawlResult,
+    PermanentLoss,
     _normalize,
     _parse_lastmod,
     _recency_rank,
@@ -96,6 +98,201 @@ async def run(routes, root="https://site.test/", limits=None):
         return await crawl(root, limits, fetcher=fetcher)
     finally:
         await fetcher.aclose()
+
+
+# --- permanent loss taxonomy ---
+
+ROOT = "https://site.test/"
+DEAD = "https://site.test/dead"
+GONE = "https://site.test/gone"
+MOVED = "https://site.test/moved"
+TARGET = "https://site.test/target"
+FORBIDDEN = "https://site.test/forbidden"
+BROKEN = "https://site.test/broken"
+NEW = "https://site.test/new"
+OLD = "https://site.test/old"
+ELSEWHERE_IN_SCOPE = "https://site.test/elsewhere"
+
+
+def html_page(links=None, canonical=None):
+    head = f'<link rel="canonical" href="{canonical}"/>' if canonical else ""
+    anchors = "".join(f'<a href="{url}">x</a>' for url in (links or []))
+    body = f"<html><head>{head}<title>T</title></head><body><p>hello world content here</p>{anchors}</body></html>"
+    return httpx.Response(200, text=body, headers={"content-type": "text/html"})
+
+
+def stub_page(canonical=None):
+    # A 200 shell with nothing to render: no title, no body text, no links.
+    # Only the canonical link sits in the head, so the page is dropped as
+    # unusable while still declaring where it went.
+    head = f'<link rel="canonical" href="{canonical}"/>' if canonical else ""
+    body = f"<html><head>{head}</head><body></body></html>"
+    return httpx.Response(200, text=body, headers={"content-type": "text/html"})
+
+
+def status_response(status):
+    return httpx.Response(status)
+
+
+def redirect_to(target):
+    return httpx.Response(301, headers={"location": target})
+
+
+def _host_path(url: str) -> str:
+    # The fake transport keys on host plus path, so a full URL in a loss test's
+    # routes maps down to the same key the handler builds from the request.
+    parts = urlsplit(url)
+    return (parts.hostname or "") + (parts.path or "/")
+
+
+async def crawl_with(routes, root=ROOT, limits=None):
+    keyed = {_host_path(url): response for url, response in routes.items()}
+    return await run(keyed, root=root, limits=limits)
+
+
+async def crawl_with_sibling_probe_404():
+    # Submit the apex, whose sitemap lists a www sibling page that 404s. The www
+    # URL is fetched as a sibling probe, not a primary page.
+    routes = {
+        "site.test/": html_page(),
+        "site.test/sitemap.xml": httpx.Response(200, text=sitemap("https://www.site.test/dead")),
+        "www.site.test/dead": httpx.Response(404),
+    }
+    return await run(routes)
+
+
+async def test_page_404_is_permanent_loss_not_error():
+    result = await crawl_with(routes={
+        ROOT: html_page(links=[DEAD]),
+        DEAD: status_response(404),
+    })
+    assert result.errors == []
+    assert result.permanent_losses == [PermanentLoss(url=DEAD, kind="http_404")]
+
+
+async def test_page_410_records_gone():
+    result = await crawl_with(routes={
+        ROOT: html_page(links=[GONE]),
+        GONE: status_response(410),
+    })
+    assert result.permanent_losses == [PermanentLoss(url=GONE, kind="http_410")]
+
+
+async def test_loss_carries_both_url_forms_across_a_redirect():
+    # Published manifests store a page under its final form, while a recheck
+    # asks for whatever URL a link carries. Recording both forms lets the
+    # publication side match either.
+    result = await crawl_with(routes={
+        ROOT: html_page(links=[MOVED]),
+        MOVED: redirect_to(TARGET),
+        TARGET: status_response(404),
+    })
+    assert result.permanent_losses == [
+        PermanentLoss(url=MOVED, kind="http_404", final_url=TARGET)
+    ]
+
+
+async def test_direct_loss_leaves_final_url_empty():
+    result = await crawl_with(routes={
+        ROOT: html_page(links=[DEAD]),
+        DEAD: status_response(404),
+    })
+    assert result.permanent_losses[0].final_url is None
+
+
+async def test_other_4xx_and_5xx_stay_errors():
+    result = await crawl_with(routes={
+        ROOT: html_page(links=[FORBIDDEN, BROKEN]),
+        FORBIDDEN: status_response(403),
+        BROKEN: status_response(500),
+    })
+    assert result.permanent_losses == []
+    assert {url for url, _ in result.errors} == {FORBIDDEN, BROKEN}
+
+
+async def test_root_404_stays_unreachable_with_no_loss_record():
+    result = await crawl_with(routes={ROOT: status_response(404)})
+    assert result.root_error is True
+    assert result.permanent_losses == []
+
+
+async def test_sibling_probe_404_records_no_loss():
+    # An unconfirmed sibling's pages are never published, so a dead sibling
+    # URL is not evidence about the tracked site.
+    result = await crawl_with_sibling_probe_404()
+    assert result.permanent_losses == []
+
+
+async def test_canonical_replacement_when_the_fold_drops_the_old_page():
+    # OLD declares NEW as canonical, NEW is fetched and kept, the fold drops
+    # OLD. The replacement is confirmed: the target is live and OLD is gone
+    # from the kept set.
+    result = await crawl_with(routes={
+        ROOT: html_page(links=[NEW, OLD]),
+        NEW: html_page(canonical=NEW),
+        OLD: html_page(canonical=NEW),
+    })
+    assert result.permanent_losses == [
+        PermanentLoss(url=OLD, kind="canonical_replacement", replacement=NEW)
+    ]
+
+
+async def test_replaced_page_that_wins_the_fold_emits_no_loss():
+    # The replaced page won the fold: the frontier orders equal depth links by
+    # normalized URL, so the page declaring the canonical (/aaa-old) is fetched
+    # before its target (/zzz-new). It claims the shared identity first and
+    # stays kept, so nothing was replaced in this crawl's output and no loss is
+    # emitted. The recheck holds instead, bounded by the deadline.
+    declarer = "https://site.test/aaa-old"
+    target = "https://site.test/zzz-new"
+    result = await crawl_with(routes={
+        ROOT: html_page(links=[declarer, target]),
+        declarer: html_page(canonical=target),
+        target: html_page(canonical=target),
+    })
+    kept = {page.extract.url for page in result.pages}
+    assert declarer in kept  # the declarer was fetched first and held the identity
+    assert result.permanent_losses == []
+
+
+async def test_stub_dropped_as_unusable_still_records_its_replacement():
+    # OLD is a contentless shell that names NEW as canonical. It is dropped as
+    # unusable, but the declaration is captured before that drop, so the live
+    # target NEW is still recorded as its replacement.
+    result = await crawl_with(routes={
+        ROOT: html_page(links=[NEW, OLD]),
+        NEW: html_page(canonical=NEW),
+        OLD: stub_page(canonical=NEW),
+    })
+    assert OLD not in {page.extract.url for page in result.pages}
+    assert result.permanent_losses == [
+        PermanentLoss(url=OLD, kind="canonical_replacement", replacement=NEW)
+    ]
+
+
+async def test_unfetched_canonical_target_records_nothing():
+    # OLD points at a canonical the crawl never fetched. The target is not
+    # confirmed live, so no replacement is recorded, whether or not OLD stays
+    # in the kept set.
+    result = await crawl_with(routes={
+        ROOT: html_page(links=[OLD]),
+        OLD: html_page(canonical=ELSEWHERE_IN_SCOPE),
+    })
+    assert result.permanent_losses == []
+
+
+async def test_two_unchanged_crawls_emit_identical_losses():
+    # The property the publication side needs: rerunning the same site state
+    # yields the same records.
+    routes = {
+        ROOT: html_page(links=[NEW, OLD, DEAD]),
+        NEW: html_page(canonical=NEW),
+        OLD: html_page(canonical=NEW),
+        DEAD: status_response(404),
+    }
+    first = await crawl_with(routes=routes)
+    second = await crawl_with(routes=routes)
+    assert first.permanent_losses == second.permanent_losses
 
 
 # --- normalization (the frontier and the nav set share this exact function) ---

@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 from llmstxt_core.assemble import render
 from llmstxt_core.classify import SECTION_BUCKETS, ClassifyResult, PageDecision, classify
-from llmstxt_core.discover import CrawledPage, CrawlResult, RobotsDenyReason, crawl
+from llmstxt_core.discover import CrawledPage, CrawlResult, PermanentLoss, RobotsDenyReason, crawl
 from llmstxt_core.fetch import CrawlLimits, Fetcher
 from llmstxt_core.linter import LintReport, validate_generated_output
 from llmstxt_core.models import ManifestEntry, RenderManifest, Section
@@ -110,6 +110,9 @@ class OfflineResult:
     counters: dict[str, int]  # keys: "discovered", "attempted", "fetched", "kept", "truncated", "frontier_dropped"
     discovery: str  # "sitemap" or "bfs", the crawl's default before a sitemap lands
     thin_pages: list[str] = field(default_factory=list)
+    # Linked pages the site reports permanently gone, carried through so
+    # crawl-preview --json shows the evidence behind a clean recheck.
+    permanent_losses: list[PermanentLoss] = field(default_factory=list)
 
     def to_json(self) -> str:
         # asdict recurses through the nested manifest and report dataclasses,
@@ -373,7 +376,10 @@ async def generate_offline(url: str, limits: CrawlLimits, *, fetcher: Fetcher | 
     ending = outcome_of(crawl_result, report)
     assert ending is not None  # a real report always maps to a terminal outcome
     outcome, reason = ending
-    return OfflineResult(outcome, reason, text, manifest, report, counters, discovery, thin)
+    return OfflineResult(
+        outcome, reason, text, manifest, report, counters, discovery, thin,
+        permanent_losses=crawl_result.permanent_losses,
+    )
 
 
 def _diagnostics(result: OfflineResult) -> None:
