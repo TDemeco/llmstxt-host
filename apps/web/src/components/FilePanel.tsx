@@ -85,10 +85,10 @@ export function FilePanel({ site, fileText }: { site: SiteInfo; fileText: string
         <div className="flex items-center gap-2.5">
           {version ? (
             <Pill variant="current" className="font-bold">
-              v{version.number} · current
+              {filePanelCopy.currentPill(version.number)}
             </Pill>
           ) : null}
-          {fullyEnhanced ? <Pill variant="muted">enhanced</Pill> : null}
+          {fullyEnhanced ? <Pill variant="muted">{filePanelCopy.enhancedPill}</Pill> : null}
         </div>
       </header>
 
@@ -128,10 +128,10 @@ export function FilePanel({ site, fileText }: { site: SiteInfo; fileText: string
         </a>
         <a
           href={rawFileHref(site.host)}
-          aria-label={filePanelCopy.rawLinkLabel}
           className="text-[13px] text-dim underline underline-offset-4 hover:text-accent hover:no-underline"
         >
-          {filePanelCopy.rawLink(site.host)}
+          {filePanelCopy.rawLink(site.host)}{" "}
+          <span aria-hidden="true">↗</span>
         </a>
         {copied ? (
           <span role="status" aria-live="polite" className="text-[13px] text-accent">

@@ -79,14 +79,15 @@ export function VersionTimeline({ host }: { host: string }) {
   );
 }
 
-// Green for a version that only grew, red for one that only shrank. A version
-// that both added and removed reads neutral, since one color cannot carry both.
+// Color by the net change, so a version that both added and removed still reads
+// as grow or shrink rather than washing out to neutral. The byte delta decides
+// the sign when it is known, since it captures growth a page count can miss.
+// Version 1 rows carry no byte delta, so they fall back to the net page count.
 function deltaClass(change: ChangeCounts): string {
-  const bytes = change.rendered_bytes_delta ?? 0;
-  const grew = (change.pages_added ?? 0) > 0 || bytes > 0;
-  const shrank = (change.pages_removed ?? 0) > 0 || bytes < 0;
-  if (grew && !shrank) return "text-accent";
-  if (shrank && !grew) return "text-error";
+  const net =
+    change.rendered_bytes_delta ?? (change.pages_added ?? 0) - (change.pages_removed ?? 0);
+  if (net > 0) return "text-accent";
+  if (net < 0) return "text-error";
   return "text-mute";
 }
 
@@ -131,7 +132,7 @@ function TimelineRow({ host, item }: { host: string; item: VersionTimelineItem }
     <li className="border-b border-border last:border-0">
       <Link
         href={`/site/${encodeURIComponent(host)}/versions/${item.number}`}
-        aria-label={`Version ${item.number}`}
+        aria-label={timelineCopy.rowLabel(item.number)}
         className="flex w-full flex-wrap items-center gap-4 px-6 py-[18px] text-left hover:bg-raised focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
       >
         <span className="text-[13px] font-bold text-dim">{label}</span>

@@ -262,14 +262,19 @@ export function trackedNoticeText(nextCheckAt: string): string {
 // free like the rest of the product surface.
 export const filePanelCopy = {
   machineGeneratedLabel: "Unofficial, machine generated",
+  // The current version pill and the model enhancement badge in the panel header.
+  currentPill: (number: number) => `v${number} · current`,
+  enhancedPill: "enhanced",
   caption: "$ cat llms.txt",
   copyButton: "copy",
   copyConfirmation: "✓ copied",
   downloadButton: "download",
-  // The visible link text is the stable address an owner can proxy. The
-  // accessible name stays the plain sentence in rawLinkLabel, so assistive tech
-  // reads the action rather than spelling out the path.
-  rawLink: (host: string) => `llmstxt.host/${host}/llms.txt ↗`,
+  // The stable address an owner can proxy, shown as the link's own text so its
+  // visible label and its accessible name are the same. The trailing arrow is
+  // decorative and rendered on its own, so it stays out of this text.
+  rawLink: (host: string) => `llmstxt.host/${host}/llms.txt`,
+  // A plain sentence label for the raw link on the historical version view, where
+  // the address is not spelled out inline.
   rawLinkLabel: "Open the raw file",
   formatChecked: "Checked against the llms.txt format before publishing.",
   provenance:
@@ -427,6 +432,9 @@ export const timelineCopy = {
   current: "● current",
   view: "view →",
   degraded: "△ generated with limitations",
+  // The fuller label a screen reader reads for a row, since the visible number is
+  // a terse "v3".
+  rowLabel: (number: number) => `Version ${number}`,
   changeLine(change: ChangeCounts | null): string | null {
     if (change === null) return null;
     const parts: string[] = [];

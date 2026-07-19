@@ -3,7 +3,7 @@ import Link from "next/link";
 import { apiOrigin } from "@/lib/api/server";
 import type { components } from "@/lib/api/schema";
 import { galleryCopy, galleryVersionText, nextCheckText } from "@/lib/copy";
-import { Command } from "@/lib/ui";
+import { cardGrid, Command } from "@/lib/ui";
 
 type SiteInfo = components["schemas"]["SiteInfo"];
 type VersionInfo = components["schemas"]["VersionInfo"];
@@ -82,7 +82,7 @@ export async function Gallery() {
     <section className="mt-20">
       <Command className="mb-2">{galleryCopy.heading}</Command>
       <p className="mb-4 text-[13px] text-mute">{galleryCopy.subheading}</p>
-      <ul className="grid overflow-hidden rounded-md border border-border bg-border [grid-template-columns:repeat(auto-fit,minmax(240px,1fr))] gap-px">
+      <ul className={`${cardGrid} [grid-template-columns:repeat(auto-fit,minmax(240px,1fr))]`}>
         {cards.map(({ host, site, version }) => (
           <li key={host} className="flex flex-col gap-2 bg-bg p-7">
             <span className="text-[15px] font-medium text-hi">{host}</span>

@@ -11,6 +11,13 @@ export const btnPrimary =
 export const btnSecondary =
   "rounded border border-border-input px-5 py-3 text-[13px] text-fg hover:border-accent hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent";
 
+// The seam separated card grid shared by the home feature list, the gallery, and
+// the curated sections. The border color shows through the 1px gaps as hairlines
+// between auto-fit columns. Each caller appends its own min column width, which
+// has to stay a literal class so the build can see and generate it.
+export const cardGrid =
+  "grid gap-px overflow-hidden rounded-md border border-border bg-border";
+
 function join(...classes: Array<string | undefined>): string {
   return classes.filter(Boolean).join(" ");
 }

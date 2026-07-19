@@ -80,16 +80,17 @@ describe("SitePage", () => {
       return Promise.resolve({ data: "# Example\n\n> summary\n", response: { status: 200 } });
     });
 
-    render(await SitePage(pageProps("example.com")));
+    const { container } = render(await SitePage(pageProps("example.com")));
 
     expect(screen.getByText(degradedCopy.partial_crawl)).toBeInTheDocument();
     // The shared ready view carries the recheck control for an already published
     // site, not just for a run that completes live.
     expect(screen.getByRole("button", { name: checkNowCopy.button })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: filePanelCopy.rawLinkLabel })).toHaveAttribute(
-      "href",
-      "/example.com/llms.txt",
-    );
+    // The raw link is found by its stable path, since its accessible name is now
+    // the visible URL rather than a fixed sentence.
+    const rawLink = container.querySelector<HTMLAnchorElement>('a[href="/example.com/llms.txt"]');
+    expect(rawLink).not.toBeNull();
+    expect(rawLink).toHaveAccessibleName(filePanelCopy.rawLink("example.com"));
     // The curated list and the timeline render alongside the file panel.
     expect(screen.getByTestId("curated")).toBeInTheDocument();
     expect(screen.getByTestId("timeline")).toBeInTheDocument();

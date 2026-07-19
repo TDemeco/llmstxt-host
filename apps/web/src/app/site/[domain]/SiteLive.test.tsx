@@ -230,13 +230,14 @@ describe("SiteLive", () => {
       return Promise.resolve({ data: "# Example llms" });
     });
     useSiteProgressMock.mockReturnValue(siteProgress({ versionReady: true }));
-    render(<SiteLive host="example.com" initialSite={siteInfo()} />);
+    const { container } = render(<SiteLive host="example.com" initialSite={siteInfo()} />);
 
     expect(await screen.findByText("# Example llms")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: filePanelCopy.rawLinkLabel })).toHaveAttribute(
-      "href",
-      "/example.com/llms.txt",
-    );
+    // The raw link is found by its stable path, since its accessible name is now
+    // the visible URL rather than a fixed sentence.
+    const rawLink = container.querySelector<HTMLAnchorElement>('a[href="/example.com/llms.txt"]');
+    expect(rawLink).not.toBeNull();
+    expect(rawLink).toHaveAccessibleName(filePanelCopy.rawLink("example.com"));
     // The curated list and the timeline render below the panel.
     expect(screen.getByTestId("curated")).toBeInTheDocument();
     expect(screen.getByTestId("timeline")).toBeInTheDocument();

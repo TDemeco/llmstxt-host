@@ -3,7 +3,7 @@ import { Fragment } from "react";
 import { Gallery } from "@/components/Gallery";
 import { SubmitForm } from "@/components/SubmitForm";
 import { homeFeatures, submitFormCopy } from "@/lib/copy";
-import { Command } from "@/lib/ui";
+import { cardGrid, Command } from "@/lib/ui";
 
 // Render on every request. force-dynamic makes each fetch no-store, so the
 // gallery is live on the first paint after a deploy instead of baking an empty
@@ -32,7 +32,7 @@ export default function Home() {
 
       <section className="mt-[72px]">
         <Command className="mb-4">{submitFormCopy.helpCaption}</Command>
-        <div className="grid overflow-hidden rounded-md border border-border bg-border [grid-template-columns:repeat(auto-fit,minmax(220px,1fr))] gap-px">
+        <div className={`${cardGrid} [grid-template-columns:repeat(auto-fit,minmax(220px,1fr))]`}>
           {homeFeatures.map((feature) => (
             <div key={feature.eyebrow} className="bg-bg p-8">
               <div className="mb-3 text-[13px] text-accent">{feature.eyebrow}</div>

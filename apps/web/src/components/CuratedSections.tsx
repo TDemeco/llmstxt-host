@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { api } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
 import { curatedCopy } from "@/lib/copy";
-import { btnSecondary, Command } from "@/lib/ui";
+import { btnSecondary, cardGrid, Command } from "@/lib/ui";
 
 type VersionDetail = components["schemas"]["VersionDetail"];
 
@@ -81,7 +81,7 @@ export function CuratedSections({ host, number }: { host: string; number: number
       {!hasEntries ? (
         <p className="text-[13px] text-mute">{curatedCopy.empty}</p>
       ) : (
-        <div className="grid [grid-template-columns:repeat(auto-fit,minmax(260px,1fr))] gap-px overflow-hidden rounded-md border border-border bg-border">
+        <div className={`${cardGrid} [grid-template-columns:repeat(auto-fit,minmax(260px,1fr))]`}>
           {detail.sections.map((section, sectionIndex) => (
             <div key={`${section.name}-${sectionIndex}`} className="bg-bg px-[30px] py-[26px]">
               <div className="mb-3.5 flex items-baseline gap-1.5">
