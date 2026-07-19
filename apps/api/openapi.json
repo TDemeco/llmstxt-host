@@ -994,6 +994,76 @@
         "summary": "Get Site"
       }
     },
+    "/api/sites/{host}/check": {
+      "post": {
+        "description": "Force a recheck of one tracked site right now.\n\nThe scheduled path waits out the site's interval. This backdates the site so\nthe run is due at once, then queues it. A run already queued or running short\ncircuits to in_progress, and a per site cooldown refuses a fresh run too soon\nafter the last check, so one caller cannot drive back to back recrawls.",
+        "operationId": "check_now_api_sites__host__check_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "title": "Host",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubmitAccepted"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Check Now"
+      }
+    },
     "/api/sites/{host}/llms.txt": {
       "get": {
         "operationId": "get_llms_txt_api_sites__host__llms_txt_get",

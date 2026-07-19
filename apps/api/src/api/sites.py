@@ -9,6 +9,7 @@ inspected.
 """
 import asyncio
 import difflib
+import math
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any, Literal, cast, get_args
@@ -25,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from api import tasks
 from api.config import Settings
 from api.db import get_engine
-from api.orm import Check, JobProgress, Site, Version
+from api.orm import Check, JobProgress, Site, Version, utcnow
 from api.replay import load_replay_fetcher
 from api.store import canonical_host
 from llmstxt_core.fetch import CrawlLimits, Fetcher, FetchFailure, ProbeResult
@@ -444,6 +445,95 @@ async def _site_has_active_job(site_id: int) -> bool:
     todo = await manager.list_jobs_async(task="run_pipeline", lock=lock, status="todo")
     doing = await manager.list_jobs_async(task="run_pipeline", lock=lock, status="doing")
     return bool(list(todo) or list(doing))
+
+
+@router.post(
+    "/api/sites/{host}/check",
+    status_code=202,
+    response_model=SubmitAccepted,
+    responses={404: {"model": ApiError}, 429: {"model": ApiError}, 503: {"model": ApiError}},
+)
+async def check_now(
+    host: str,
+    engine: AsyncEngine = Depends(get_engine_dep),
+) -> SubmitAccepted | JSONResponse:
+    """Force a recheck of one tracked site right now.
+
+    The scheduled path waits out the site's interval. This backdates the site so
+    the run is due at once, then queues it. A run already queued or running short
+    circuits to in_progress, and a per site cooldown refuses a fresh run too soon
+    after the last check, so one caller cannot drive back to back recrawls.
+    """
+    key = canonical_host(host)
+    settings = Settings()
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        site_id = (
+            await session.execute(select(Site.id).where(Site.host == key))
+        ).scalar_one_or_none()
+    if site_id is None:
+        return _error(404, "not_found", "No site is tracked under that host.")
+
+    # A run already queued or running is the recheck the caller is asking for, so
+    # report it and change nothing. No backdate, no cooldown, no capacity check,
+    # because no new work would be admitted and a full queue must never read as
+    # at_capacity here.
+    if await _site_has_active_job(site_id):
+        return SubmitAccepted(host=key, action="in_progress")
+
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        async with session.begin():
+            # The same row lock close_run's promotion takes, so a scheduled
+            # closeout cannot commit a check between this cooldown read and the
+            # backdate below.
+            site = (
+                await session.execute(
+                    select(Site).where(Site.host == key).with_for_update()
+                )
+            ).scalar_one()
+            # The fast path check above ran before this lock, so a run enqueued in
+            # the gap would slip past it. Look again now that the row is held.
+            # close_run takes this same lock, so a racing run is either still doing
+            # (its close_run waits on the lock, so this catches it and reports
+            # in_progress with no backdate) or has already committed its check (so
+            # the cooldown read below sees it). Either way only one crawl runs.
+            if await _site_has_active_job(site.id):
+                return SubmitAccepted(host=key, action="in_progress")
+            newest = (
+                await session.execute(
+                    select(Check)
+                    .where(Check.site_id == site.id)
+                    .order_by(Check.started_at.desc(), Check.id.desc())
+                    .limit(1)
+                )
+            ).scalars().first()
+            if newest is not None:
+                # Pin the cooldown on started_at, not finished_at. The cooldown
+                # bounds how often the site itself gets crawled, and a slow run
+                # would otherwise push the next allowed check out further, for
+                # no reason tied to the site.
+                remaining = settings.check_cooldown_s - (utcnow() - newest.started_at).total_seconds()
+                if remaining > 0:
+                    return JSONResponse(
+                        status_code=429,
+                        content=ApiError(
+                            reason="check_cooldown",
+                            message="This site was checked too recently, try again later.",
+                        ).model_dump(),
+                        headers={"Retry-After": str(math.ceil(remaining))},
+                    )
+            if await _active_jobs() >= settings.max_pending_jobs:
+                return _error(429, "at_capacity", "The pending job limit is reached.")
+            # Due now, so run_pipeline's pre check and close_run's superseded
+            # guard both let the run through instead of discarding it.
+            site.next_check_at = utcnow()
+
+    deferred = await _defer(site_id)
+    if isinstance(deferred, JSONResponse):
+        return deferred
+    # False means a twin was enqueued between the commit and the defer. The
+    # defer's own queueing lock is the final guard, so that twin is the single
+    # run, not a duplicate.
+    return SubmitAccepted(host=key, action="requeued" if deferred else "in_progress")
 
 
 @router.get(

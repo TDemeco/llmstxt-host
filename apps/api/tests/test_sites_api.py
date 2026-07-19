@@ -58,10 +58,12 @@ async def api_client(engine, *, probe=None, permits=10):
 
 # --- db helpers -------------------------------------------------------------
 
-async def seed_site(engine, *, host="site.test", root_url=FINAL, interval=86400):
+async def seed_site(engine, *, host="site.test", root_url=FINAL, interval=86400, next_check_at=None):
     async with AsyncSession(engine, expire_on_commit=False) as session:
         async with session.begin():
             site = Site(host=host, root_url=root_url, check_interval_s=interval)
+            if next_check_at is not None:
+                site.next_check_at = next_check_at
             session.add(site)
         return site.id
 
@@ -82,13 +84,14 @@ async def add_version(engine, site_id, *, number=1, text="v1 body", degraded_rea
             )
 
 
-async def add_check(engine, site_id, *, outcome="failed", reason="internal"):
+async def add_check(engine, site_id, *, outcome="failed", reason="internal", started_at=None):
+    started = started_at if started_at is not None else utcnow()
     async with AsyncSession(engine) as session:
         async with session.begin():
             session.add(
                 Check(
                     site_id=site_id,
-                    started_at=utcnow(),
+                    started_at=started,
                     finished_at=utcnow(),
                     trigger="initial",
                     outcome=outcome,
@@ -668,6 +671,224 @@ async def test_current_file_404_is_still_json(engine):
         res = await client.get("/api/sites/bare.example/llms.txt")
     assert res.status_code == 404
     assert res.json()["reason"] == "not_found"
+
+
+# --- check now: force a recheck ---------------------------------------------
+
+async def test_check_now_unknown_host_404(engine):
+    async with api_client(engine) as client:
+        response = await client.post("/api/sites/nope.test/check")
+    assert response.status_code == 404
+    assert response.json()["reason"] == "not_found"
+
+
+async def test_check_now_backdates_and_requeues(engine):
+    # A site not due yet, with no run in flight and no recent check. Forcing a
+    # check backdates it to now and queues a fresh run.
+    site_id = await seed_site(engine, next_check_at=utcnow() + timedelta(hours=1))
+    async with api_client(engine) as client:
+        response = await client.post("/api/sites/site.test/check")
+        assert response.status_code == 202
+        assert response.json() == {"host": "site.test", "action": "requeued"}
+        jobs = list(await tasks.app.job_manager.list_jobs_async(lock=f"site:{site_id}"))
+    assert len(jobs) == 1
+    assert jobs[0].task_name == "run_pipeline"
+    site = await site_by_host(engine, "site.test")
+    assert site.next_check_at <= utcnow()
+
+
+async def test_check_now_doing_job_is_in_progress_without_backdate(engine):
+    # A run already doing means the recheck is under way, so the call reports it
+    # and leaves the future schedule untouched.
+    site_id = await seed_site(engine, next_check_at=utcnow() + timedelta(hours=1))
+    async with api_client(engine) as client:
+        await start_doing(site_id)
+        response = await client.post("/api/sites/site.test/check")
+        jobs = list(await tasks.app.job_manager.list_jobs_async(lock=f"site:{site_id}"))
+    assert response.status_code == 202
+    assert response.json() == {"host": "site.test", "action": "in_progress"}
+    # Only the running job exists, no second one was queued.
+    assert len(jobs) == 1
+    site = await site_by_host(engine, "site.test")
+    assert site.next_check_at > utcnow()
+
+
+async def test_check_now_todo_job_is_in_progress_without_backdate(engine):
+    # A run already queued short circuits the same way a running one does.
+    site_id = await seed_site(engine, next_check_at=utcnow() + timedelta(hours=1))
+    async with api_client(engine) as client:
+        await tasks.defer_run_pipeline(tasks.app, site_id)
+        response = await client.post("/api/sites/site.test/check")
+    assert response.status_code == 202
+    assert response.json()["action"] == "in_progress"
+    site = await site_by_host(engine, "site.test")
+    assert site.next_check_at > utcnow()
+
+
+async def test_check_now_backdate_defeats_superseded_guard(engine):
+    # The point of the backdate: a site with a live version and a future schedule
+    # would be swallowed by the superseded guard. After the backdate the guard
+    # lets the run through instead of bowing out.
+    site_id = await seed_site(engine, next_check_at=utcnow() + timedelta(hours=1))
+    await add_version(engine, site_id)
+    before = await site_by_host(engine, "site.test")
+    # Control: as seeded, the pre run guard would discard the run.
+    assert await tasks._pre_superseded(engine, before) is True
+    async with api_client(engine) as client:
+        response = await client.post("/api/sites/site.test/check")
+    assert response.status_code == 202
+    assert response.json()["action"] == "requeued"
+    after = await site_by_host(engine, "site.test")
+    assert after.next_check_at <= utcnow()
+    # The deferred run now proceeds.
+    assert await tasks._pre_superseded(engine, after) is False
+
+
+async def test_check_now_cooldown_rejects_recent_check(engine):
+    site_id = await seed_site(engine, next_check_at=utcnow() + timedelta(hours=1))
+    await add_check(engine, site_id, outcome="changed", reason=None, started_at=utcnow())
+    async with api_client(engine) as client:
+        response = await client.post("/api/sites/site.test/check")
+        jobs = list(await tasks.app.job_manager.list_jobs_async(lock=f"site:{site_id}"))
+    assert response.status_code == 429
+    assert response.json()["reason"] == "check_cooldown"
+    retry_after = int(response.headers["retry-after"])
+    assert 0 < retry_after <= 900
+    # Refused before any backdate or enqueue.
+    assert jobs == []
+    site = await site_by_host(engine, "site.test")
+    assert site.next_check_at > utcnow()
+
+
+async def test_check_now_after_cooldown_window_requeues(engine):
+    site_id = await seed_site(engine, next_check_at=utcnow() + timedelta(hours=1))
+    # The last check started well past the cooldown window, so a fresh run is fine.
+    await add_check(
+        engine, site_id, outcome="changed", reason=None,
+        started_at=utcnow() - timedelta(seconds=1000),
+    )
+    async with api_client(engine) as client:
+        response = await client.post("/api/sites/site.test/check")
+        jobs = list(await tasks.app.job_manager.list_jobs_async(lock=f"site:{site_id}"))
+    assert response.status_code == 202
+    assert response.json()["action"] == "requeued"
+    assert len(jobs) == 1
+
+
+async def test_check_now_at_capacity_when_it_would_enqueue(engine, monkeypatch):
+    monkeypatch.setenv("MAX_PENDING_JOBS", "1")
+    site_id = await seed_site(engine, next_check_at=utcnow() + timedelta(hours=1))
+    async with api_client(engine) as client:
+        # Fill the one pending slot with an unrelated job.
+        await tasks.defer_run_pipeline(tasks.app, 999)
+        response = await client.post("/api/sites/site.test/check")
+        jobs = list(await tasks.app.job_manager.list_jobs_async(lock=f"site:{site_id}"))
+    assert response.status_code == 429
+    assert response.json()["reason"] == "at_capacity"
+    assert jobs == []
+    site = await site_by_host(engine, "site.test")
+    assert site.next_check_at > utcnow()
+
+
+async def test_check_now_running_recheck_never_at_capacity(engine, monkeypatch):
+    # This site's own run fills the single pending slot. Forcing a check reports
+    # in_progress, never at_capacity, because no new work would be admitted.
+    monkeypatch.setenv("MAX_PENDING_JOBS", "1")
+    site_id = await seed_site(engine)
+    async with api_client(engine) as client:
+        await start_doing(site_id)
+        response = await client.post("/api/sites/site.test/check")
+    assert response.status_code == 202
+    assert response.json()["action"] == "in_progress"
+
+
+async def test_check_now_queued_twin_at_full_cap_is_in_progress(engine, monkeypatch):
+    # A twin that fills the last pending slot after the fast path check must read
+    # as in_progress, not at_capacity: the site already has the requested run
+    # queued. The single loop cannot interleave a real enqueue, so drive the
+    # observable outcome instead: make the fast path miss and the second check
+    # under the lock catch, with the queue at its cap. Without that second check
+    # the call would reach the cap branch and answer 429, so this pins the fix.
+    monkeypatch.setenv("MAX_PENDING_JOBS", "1")
+    site_id = await seed_site(engine, next_check_at=utcnow() + timedelta(hours=1))
+    calls = {"n": 0}
+
+    async def flaky(_site_id):
+        # First call is the top fast path, the second is under the lock.
+        calls["n"] += 1
+        return calls["n"] >= 2
+
+    monkeypatch.setattr(sites, "_site_has_active_job", flaky)
+    async with api_client(engine) as client:
+        # The site's own run fills the one pending slot, so the cap is full.
+        await tasks.defer_run_pipeline(tasks.app, site_id)
+        response = await client.post("/api/sites/site.test/check")
+    assert response.status_code == 202
+    assert response.json()["action"] == "in_progress"
+    # In_progress, so no backdate happened.
+    site = await site_by_host(engine, "site.test")
+    assert site.next_check_at > utcnow()
+
+
+async def test_check_now_under_lock_active_job_short_circuits(engine, monkeypatch):
+    # The second check under the lock is the safety net for a run that slips in
+    # after the fast path check at the top. A versionless site whose racing run
+    # is still doing must not get a second crawl backdated inside the cooldown
+    # window. The single loop cannot reproduce the true interleaving, so test the
+    # observable outcome: make the fast path miss and the check under the lock
+    # catch, then assert in_progress with no backdate and no defer. Without that
+    # second check the call would backdate and requeue here.
+    site_id = await seed_site(engine, next_check_at=utcnow() + timedelta(hours=1))
+    calls = {"n": 0}
+
+    async def flaky(_site_id):
+        # First call is the top fast path, the second is under the lock.
+        calls["n"] += 1
+        return calls["n"] >= 2
+
+    monkeypatch.setattr(sites, "_site_has_active_job", flaky)
+    async with api_client(engine) as client:
+        response = await client.post("/api/sites/site.test/check")
+        # The short circuit returns before any defer, so no job was queued.
+        jobs = list(await tasks.app.job_manager.list_jobs_async(lock=f"site:{site_id}"))
+    assert response.status_code == 202
+    assert response.json()["action"] == "in_progress"
+    assert jobs == []
+    site = await site_by_host(engine, "site.test")
+    assert site.next_check_at > utcnow()
+
+
+async def test_check_now_defer_race_lost_reports_in_progress(engine, monkeypatch):
+    # A twin enqueued between the backdate commit and the defer makes defer report
+    # False. The call is in_progress, and the backdate still committed first.
+    await seed_site(engine, next_check_at=utcnow() + timedelta(hours=1))
+
+    async def lost_race(app, site_id):
+        return False
+
+    monkeypatch.setattr(tasks, "defer_run_pipeline", lost_race)
+    async with api_client(engine) as client:
+        response = await client.post("/api/sites/site.test/check")
+    assert response.status_code == 202
+    assert response.json()["action"] == "in_progress"
+    site = await site_by_host(engine, "site.test")
+    assert site.next_check_at <= utcnow()
+
+
+async def test_check_now_defer_failure_returns_503_and_leaves_due_row(engine, monkeypatch):
+    await seed_site(engine, next_check_at=utcnow() + timedelta(hours=1))
+
+    async def boom(app, site_id):
+        raise RuntimeError("queue down")
+
+    monkeypatch.setattr(tasks, "defer_run_pipeline", boom)
+    async with api_client(engine) as client:
+        response = await client.post("/api/sites/site.test/check")
+    assert response.status_code == 503
+    assert response.json()["reason"] == "queue_unavailable"
+    # The backdate committed, so the scheduler heals the due site on its next tick.
+    site = await site_by_host(engine, "site.test")
+    assert site.next_check_at <= utcnow()
 
 
 # --- lifespan builds the probe semaphore and the limiter --------------------

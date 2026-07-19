@@ -166,6 +166,28 @@ exists):
 
     curl https://llmstxt.host/api/sites/example.com/llms.txt
 
+Force a recheck of a tracked site right now, instead of waiting for its next
+scheduled interval:
+
+    curl -X POST https://llmstxt.host/api/sites/example.com/check
+
+A `202` means the recheck was accepted: `requeued` when a fresh run was queued,
+`in_progress` when a run for the site was already queued or running (nothing new
+is enqueued in that case). The response reuses the submit body shape,
+`{"host", "action"}`. Rejections return the same `{"reason", "message"}` body:
+`404` when no site is tracked under that host, `503` when the queue is briefly
+unavailable, and `429` in two cases. `check_cooldown` means the site was checked
+too recently, within `CHECK_COOLDOWN_S` seconds of the last check, and the
+response carries a `Retry-After` header with the seconds until the window frees
+up. `at_capacity` means the pending job cap is full. A recheck that is already
+running never reports `at_capacity`, since it enqueues nothing.
+
+The recheck backdates the site so the run is due at once, which is what lets the
+forced run through the change detection that would otherwise skip a site not yet
+due. The cooldown is the bound that actually caps crawl cost: the per address
+rate limit alone would let one caller trigger many rechecks of one site an hour,
+so the per site cooldown sits underneath it.
+
 Poll live progress while a generation runs. The `state` mirrors the queue and
 the last check (`queued`, `running`, `succeeded`, `degraded`, or `failed`), while
 `phase` and `counters` show where a running crawl is:
@@ -258,9 +280,9 @@ url and has no `site_id`, so deleting the `sites` row first would cascade the
 
 ### Rate limiting
 
-Write requests are limited for each client address: submitting a site (and, once
-it ships, forcing a recheck) is capped at `RATE_LIMIT_PER_HOUR` requests an hour
-from one address. Reads are never limited. The limit keys on the address the
+Write requests are limited for each client address: submitting a site and
+forcing a recheck are capped at `RATE_LIMIT_PER_HOUR` requests an hour from one
+address. Reads are never limited. The limit keys on the address the
 reverse proxy reports in an `Llms-Txt-Client-Ip` header that the proxy overwrites
 on every request, never on anything the caller can set, so a forged forwarding
 header cannot dodge or poison the count. IPv6 callers are keyed on their /64 so
