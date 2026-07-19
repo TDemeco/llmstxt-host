@@ -374,3 +374,24 @@ export const historicalErrorCopy = {
   message: "Something went wrong loading this version. Please try again.",
   retry: "Try again",
 };
+
+type ChromeNavItem = { label: string; href: string; external?: boolean };
+
+// The header wordmark, nav links, and footer lines shown on every route. The nav
+// arrow and the footer middot are terminal glyphs a visitor reads, so they live
+// in the copy. "machine generated" stays unhyphenated to match the file panel.
+export const chromeCopy: {
+  wordmark: string;
+  nav: ReadonlyArray<ChromeNavItem>;
+  footerLeft: string;
+  footerRight: string;
+} = {
+  wordmark: "llmstxt.host",
+  nav: [
+    { label: "generate", href: "/" },
+    { label: "removal", href: "/removal" },
+    { label: "github ↗", href: "https://github.com/TDemeco/llms-txt-tobias-demeco", external: true },
+  ],
+  footerLeft: "llmstxt.host · unofficial, machine generated files",
+  footerRight: "removal@llmstxt.host",
+};
