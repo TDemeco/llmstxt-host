@@ -284,8 +284,8 @@ def rehash(crawl, url, gen_hash):
 
 
 def needy_s_crawl():
-    # Two sparse pages force describe to call the model, and good filler keeps the
-    # curation floor quiet so they survive to reach it.
+    # Two sparse pages force describe to call the model, and good filler keeps
+    # the crawl full of healthy survivors around them.
     pages = [
         classify_page(SROOT),
         classify_page("https://s.test/docs", meta="Too sparse."),

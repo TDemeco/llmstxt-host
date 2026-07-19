@@ -49,9 +49,9 @@ _PAGINATION_QUERY = re.compile(r"(?:^|&)paged?=\d+(?:&|$)", re.IGNORECASE)
 # root's own is refused. A segment counts as a locale when it pairs a language
 # with a region (zh-cn, en_us) or when it is a bare ISO 639-1 code. Bare codes
 # that read as ordinary English URL words stay crawlable: /it/ can be IT
-# services and /id/ identifiers, and a rare missed locale beats a dropped
-# legitimate section. Words like "on", "at" or "do" are not ISO 639-1 codes at
-# all, so only the real collisions need listing.
+# services, /id/ identifiers and /hr/ human resources, and a rare missed
+# locale beats a dropped legitimate section. Words like "on", "at" or "do"
+# are not ISO 639-1 codes at all, so only the real collisions need listing.
 # All 183 codes carrying an ISO 639-1 value in the Library of Congress
 # registry. Withdrawn codes like bh have no 639-1 entry there, so they are
 # absent here too.
@@ -65,7 +65,7 @@ _ISO_639_1 = frozenset(
     "sm sn so sq sr ss st su sv sw ta te tg th ti tk tl tn to tr ts tt tw ty "
     "ug uk ur uz ve vi vo wa wo xh yi yo za zh zu".split()
 )
-_LOCALE_WORD_COLLISIONS = frozenset("am an as be id is it my no or so to".split())
+_LOCALE_WORD_COLLISIONS = frozenset("am an as be hr id is it my no or so to".split())
 _BARE_LOCALE_CODES = _ISO_639_1 - _LOCALE_WORD_COLLISIONS
 _LANG_REGION = re.compile(r"^([a-z]{2})[-_][a-z]{2}$")
 
@@ -122,6 +122,11 @@ _WEIGHTS = {"bucket": 0.30, "depth": 0.20, "density": 0.20, "content_share": 0.1
 _KEEP_THRESHOLD = 0.55
 _OPTIONAL_THRESHOLD = 0.35
 
+# Ratio of text to HTML bytes where a page counts as fully content rich. Real
+# pages run well under this because HTML is mostly scripts and markup, so the
+# raw ratio is rescaled against it instead of used as a 0..1 value directly.
+_DENSITY_REF = 0.08
+
 # Thin means all three hold at once. That is what separates an SPA shell that
 # is empty until its JS runs from an index page thick with links that also
 # reads thin on density alone.
@@ -131,11 +136,6 @@ _THIN_MAX_TEXT_CHARS = 200
 
 _DESCRIPTION_MIN_CHARS = 40
 _BOILERPLATE_REPEAT = 3
-
-# Curation never ships fewer pages than this while dropped pages remain to
-# promote. Small sites and harsh scoring both leave a file too thin to be
-# useful, so the best of the dropped pages fill the gap as optional entries.
-_CURATION_MIN_PAGES = 10
 
 
 @dataclass
@@ -163,8 +163,14 @@ def _disposition(score: float) -> str:
     return "drop"
 
 
-def _path_depth(url: str) -> int:
-    return len([seg for seg in urlsplit(url).path.split("/") if seg])
+def _content_depth(url: str, root_locale: str | None) -> int:
+    # Depth of the real content path, past the site's own locale prefix. A site
+    # served under /en-US/ would otherwise count every page one level deeper
+    # than it is, pushing shallow docs pages below the keep line for no reason.
+    segments = [seg for seg in urlsplit(url).path.split("/") if seg]
+    if segments and root_locale and segments[0].casefold() == root_locale.casefold():
+        segments = segments[1:]
+    return len(segments)
 
 
 def _segments(url: str) -> set[str]:
@@ -284,11 +290,11 @@ def _thin_density_share(pages: list[CrawledPage]) -> float:
     return sparse / len(pages)
 
 
-def _value_score(page: CrawledPage, bucket: str, description_ok: bool) -> float:
+def _value_score(page: CrawledPage, bucket: str, description_ok: bool, root_locale: str | None = None) -> float:
     extract = page.extract
     bucket_signal = 1 - _BUCKET_RANK[bucket] / _MAX_RANK
-    depth_signal = 1 / (1 + _path_depth(page.url))
-    density_signal = min(max(extract.extraction_density, 0.0), 1.0)
+    depth_signal = 1 / (1 + _content_depth(page.url, root_locale))
+    density_signal = min(max(extract.extraction_density, 0.0) / _DENSITY_REF, 1.0)
     outbound = page.outbound_count
     content_share = page.content_link_count / outbound if outbound else 0.0
     presence_signal = (bool(extract.title) + description_ok) / 2
@@ -312,31 +318,18 @@ def _decide(page: CrawledPage, boilerplate: set[str], root_locale: str | None) -
         # A hard drop keeps its bucket for the record but never scores, and its
         # description never gets a say.
         return PageDecision(bucket=bucket, disposition="drop", score=None, drop_reason=reason, description_ok=False)
+    if _is_thin(page):
+        # A shell with no rendered content is worthless to an outline. The root
+        # is spared by classify's promotion below, so no special case here.
+        return PageDecision(bucket=bucket, disposition="drop", score=None, drop_reason="thin", description_ok=False)
     description_ok = _description_ok(page, boilerplate)
-    score = _value_score(page, bucket, description_ok)
+    score = _value_score(page, bucket, description_ok, root_locale)
     disposition = _disposition(score)
     if bucket == "legal" and disposition != "drop":
         # Privacy and terms pages are exactly the skippable context Optional
         # exists for, so a surviving legal page never claims a keep slot.
         disposition = "optional"
     return PageDecision(bucket=bucket, disposition=disposition, score=score, drop_reason=None, description_ok=description_ok)
-
-
-def _floor_order(decisions: dict[str, PageDecision]) -> list[str]:
-    # Pages that scored but still dropped come first, best score leading. Hard
-    # drops have no score, so they fall to the back ordered by URL for a
-    # stable result.
-    scored = sorted(
-        (url for url, d in decisions.items() if d.score is not None),
-        key=lambda url: (-_score_of(decisions[url]), url),
-    )
-    dropped = sorted(url for url, d in decisions.items() if d.score is None)
-    return scored + dropped
-
-
-def _score_of(decision: PageDecision) -> float:
-    assert decision.score is not None  # only called on scored decisions
-    return decision.score
 
 
 def classify(result: CrawlResult) -> ClassifyResult:
@@ -350,23 +343,8 @@ def classify(result: CrawlResult) -> ClassifyResult:
     root_decision = decisions.get(result.root_url)
     if root_decision is not None and root_decision.disposition == "drop":
         # The root is the front door of the site, so it ships no matter how it
-        # scored. Promotion keeps its drop_reason and score untouched, the
-        # same record a floor promotion leaves.
+        # scored. Promotion keeps its drop_reason and score untouched.
         decisions[result.root_url] = replace(root_decision, disposition="optional")
-    surviving = sum(d.disposition in ("keep", "optional") for d in decisions.values())
-    if surviving < _CURATION_MIN_PAGES:
-        # Too few survivors means the thresholds cut too deep on this site,
-        # not that the site is empty. Top up with the best of the dropped
-        # pages until the file reaches the minimum or the drops run out. A
-        # promoted page ships as optional but keeps its drop_reason and its
-        # score, so the record still says what curation thought of it.
-        for url in _floor_order(decisions):
-            if surviving >= _CURATION_MIN_PAGES:
-                break
-            if decisions[url].disposition != "drop":
-                continue
-            decisions[url] = replace(decisions[url], disposition="optional")
-            surviving += 1
     return ClassifyResult(
         decisions=decisions,
         boilerplate_descriptions=boilerplate,
