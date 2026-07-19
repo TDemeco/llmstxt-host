@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from api.config import Settings
 from api.db import get_engine
 from api.orm import JobProgress, Site, Version, utcnow
-from api.progress import JOB_RETENTION_HOURS
+from api.progress import JOB_RETENTION_HOURS, ProgressWriter
 from api.store import RunResult, canonical_host, close_run
 from llmstxt_core.assemble import render
 from llmstxt_core.classify import classify
@@ -50,15 +50,18 @@ async def defer_run_pipeline(app: procrastinate.App, site_id: int) -> bool:
 
 @app.task(
     name="run_pipeline",
+    pass_context=True,
     retry=RetryStrategy(
         max_attempts=1,
         retry_exceptions=(sqlalchemy.exc.OperationalError, sqlalchemy.exc.InterfaceError),
     ),
 )
-async def run_pipeline(site_id: int) -> None:
+async def run_pipeline(context: JobContext, site_id: int) -> None:
     """Crawl one site, render its llms.txt, and close the run out into a
     version, an inventory refresh, and a check row. Every ending, success or
-    failure, lands through close_run so the schedule always advances."""
+    failure, lands through close_run so the schedule always advances, and the
+    progress writer mirrors each phase into the job_progress row along the
+    way."""
     engine = get_engine()
     site = await _load_site(engine, site_id)
     if site is None:
@@ -68,17 +71,25 @@ async def run_pipeline(site_id: int) -> None:
     started = utcnow()
     settings = Settings()
     limits = CrawlLimits(page_cap=settings.page_cap)
+    assert context.job.id is not None  # a running job always carries its id
+    writer = ProgressWriter(engine, context.job.id, site_id, settings.page_cap)
+    await writer.begin()
     try:
         fetcher = Fetcher(limits)
         try:
-            crawl_result = await crawl(site.root_url, limits, fetcher=fetcher)
+            crawl_result = await crawl(
+                site.root_url, limits, fetcher=fetcher, on_progress=writer.on_progress
+            )
         finally:
             await fetcher.aclose()
+        await writer.mark("assembling")
         run = _evaluate(site, crawl_result)
     except Exception:
         logger.exception("run_pipeline crashed for site %s", site_id)
         run = RunResult("failed", "internal", "", None, None, None, None)
-    await close_run(engine, site_id, run, started_at=started)
+    await writer.mark("finishing")
+    result = await close_run(engine, site_id, run, started_at=started)
+    await writer.terminal(result)
 
 
 async def _load_site(engine: AsyncEngine, site_id: int) -> Site | None:

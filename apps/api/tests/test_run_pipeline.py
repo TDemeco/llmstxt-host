@@ -5,7 +5,7 @@ from support import backdate, pages, versions
 from test_discover import routed_fetcher
 
 from api import tasks
-from api.orm import Check, Site, utcnow
+from api.orm import Check, JobProgress, Site, utcnow
 
 ROOT = "https://site.test/"
 
@@ -43,8 +43,20 @@ def use_site(monkeypatch, engine, routes):
     monkeypatch.setattr(tasks, "Fetcher", lambda limits: routed_fetcher(routes, limits))
 
 
-async def run_task(site_id):
-    await tasks.run_pipeline.func(site_id)
+class _FakeJob:
+    def __init__(self, job_id):
+        self.id = job_id
+
+
+class _FakeContext:
+    # The worker hands run_pipeline a JobContext. The task only reads the job id
+    # off it, so a job carrying that id is all a direct call needs.
+    def __init__(self, job_id):
+        self.job = _FakeJob(job_id)
+
+
+async def run_task(site_id, job_id=1):
+    await tasks.run_pipeline.func(_FakeContext(job_id), site_id)
 
 
 # --- db helpers -------------------------------------------------------------
@@ -64,6 +76,15 @@ async def last_check(engine, site_id):
                 select(Check).where(Check.site_id == site_id).order_by(Check.id.desc()).limit(1)
             )
         ).scalar_one()
+
+
+async def progress_row(engine, site_id):
+    async with AsyncSession(engine) as session:
+        return (
+            await session.execute(
+                select(JobProgress).where(JobProgress.site_id == site_id)
+            )
+        ).scalar_one_or_none()
 
 
 # --- tests ------------------------------------------------------------------
@@ -135,6 +156,9 @@ async def test_identity_drift_fails_and_preserves_state(engine, monkeypatch):
     assert check.outcome == "failed"
     assert check.reason == "identity_drift"
     assert check.detail["observed_host"] == "evil.test"
+    row = await progress_row(engine, site_id)
+    assert row is not None
+    assert row.phase == "failed"
 
 
 async def test_drift_within_registrable_domain_publishes(engine, monkeypatch):
@@ -176,6 +200,9 @@ async def test_crash_records_failed_internal(engine, monkeypatch):
     async with AsyncSession(engine) as session:
         site = await session.get(Site, site_id)
     assert site.next_check_at > utcnow()
+    row = await progress_row(engine, site_id)
+    assert row is not None
+    assert row.phase == "failed"
 
 
 async def test_pre_superseded_skips_the_crawl(engine, monkeypatch):
@@ -228,3 +255,9 @@ async def test_submit_then_run_then_recheck_end_to_end(engine, monkeypatch):
     rows = await versions(engine, site_id)
     assert [v.number for v in rows] == [1, 2]
     assert rows[1].rendered_text != rows[0].rendered_text
+
+    # job_progress phase differs from check.outcome: a clean publish with no
+    # reason lands here as succeeded, not degraded.
+    row = await progress_row(engine, site_id)
+    assert row is not None
+    assert row.phase == "succeeded"
