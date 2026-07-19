@@ -38,16 +38,45 @@ export function submitErrorText(reason: string): string {
   );
 }
 
-// The visible words on the home page submit form. Kept here so the one place
-// that owns product copy stays the one place, and components never inline it.
+// The visible words on the home page hero and submit form. Kept here so the one
+// place that owns product copy stays the one place, and components never inline
+// it. The heading carries its line break as a newline the hero splits on.
 export const submitFormCopy = {
-  heading: "Generate an llms.txt for any website",
-  tagline: "Paste a URL. We crawl the site, build a clean llms.txt, and keep it current as the site changes.",
+  prompt: "~/web $",
+  heading: "llms.txt for any site.\nGenerated, hosted, kept fresh.",
+  tagline:
+    "We crawl your site, distill a spec conformant llms.txt, serve it at a stable URL you can proxy, and recrawl on a schedule so it never goes stale.",
   inputLabel: "Website address",
-  placeholder: "example.com",
-  button: "Generate",
-  submitting: "Working",
+  placeholder: "acmelabs.dev",
+  button: "run →",
+  submitting: "working…",
+  subCaption: "free · no signup · yours at llmstxt.host/<your-site>/llms.txt",
+  helpCaption: "$ llmstxt --help",
 };
+
+// The three feature cards under the help caption on the home page. Each has an
+// eyebrow, a short title, and one supporting line, in the terminal voice.
+export const homeFeatures: ReadonlyArray<{
+  eyebrow: string;
+  title: string;
+  body: string;
+}> = [
+  {
+    eyebrow: "01 / crawl",
+    title: "We read your public pages",
+    body: "Respects robots rules, up to 100 pages, metadata extracted from every one.",
+  },
+  {
+    eyebrow: "02 / curate",
+    title: "A model names and groups them",
+    body: "Short descriptions, named sections, always linted against the spec, never malformed.",
+  },
+  {
+    eyebrow: "03 / host",
+    title: "Stable URL, updated automatically",
+    body: "Proxy it from your own domain. A new version only when content actually changes.",
+  },
+];
 
 // The step labels for the live progress view. Same home as the rest of the
 // product copy so a component never spells these out inline.
@@ -218,11 +247,14 @@ export function nextCheckText(nextCheckAt: string): string {
 }
 
 // The gallery of files this deployment has already generated, shown on the home
-// page below the submit form. The subheading says plainly where the list comes
-// from so it reads as our own testing, not a public directory of submissions.
+// page below the feature grid. The caption is the section heading, and the
+// subheading says plainly where the list comes from so it reads as our own
+// testing, not a public directory of submissions.
 export const galleryCopy = {
-  heading: "Generated files",
-  subheading: "A few of the sites we generated while testing this across the real web.",
+  heading: "$ ls ~/generated",
+  subheading: "A few sites we ran while testing across the real web.",
+  viewLabel: "view site →",
+  fileLabel: "llms.txt ↗",
 };
 
 // One card's version line: which version is current and when it was made.
