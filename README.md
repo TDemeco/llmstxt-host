@@ -188,6 +188,24 @@ stop once it reaches a terminal `succeeded`, `degraded`, or `failed`. The `phase
 or between runs). `version_ready` is the one boolean that decides whether a
 rendered file exists to show, independent of the current run's state.
 
+### Rate limiting
+
+Write requests are limited for each client address: submitting a site (and, once
+it ships, forcing a recheck) is capped at `RATE_LIMIT_PER_HOUR` requests an hour
+from one address. Reads are never limited. The limit keys on the address the
+reverse proxy reports in an `Llms-Txt-Client-Ip` header that the proxy overwrites
+on every request, never on anything the caller can set, so a forged forwarding
+header cannot dodge or poison the count. IPv6 callers are keyed on their /64 so
+one allocation cannot walk its own prefix past the limit.
+
+Over the limit the service returns `429` with the same `{"reason", "message"}`
+body every other rejection uses (`reason` is `rate_limited`) and a `Retry-After`
+header giving the seconds until the window frees up.
+
+The counter lives in the API process, so with more than one API replica the limit
+becomes per replica. Moving it to a shared store (Postgres) or enforcing it at the
+proxy is the path if the API scales out.
+
 ### Configuration
 
 All settings are read from the environment with the defaults below:
@@ -198,6 +216,9 @@ All settings are read from the environment with the defaults below:
 | `CHECK_INTERVAL_S` | `86400` | Seconds between rechecks, stamped on a site at creation time. |
 | `MAX_TRACKED_SITES` | `10000` | Soft cap on how many sites may be tracked. New submits over the cap get `429`. |
 | `MAX_PENDING_JOBS` | `100` | Soft cap on queued and running generation jobs. New submits over the cap get `429`. |
+| `RATE_LIMIT_PER_HOUR` | `30` | Write requests allowed from one client address per hour before `429`. |
+| `RATE_LIMIT_MAX_KEYS` | `10000` | Hard cap on tracked client addresses. At the cap an unseen address is refused so the map cannot grow without bound. |
+| `CHECK_COOLDOWN_S` | `900` | Minimum seconds between forced rechecks of one site (consumed by the recheck endpoint). |
 | `PROBE_DEADLINE_S` | `10` | Time budget for a single probe at submit time. |
 | `PROBE_CONCURRENCY` | `10` | How many submit probes may run at once. A full slate returns `429`. |
 | `PROGRESS_STALE_AFTER_S` | `600` | How long a progress row stays fresh enough to display before a running job shows counts withheld. |

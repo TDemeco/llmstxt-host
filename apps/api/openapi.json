@@ -120,6 +120,9 @@
       },
       "HealthStatus": {
         "properties": {
+          "rate_limit_skips": {
+            "$ref": "#/components/schemas/RateLimitSkips"
+          },
           "status": {
             "const": "ok",
             "title": "Status",
@@ -127,7 +130,8 @@
           }
         },
         "required": [
-          "status"
+          "status",
+          "rate_limit_skips"
         ],
         "title": "HealthStatus",
         "type": "object"
@@ -276,6 +280,24 @@
           "updated_at"
         ],
         "title": "ProgressResponse",
+        "type": "object"
+      },
+      "RateLimitSkips": {
+        "properties": {
+          "absent": {
+            "title": "Absent",
+            "type": "integer"
+          },
+          "malformed": {
+            "title": "Malformed",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "absent",
+          "malformed"
+        ],
+        "title": "RateLimitSkips",
         "type": "object"
       },
       "SiteInfo": {

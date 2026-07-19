@@ -145,6 +145,7 @@ export interface components {
         };
         /** HealthStatus */
         HealthStatus: {
+            rate_limit_skips: components["schemas"]["RateLimitSkips"];
             /**
              * Status
              * @constant
@@ -192,6 +193,13 @@ export interface components {
             updated_at: string | null;
             /** Version Ready */
             version_ready: boolean;
+        };
+        /** RateLimitSkips */
+        RateLimitSkips: {
+            /** Absent */
+            absent: number;
+            /** Malformed */
+            malformed: number;
         };
         /** SiteInfo */
         SiteInfo: {
