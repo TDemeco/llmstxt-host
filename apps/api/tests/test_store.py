@@ -1,14 +1,16 @@
 import asyncio
-from datetime import timedelta
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
 
 import psycopg
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from support import TEST_DB_URL, backdate, pages, versions
 from test_classify import page, result_of
 
 from api import store
+from api.config import Settings
 from api.enhancement import RenderCandidate
 from api.orm import Check, Page, Site, Version, utcnow
 from api.store import (
@@ -20,10 +22,13 @@ from api.store import (
     load_generation_baseline,
 )
 from llmstxt_core.classify import classify
+from llmstxt_core.discover import CrawlResult, PermanentLoss
 from llmstxt_core.models import RenderManifest
 from llmstxt_core.pipeline import GENERATOR_VERSION, PIPELINE_VERSION, build_manifest
 
 ROOT = "https://s.test/"
+DOCS = "https://s.test/docs/intro"
+GUIDE = "https://s.test/docs/guide"
 
 
 # --- fixtures for run inputs ------------------------------------------------
@@ -200,35 +205,69 @@ async def version_rows(engine, site_id):
 
 # --- closeout decision tests (pure logic, no database) ----------------------
 
+DEAD = "https://s.test/gone"
+MOVED = "https://s.test/old-link"
+TARGET = "https://s.test/target"
+OLD = "https://s.test/old"
+NEW = "https://s.test/new"
+NEVER_PUBLISHED = "https://s.test/never"
+
+WINDOW = timedelta(hours=72)
+NOW = datetime(2026, 7, 20, 12, 0, tzinfo=timezone.utc)
+INTERVAL = timedelta(days=1)
+
+
 def _manifest():
     return RenderManifest(site_name="s", summary="s", sections=[])
 
 
-def candidate(text, *, state="none", degraded=None):
+def candidate(text, *, state="none", degraded=None, reasons=()):
+    marks = list(reasons) if reasons else ([degraded] if degraded else [])
     return RenderCandidate(
         text=text,
         manifest=_manifest(),
         enhancement_state=state,
-        enhancement_detail=_detail(*([degraded] if degraded else [])),
+        enhancement_detail=_detail(*marks),
         degraded_reason=degraded,
         descriptions={},
         description_sources={},
     )
 
 
-def version(text, *, gen=GENERATOR_VERSION, pipe=PIPELINE_VERSION, state="none", degraded=None):
+def version(text, *, gen=GENERATOR_VERSION, pipe=PIPELINE_VERSION, state="none", degraded=None, urls=()):
+    # render_manifest is what published_urls reads. With no urls it holds an
+    # empty section, so a loss check finds nothing.
+    manifest = {"sections": [{"entries": [{"url": u} for u in urls]}]} if urls else {"sections": []}
     return Version(
-        rendered_text=text, generator_version=gen, pipeline_version=pipe,
-        enhancement_state=state, degraded_reason=degraded,
+        rendered_text=text, render_manifest=manifest, generator_version=gen,
+        pipeline_version=pipe, enhancement_state=state, degraded_reason=degraded,
     )
 
 
-def successful_run(cand, *, generation_changed):
+def _bare_crawl(permanent_losses):
+    # The smallest CrawlResult the pure decision reads: only its loss list
+    # matters, so every page and counter field stays empty.
+    return CrawlResult(
+        pages=[], root_url=ROOT, discovery="sitemap", discovered=0, attempted=0,
+        fetched=0, kept=0, non_html=[], errors=[], diagnostics=[], root_error=False,
+        robots_denied=False, limit_hit=None, permanent_losses=list(permanent_losses),
+    )
+
+
+def successful_run(cand, *, generation_changed, permanent_losses=()):
     return RunResult(
         outcome="succeeded", reason=None, deterministic=cand, enhanced=None,
-        crawl_result=None, classify_result=None, observed_host=None, job_id=1,
-        generation_changed=generation_changed, inventory_descriptions={},
-        inventory_description_sources={},
+        crawl_result=_bare_crawl(permanent_losses), classify_result=None,
+        observed_host=None, job_id=1, generation_changed=generation_changed,
+        inventory_descriptions={}, inventory_description_sources={},
+    )
+
+
+def decide(run, current, *, since=None, since_reason=None, at=NOW):
+    return decide_closeout(
+        run, current,
+        active_pending_since=since, active_pending_reason=since_reason,
+        now=at, interval=INTERVAL, pending_window=WINDOW,
     )
 
 
@@ -244,32 +283,258 @@ def successful_run(cand, *, generation_changed):
         (version("same", state="full"), candidate("same", state="partial"), False, None),
     ],
 )
-def test_closeout_decision(current, cand, publish, reason):
-    decision = decide_closeout(successful_run(cand, generation_changed=True), current)
+def test_publish_ladder(current, cand, publish, reason):
+    decision = decide(successful_run(cand, generation_changed=True), current)
     assert (decision.publish, decision.publish_reason) == (publish, reason)
-
-
-def test_failed_upgrade_on_unchanged_partial_keeps_current_artifact():
-    current = version("enhanced body", state="partial")
-    fallback = candidate("deterministic body", state="none")
-    decision = decide_closeout(successful_run(fallback, generation_changed=False), current)
-    assert (decision.publish, decision.publish_reason) == (False, None)
-
-
-def test_failed_pipeline_upgrade_on_unchanged_full_keeps_current_artifact():
-    # The hold on an unchanged enhanced artifact outranks the pipeline bump: a
-    # deterministic downgrade never replaces a full version just to restamp it.
-    current = version("enhanced body", state="full", pipe="pipe-0")
-    fallback = candidate("deterministic body", state="none")
-    decision = decide_closeout(successful_run(fallback, generation_changed=False), current)
-    assert (decision.publish, decision.publish_reason) == (False, None)
 
 
 def test_clearing_primary_degradation_publishes_at_same_state():
     current = version("same", state="full", degraded="truncated_content")
     cleared = candidate("same", state="full", degraded=None)
-    decision = decide_closeout(successful_run(cleared, generation_changed=False), current)
+    decision = decide(successful_run(cleared, generation_changed=False), current)
     assert (decision.publish, decision.publish_reason) == (True, "enhancement_state")
+
+
+def test_changed_inputs_without_synthesis_start_a_pending_episode():
+    current = version("enhanced body", state="full")
+    fallback = candidate("deterministic body", state="none", reasons=["llm_failed"])
+    decision = decide(successful_run(fallback, generation_changed=True), current)
+    assert decision.publish is False
+    assert decision.check_outcome == "update_pending"
+    assert decision.pending_since == NOW
+    assert decision.pending_reason == "llm_failed"
+    assert decision.forced_fallback is None
+    assert decision.forced_fallback_evaluated is True
+    assert decision.next_check_in == timedelta(hours=1)
+
+
+def test_continuing_episode_copies_the_marker_and_uses_the_interval():
+    since = NOW - timedelta(hours=10)
+    decision = decide(
+        successful_run(candidate("det", state="none", reasons=["llm_failed"]),
+                       generation_changed=False),
+        version("enhanced", state="full"),
+        since=since, since_reason="llm_failed",
+    )
+    assert decision.check_outcome == "update_pending"
+    assert decision.pending_since == since
+    assert decision.next_check_in == INTERVAL
+
+
+def test_episode_schedule_clamps_to_the_deadline():
+    # Sit 30 minutes short of the 72 hour deadline. The clamped remainder can only
+    # come from the deadline math: a bug reusing the 1 hour first retry would miss.
+    since = NOW - timedelta(hours=71.5)
+    decision = decide(
+        successful_run(candidate("det", state="none", reasons=["llm_failed"]),
+                       generation_changed=False),
+        version("enhanced", state="full"),
+        since=since, since_reason="llm_failed",
+    )
+    assert decision.next_check_in == timedelta(minutes=30)
+
+
+def test_one_second_before_the_deadline_still_holds():
+    since = NOW - WINDOW + timedelta(seconds=1)
+    decision = decide(
+        successful_run(candidate("det", state="none", reasons=["llm_failed"]),
+                       generation_changed=False),
+        version("enhanced", state="full"),
+        since=since, since_reason="llm_failed",
+    )
+    assert decision.publish is False
+    assert decision.check_outcome == "update_pending"
+
+
+def test_deadline_reached_publishes_deterministic_fallback():
+    since = NOW - WINDOW
+    decision = decide(
+        successful_run(candidate("det", state="none", reasons=["llm_failed"]),
+                       generation_changed=False),
+        version("enhanced", state="full"),
+        since=since, since_reason="llm_failed",
+    )
+    assert (decision.publish, decision.publish_reason) == (True, "rendered_text")
+    assert decision.forced_fallback == "deadline"
+    assert decision.pending_since is None
+
+
+def test_forced_condition_with_byte_identical_fallback_clears_without_publishing():
+    # Nothing to swap when the served text already equals the fallback, so the
+    # episode ends without minting a duplicate version.
+    since = NOW - WINDOW
+    current = version("same body", state="full")
+    decision = decide(
+        successful_run(candidate("same body", state="none", reasons=["llm_failed"]),
+                       generation_changed=False),
+        current, since=since, since_reason="llm_failed",
+    )
+    assert decision.publish is False
+    assert decision.check_outcome == "unchanged"
+    assert decision.pending_since is None
+
+
+def test_confirmed_loss_of_a_published_url_forces_fallback_immediately():
+    current = version("enhanced body", state="full", urls=[ROOT, DEAD])
+    run = successful_run(
+        candidate("det", state="none", reasons=["llm_failed"]),
+        generation_changed=True,
+        permanent_losses=[PermanentLoss(url=DEAD, kind="http_404")],
+    )
+    decision = decide(run, current)
+    assert (decision.publish, decision.forced_fallback) == (True, "confirmed_loss")
+
+
+def test_loss_matching_only_the_final_url_form_still_forces():
+    # The page was published under the final form of a redirect, and the recheck
+    # reached it through the old link. Either form confirms.
+    current = version("enhanced body", state="full", urls=[ROOT, TARGET])
+    run = successful_run(
+        candidate("det", state="none", reasons=["llm_failed"]),
+        generation_changed=True,
+        permanent_losses=[PermanentLoss(url=MOVED, kind="http_404", final_url=TARGET)],
+    )
+    assert decide(run, current).forced_fallback == "confirmed_loss"
+
+
+def test_confirmed_loss_forces_even_with_unchanged_inputs():
+    # The lost URL can leave the inventory on an earlier refresh, so this crawl's
+    # inputs match the stored hashes while the served file still links a confirmed
+    # dead page. It still swaps.
+    current = version("enhanced body", state="full", urls=[ROOT, DEAD])
+    run = successful_run(
+        candidate("det", state="none", reasons=["llm_failed"]),
+        generation_changed=False,
+        permanent_losses=[PermanentLoss(url=DEAD, kind="http_404")],
+    )
+    assert decide(run, current).forced_fallback == "confirmed_loss"
+
+
+def test_confirmed_loss_forces_over_an_unchanged_partial_artifact():
+    # An unchanged enhancement retry gets no deadline clock, but a confirmed
+    # loss still forces the swap regardless.
+    current = version("partial body", state="partial", urls=[ROOT, DEAD])
+    run = successful_run(
+        candidate("det", state="none", reasons=["llm_failed"]),
+        generation_changed=False,
+        permanent_losses=[PermanentLoss(url=DEAD, kind="http_404")],
+    )
+    assert decide(run, current).forced_fallback == "confirmed_loss"
+
+
+def test_loss_of_an_unpublished_url_does_not_force():
+    current = version("enhanced body", state="full", urls=[ROOT])
+    run = successful_run(
+        candidate("det", state="none", reasons=["llm_failed"]),
+        generation_changed=True,
+        permanent_losses=[PermanentLoss(url=NEVER_PUBLISHED, kind="http_404")],
+    )
+    assert decide(run, current).check_outcome == "update_pending"
+
+
+def test_canonical_replacement_of_a_published_url_forces():
+    current = version("enhanced body", state="full", urls=[ROOT, OLD])
+    run = successful_run(
+        candidate("det", state="none", reasons=["llm_failed"]),
+        generation_changed=True,
+        permanent_losses=[
+            PermanentLoss(url=OLD, kind="canonical_replacement", replacement=NEW)
+        ],
+    )
+    assert decide(run, current).forced_fallback == "confirmed_loss"
+
+
+def test_valid_enhanced_candidate_clears_pending_without_publishing():
+    # A byte identical enhanced retry publishes nothing, but the explicit result
+    # ends the episode.
+    current = version("enhanced body", state="full")
+    enhanced = candidate("enhanced body", state="full")
+    decision = decide(
+        successful_run(enhanced, generation_changed=False),
+        current, since=NOW - timedelta(hours=5), since_reason="llm_failed",
+    )
+    assert decision.publish is False
+    assert decision.check_outcome == "unchanged"
+    assert decision.pending_since is None
+
+
+def test_unchanged_enhancement_retry_never_starts_an_episode():
+    # A failed retry on unchanged inputs holds the partial artifact with a plain
+    # warning: no episode, no deadline.
+    current = version("partial body", state="partial")
+    decision = decide(
+        successful_run(candidate("det", state="none", reasons=["llm_failed"]),
+                       generation_changed=False),
+        current,
+    )
+    assert decision.check_outcome == "unchanged"
+    assert decision.pending_since is None
+
+
+def test_deterministic_current_publishes_fresh_deterministic_immediately():
+    # No enhancement quality to preserve, so no hold and no episode.
+    current = version("old det", state="none")
+    decision = decide(
+        successful_run(candidate("new det", state="none", reasons=["llm_failed"]),
+                       generation_changed=True),
+        current,
+    )
+    assert (decision.publish, decision.publish_reason) == (True, "rendered_text")
+    assert decision.check_outcome == "changed"
+
+
+def test_budget_reason_wins_over_llm_failed_in_the_marker():
+    decision = decide(
+        successful_run(candidate("det", state="none", reasons=["budget_hit", "llm_failed"]),
+                       generation_changed=True),
+        version("enhanced", state="full"),
+    )
+    assert decision.pending_reason == "budget_hit"
+
+
+def reuse_run(enhanced, deterministic, *, from_reuse):
+    # A run that carries both candidates: the enhanced one and the deterministic
+    # floor. from_reuse marks the enhanced candidate as a re-render of the current
+    # stored manifest rather than a fresh synthesis.
+    return RunResult(
+        outcome="succeeded", reason=None, deterministic=deterministic, enhanced=enhanced,
+        crawl_result=_bare_crawl(()), classify_result=None, observed_host=None, job_id=1,
+        generation_changed=False, inventory_descriptions={}, inventory_description_sources={},
+        enhanced_from_reuse=from_reuse,
+    )
+
+
+def test_reused_manifest_does_not_clear_an_active_episode():
+    # A reused full candidate re-renders the held file, so its text matches the
+    # current version. During a live episode it must not read as a recovery that
+    # ends the hold: the episode continues carrying its original open time.
+    since = NOW - timedelta(hours=5)
+    current = version("enhanced body", state="full")
+    reused = candidate("enhanced body", state="full")
+    fresh_det = candidate("fresh deterministic", state="none", reasons=["llm_failed"])
+    decision = decide(
+        reuse_run(reused, fresh_det, from_reuse=True),
+        current, since=since, since_reason="llm_failed",
+    )
+    assert decision.publish is False
+    assert decision.check_outcome == "update_pending"
+    assert decision.pending_since == since
+
+
+def test_fresh_full_still_clears_the_episode():
+    # The guard is specific to the reuse path. A genuine fresh full whose text
+    # differs from the current file still publishes and ends the episode.
+    since = NOW - timedelta(hours=5)
+    current = version("enhanced body", state="full")
+    fresh_full = candidate("genuinely new body", state="full")
+    fresh_det = candidate("fresh deterministic", state="none", reasons=["llm_failed"])
+    decision = decide(
+        reuse_run(fresh_full, fresh_det, from_reuse=False),
+        current, since=since, since_reason="llm_failed",
+    )
+    assert decision.publish is True
+    assert decision.check_outcome == "changed"
+    assert decision.pending_since is None
 
 
 # --- closeout tests ---------------------------------------------------------
@@ -799,23 +1064,24 @@ async def test_failed_upgrade_holds_current_and_preserves_llm_inventory(engine):
     assert "llm" in sources
 
 
-async def test_changed_input_model_failure_publishes_deterministic(engine):
+async def test_changed_input_model_failure_starts_pending_episode(engine):
     site_id = await new_site(engine)
     await _seed_full_version(engine, site_id)
     await backdate(engine, site_id)
 
-    # Inputs changed and the model failed, so closeout publishes fresh
-    # deterministic output rather than holding the stale enhanced artifact.
+    # Inputs changed and the model failed. The full artifact holds and a pending
+    # episode opens rather than downgrading straight to deterministic output.
     await close_run(
         engine, site_id,
         make_run(text="brand new deterministic", state="none", degraded="llm_failed", generation_changed=True),
         started_at=utcnow(),
     )
 
-    rows = await versions(engine, site_id)
-    assert [v.number for v in rows] == [1, 2]
-    assert rows[1].enhancement_state == "none"
-    assert rows[1].degraded_reason == "llm_failed"
+    assert [v.number for v in await versions(engine, site_id)] == [1]
+    last = (await checks(engine, site_id))[-1]
+    assert last.outcome == "update_pending"
+    assert last.detail["pending_reason"] == "llm_failed"
+    assert datetime.fromisoformat(last.detail["pending_since"]) == last.finished_at
 
 
 async def test_byte_identical_enhancement_upgrade_publishes(engine):
@@ -947,3 +1213,281 @@ async def test_partial_crawl_over_version_returns_committed_failed(engine):
 
     assert result == CloseoutResult("committed", "failed", "partial_crawl")
     assert [v.number for v in await versions(engine, site_id)] == [1]
+
+
+# --- pending episode wiring -------------------------------------------------
+
+SITE_ID = 1
+
+
+def settings():
+    return Settings(llm_update_pending_max_hours=72)
+
+
+async def seed_enhanced_version_and_pages(engine, *, urls):
+    # A site plus a full enhanced version 1 whose manifest carries the urls, and
+    # a matching page row for each with an llm sourced description. Backdated so
+    # the next close_run is due rather than superseded.
+    built = [page(u) for u in urls]
+    crawl = result_of(*built, root_url=ROOT)
+    classified = classify(crawl)
+    manifest = build_manifest(crawl, classified)
+    decisions = classified.decisions
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        async with session.begin():
+            session.add(
+                Site(id=SITE_ID, host="s.test", root_url=ROOT, next_check_at=utcnow() - timedelta(days=2))
+            )
+            # The page rows carry site_id as a plain value, so nothing tells the
+            # unit of work to insert the site first. Flush it before they land.
+            await session.flush()
+            session.add(
+                Version(
+                    site_id=SITE_ID, number=1, rendered_text="enhanced body",
+                    render_manifest=asdict(manifest), trigger="initial",
+                    generator_version=GENERATOR_VERSION, pipeline_version=PIPELINE_VERSION,
+                    enhancement_state="full", enhancement_detail={"reasons": []},
+                )
+            )
+            for p in built:
+                decision = decisions[p.url]
+                extract = p.extract
+                session.add(
+                    Page(
+                        site_id=SITE_ID, url=p.url, title=extract.title,
+                        meta_description=extract.meta_description, heading_outline=extract.headings,
+                        truncated_text=extract.truncated_text, content_hash=extract.content_hash,
+                        generation_input_hash=extract.generation_input_hash,
+                        description=f"Model text for {p.url}", description_source="llm",
+                        bucket=decision.bucket, curation_score=decision.score, disposition=decision.disposition,
+                    )
+                )
+
+
+async def seed_pending_episode(engine, *, pending_since, inventory=None, reason="llm_failed"):
+    urls = list(inventory) if inventory else [ROOT, DOCS]
+    await seed_enhanced_version_and_pages(engine, urls=urls)
+    if inventory:
+        async with AsyncSession(engine) as session:
+            async with session.begin():
+                for url, (gen_hash, desc) in inventory.items():
+                    row = (
+                        await session.execute(
+                            select(Page).where(Page.site_id == SITE_ID, Page.url == url)
+                        )
+                    ).scalar_one()
+                    row.generation_input_hash = gen_hash
+                    row.description = desc
+                    row.description_source = "llm"
+    # The latest check marks the episode: recent finish, marker pointing back to
+    # when the outage opened.
+    async with AsyncSession(engine) as session:
+        async with session.begin():
+            session.add(
+                Check(
+                    site_id=SITE_ID, started_at=pending_since, finished_at=utcnow(),
+                    trigger="scheduled", outcome="update_pending", reason=None,
+                    detail={"job_id": 1, "pending_since": pending_since.isoformat(), "pending_reason": reason},
+                    version_id=None,
+                )
+            )
+
+
+def pending_run(*, generation_changed, pages, permanent_losses=(), text="pending det"):
+    # A complete crawl that could only produce deterministic output. When pages
+    # is a dict of url to hash and description pairs the run carries those
+    # descriptions as its fresh inventory, so a continuing episode can prove the
+    # map refresh.
+    built = [page(u) for u in pages]
+    if isinstance(pages, dict):
+        by_url = {p.url: p for p in built}
+        for url, (gen_hash, _desc) in pages.items():
+            by_url[url].extract.generation_input_hash = gen_hash
+    crawl = result_of(*built, root_url=ROOT)
+    crawl.permanent_losses = list(permanent_losses)
+    classified = classify(crawl)
+    manifest = build_manifest(crawl, classified)
+    extracted, extracted_sources = _extracted(crawl, classified)
+    if isinstance(pages, dict):
+        descriptions = {url: desc for url, (_h, desc) in pages.items()}
+        sources = {url: "extracted" for url in pages}
+    else:
+        descriptions, sources = extracted, extracted_sources
+    deterministic = RenderCandidate(
+        text=text, manifest=manifest, enhancement_state="none",
+        enhancement_detail=_detail("llm_failed"), degraded_reason="llm_failed",
+        descriptions=extracted, description_sources=extracted_sources,
+    )
+    return RunResult(
+        outcome="succeeded", reason=None, deterministic=deterministic, enhanced=None,
+        crawl_result=crawl, classify_result=classified, observed_host=None, job_id=1,
+        generation_changed=generation_changed,
+        inventory_descriptions=descriptions, inventory_description_sources=sources,
+    )
+
+
+def partial_crawl_run(*, permanent_losses=(), pages=None):
+    built = [page(u) for u in (pages or [ROOT, DOCS])]
+    crawl = result_of(*built, root_url=ROOT)
+    crawl.permanent_losses = list(permanent_losses)
+    classified = classify(crawl)
+    manifest = build_manifest(crawl, classified)
+    extracted, extracted_sources = _extracted(crawl, classified)
+    deterministic = RenderCandidate(
+        text="partial", manifest=manifest, enhancement_state="none",
+        enhancement_detail=_detail("partial_crawl"), degraded_reason="partial_crawl",
+        descriptions=extracted, description_sources=extracted_sources,
+    )
+    return RunResult(
+        outcome="succeeded_degraded", reason="partial_crawl", deterministic=deterministic,
+        enhanced=None, crawl_result=crawl, classify_result=classified, observed_host=None,
+        job_id=1, generation_changed=False,
+        inventory_descriptions=extracted, inventory_description_sources=extracted_sources,
+    )
+
+
+async def version_count(engine, site_id):
+    async with AsyncSession(engine) as session:
+        return (
+            await session.execute(
+                select(func.count()).select_from(Version).where(Version.site_id == site_id)
+            )
+        ).scalar_one()
+
+
+async def inventory_urls(engine, site_id):
+    return {p.url for p in await pages(engine, site_id)}
+
+
+async def inventory_descriptions(engine, site_id):
+    return {p.url: p.description for p in await pages(engine, site_id)}
+
+
+async def latest_check(engine, site_id):
+    async with AsyncSession(engine) as session:
+        return (
+            await session.execute(
+                select(Check).where(Check.site_id == site_id).order_by(Check.id.desc()).limit(1)
+            )
+        ).scalar_one()
+
+
+async def load_site(engine, site_id):
+    async with AsyncSession(engine) as session:
+        return await session.get(Site, site_id)
+
+
+async def test_update_pending_refreshes_inventory_without_a_version(engine):
+    await seed_enhanced_version_and_pages(engine, urls=[ROOT, DOCS])
+    run = pending_run(generation_changed=True, pages=[ROOT, DOCS, GUIDE])
+    result = await close_run(engine, SITE_ID, run, started_at=utcnow(), settings=settings())
+    assert result == CloseoutResult("committed", "unchanged", run.reason)
+    assert await version_count(engine, SITE_ID) == 1
+    assert await inventory_urls(engine, SITE_ID) == {ROOT, DOCS, GUIDE}
+    check = await latest_check(engine, SITE_ID)
+    assert check.outcome == "update_pending"
+    assert datetime.fromisoformat(check.detail["pending_since"]) == check.finished_at
+
+
+async def test_continuing_episode_still_refreshes_description_maps(engine):
+    since = utcnow() - timedelta(hours=5)
+    await seed_pending_episode(
+        engine, pending_since=since,
+        inventory={ROOT: ("hash-r", "old model text"), DOCS: ("hash-d", "old model text")},
+    )
+    run = pending_run(
+        generation_changed=False,
+        pages={ROOT: ("hash-r", "fresh extracted"), DOCS: ("hash-d", "fresh extracted")},
+    )
+    await close_run(engine, SITE_ID, run, started_at=utcnow(), settings=settings())
+    descriptions = await inventory_descriptions(engine, SITE_ID)
+    assert descriptions[DOCS] == "fresh extracted"
+    check = await latest_check(engine, SITE_ID)
+    assert check.outcome == "update_pending"
+    assert datetime.fromisoformat(check.detail["pending_since"]) == since
+
+
+async def test_update_pending_check_detail_carries_the_full_marker(engine):
+    await seed_enhanced_version_and_pages(engine, urls=[ROOT, DOCS])
+    run = pending_run(generation_changed=True, pages=[ROOT, DOCS])
+    await close_run(engine, SITE_ID, run, started_at=utcnow(), settings=settings())
+    detail = (await latest_check(engine, SITE_ID)).detail
+    assert detail["pending_reason"] == "llm_failed"
+    assert detail["forced_fallback_evaluated"] is True
+    assert detail["generation_changed"] is True
+    assert detail["job_id"] == 1
+    assert "next_retry_at" in detail
+
+
+async def test_clears_pending_uses_the_runs_fresh_maps(engine):
+    # A valid enhanced retry ends the episode and takes the run's descriptions,
+    # not the stored ones, since the artifact really is being rebuilt.
+    since = utcnow() - timedelta(hours=5)
+    await seed_pending_episode(
+        engine, pending_since=since,
+        inventory={ROOT: ("hash-r", "old model text"), DOCS: ("hash-d", "old model text")},
+    )
+    crawl = result_of(page(ROOT), page(DOCS), root_url=ROOT)
+    classified = classify(crawl)
+    enhanced = enhanced_candidate(crawl, classified, text="enhanced body")
+    run = make_run(text="enhanced body", pages=[page(ROOT), page(DOCS)], enhanced=enhanced, generation_changed=False)
+    await close_run(engine, SITE_ID, run, started_at=utcnow(), settings=settings())
+    check = await latest_check(engine, SITE_ID)
+    assert check.outcome == "unchanged"
+    assert "pending_since" not in check.detail
+    sources = {p.description_source for p in await pages(engine, SITE_ID)}
+    assert sources == {"llm"}
+    # The text itself must be the run's rebuild, not the seeded model text. A
+    # wrongly kept stored map would leave "old model text" in place and pass the
+    # source check alone.
+    descriptions = await inventory_descriptions(engine, SITE_ID)
+    assert descriptions[DOCS] == f"Model written description for {DOCS} with plenty of detail."
+
+
+async def test_partial_crawl_with_a_published_loss_still_holds(engine):
+    # The lost page is one the seeded manifest actually links, so the loss really
+    # is a published one. A partial crawl still cannot be trusted to swap, so the
+    # run holds instead of forcing the fallback out.
+    await seed_pending_episode(engine, pending_since=utcnow() - timedelta(hours=80))
+    run = partial_crawl_run(permanent_losses=[PermanentLoss(url=DOCS, kind="http_404")])
+    await close_run(engine, SITE_ID, run, started_at=utcnow(), settings=settings())
+    assert await version_count(engine, SITE_ID) == 1
+    assert (await latest_check(engine, SITE_ID)).outcome == "failed"
+
+
+async def test_partial_crawl_during_episode_clamps_to_the_deadline(engine):
+    since = utcnow() - timedelta(hours=71)
+    await seed_pending_episode(engine, pending_since=since)
+    await close_run(engine, SITE_ID, partial_crawl_run(), started_at=utcnow(), settings=settings())
+    site = await load_site(engine, SITE_ID)
+    check = await latest_check(engine, SITE_ID)
+    assert datetime.fromisoformat(check.detail["pending_since"]) == since
+    assert site.next_check_at <= since + timedelta(hours=72)
+
+
+async def test_failure_after_the_deadline_backs_off_from_now(engine):
+    await seed_pending_episode(engine, pending_since=utcnow() - timedelta(hours=80))
+    before = utcnow()
+    await close_run(engine, SITE_ID, partial_crawl_run(), started_at=before, settings=settings())
+    site = await load_site(engine, SITE_ID)
+    assert site.next_check_at > before
+    assert site.next_check_at >= before + timedelta(minutes=30)
+    # Past the deadline the backoff runs from now, not from a stale deadline, so
+    # it lands near the 1 hour transient retry. The slack absorbs test runtime.
+    assert site.next_check_at <= before + timedelta(hours=2)
+
+
+async def test_publication_clears_the_pending_marker(engine):
+    since = utcnow() - timedelta(hours=5)
+    await seed_pending_episode(engine, pending_since=since)
+    # A confirmed loss of a published page forces the swap and ends the episode.
+    run = pending_run(
+        generation_changed=True, pages=[ROOT, DOCS],
+        permanent_losses=[PermanentLoss(url=ROOT, kind="http_404")],
+    )
+    await close_run(engine, SITE_ID, run, started_at=utcnow(), settings=settings())
+    assert [v.number for v in await versions(engine, SITE_ID)] == [1, 2]
+    check = await latest_check(engine, SITE_ID)
+    assert check.outcome == "changed"
+    assert "pending_since" not in check.detail
+    assert check.detail["forced_fallback"] == "confirmed_loss"

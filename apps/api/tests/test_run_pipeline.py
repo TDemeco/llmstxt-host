@@ -1,4 +1,6 @@
+import json
 from dataclasses import asdict
+from datetime import timedelta
 
 import httpx
 from sqlalchemy import select
@@ -15,7 +17,7 @@ from api.store import close_run
 from llmstxt_core.assemble import render
 from llmstxt_core.classify import classify
 from llmstxt_core.linter import validate_generated_output
-from llmstxt_core.llm import DispatchFailure
+from llmstxt_core.llm import DispatchFailure, DispatchSuccess
 from llmstxt_core.pipeline import (
     GENERATOR_VERSION,
     PIPELINE_VERSION,
@@ -306,6 +308,44 @@ class _AuthFailClient:
         pass
 
 
+class _RecoveredClient:
+    # A configured client that answers both tiers with valid payloads, so a run
+    # that actually reaches the model produces a fresh full candidate and
+    # publishes. Closes over the crawl to cover the eligible pages exactly.
+    def __init__(self, crawl, classified):
+        decisions = classified.decisions
+        survivors = [p.url for p in crawl.pages if decisions[p.url].disposition in ("keep", "optional")]
+        self._descriptions = {
+            url: f"A clear generated description for the page at {url} with real detail."
+            for url in survivors
+        }
+        self._keep = [u for u in survivors if decisions[u].disposition == "keep"]
+        self._optional = [u for u in survivors if decisions[u].disposition == "optional"]
+
+    async def dispatch(self, request, *, mode, include_reasoning_effort):
+        if request.schema_name == "page_descriptions":
+            content = json.dumps(
+                {"descriptions": [{"url": u, "description": d} for u, d in self._descriptions.items()]}
+            )
+        else:
+            sections = []
+            if self._keep:
+                sections.append({"name": "Pages", "optional": False, "urls": self._keep})
+            if self._optional:
+                sections.append({"name": "Optional", "optional": True, "urls": self._optional})
+            content = json.dumps(
+                {
+                    "site_name": "Recovered Site",
+                    "summary": "A short summary of the recovered site.",
+                    "sections": sections,
+                }
+            )
+        return DispatchSuccess(content, 10, 10, None, 5, mode)
+
+    async def aclose(self):
+        pass
+
+
 async def seed_full_version(engine, crawl, classified, *, manifest=None, gen=GENERATOR_VERSION, pipe=PIPELINE_VERSION, state="full"):
     # Store a full enhanced version whose rendered text matches its manifest, so
     # a re-render on the fast path reproduces exactly the served bytes.
@@ -524,3 +564,207 @@ async def test_submit_then_run_then_recheck_end_to_end(engine, monkeypatch):
     row = await progress_row(engine, site_id)
     assert row is not None
     assert row.phase == "succeeded"
+
+
+# --- the monitored hold end to end -----------------------------------------
+
+DOCS = "https://site.test/docs/intro"
+
+
+async def seed_full_over_routes(engine, urls, *, gen_hash="seed-hash"):
+    # A full enhanced version 1 whose pages carry a stale generation baseline, so
+    # the next real crawl reads as changed inputs and, with no provider, can only
+    # offer a deterministic downgrade over the full artifact.
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        async with session.begin():
+            site = Site(host="site.test", root_url=ROOT, next_check_at=utcnow() - timedelta(days=2))
+            session.add(site)
+            await session.flush()
+            site_id = site.id
+            manifest = {
+                "site_name": "site", "summary": "s",
+                "sections": [{"entries": [{"url": u} for u in urls]}],
+            }
+            session.add(
+                Version(
+                    site_id=site_id, number=1, rendered_text="seeded enhanced body",
+                    render_manifest=manifest, trigger="initial",
+                    generator_version=GENERATOR_VERSION, pipeline_version=PIPELINE_VERSION,
+                    enhancement_state="full", enhancement_detail={"reasons": []},
+                )
+            )
+            for u in urls:
+                session.add(
+                    Page(
+                        site_id=site_id, url=u, title="Title", meta_description="A description",
+                        heading_outline=[], truncated_text="body text", content_hash="seed",
+                        generation_input_hash=gen_hash, description="model text",
+                        description_source="llm", bucket="misc", curation_score=0.5, disposition="keep",
+                    )
+                )
+    return site_id
+
+
+async def test_changed_inputs_without_a_provider_open_a_pending_episode(engine, monkeypatch):
+    use_site(monkeypatch, engine, two_page_site())
+    site_id = await seed_full_over_routes(engine, [ROOT, DOCS])
+
+    await run_task(site_id)
+
+    # The full artifact holds and the episode opens: no version 2, and the check
+    # records the pending marker rather than a fresh deterministic downgrade.
+    assert [v.number for v in await versions(engine, site_id)] == [1]
+    check = await last_check(engine, site_id)
+    assert check.outcome == "update_pending"
+    assert check.detail["pending_reason"] == "llm_failed"
+    assert check.detail["pending_since"] == check.finished_at.isoformat()
+
+
+async def test_pending_episode_persists_and_refreshes_across_runs(engine, monkeypatch):
+    use_site(monkeypatch, engine, two_page_site())
+    site_id = await seed_full_over_routes(engine, [ROOT, DOCS])
+
+    await run_task(site_id)
+    first = await last_check(engine, site_id)
+    assert first.outcome == "update_pending"
+    seen_after_first = {p.url: p.last_seen_at for p in await pages(engine, site_id)}
+
+    await backdate(engine, site_id)
+    await run_task(site_id)
+
+    second = await last_check(engine, site_id)
+    assert second.outcome == "update_pending"
+    # The second recheck stays in the same episode, carrying the original open
+    # time forward rather than downgrading to a plain unchanged hold.
+    assert second.detail["pending_since"] == first.detail["pending_since"]
+    assert [v.number for v in await versions(engine, site_id)] == [1]
+    later = {p.url: p.last_seen_at for p in await pages(engine, site_id)}
+    assert all(later[u] > seen_after_first[u] for u in seen_after_first)
+
+
+async def test_url_drop_during_hold_reattempts_instead_of_reusing(engine):
+    # A full version lists three URLs. A later crawl stops finding one of them
+    # (delisted from the sitemap, not a dead link), so the inputs read as changed
+    # and, with no provider, the run can only hold the current file and open an
+    # episode. The surviving URLs then leave the generation baseline matching the
+    # trimmed crawl, so a repeat crawl would read as unchanged inputs and the fast
+    # path would normally reuse the stored manifest. While the hold is live that
+    # reuse is suppressed, so the next identical crawl re-attempts the model
+    # instead: with no provider it still yields nothing and the episode rides on.
+    crawl_full, classified = s_crawl()
+    site_id, _ = await seed_full_version(engine, crawl_full, classified)
+
+    def dropped_crawl():
+        # The same site with one published URL gone. The remaining pages keep
+        # their seeded generation hashes, so a repeat reads as unchanged inputs.
+        return result_of(
+            classify_page(SROOT),
+            classify_page("https://s.test/docs"),
+            root_url=SROOT,
+        )
+
+    await backdate(engine, site_id)
+    site = await load_site(engine, site_id)
+    run_1 = await tasks._evaluate(engine, Settings(), site, dropped_crawl(), job_id=2)
+    await close_run(engine, site_id, run_1, started_at=utcnow())
+    first = await last_check(engine, site_id)
+    assert first.outcome == "update_pending"
+    assert "pending_since" in first.detail
+
+    await backdate(engine, site_id)
+    site = await load_site(engine, site_id)
+    run_2 = await tasks._evaluate(engine, Settings(), site, dropped_crawl(), job_id=3)
+    # The active hold suppresses reuse, so the run re-attempts enhancement rather
+    # than re-rendering the held manifest. With no provider that attempt yields no
+    # enhanced candidate, and nothing was reused.
+    assert run_2.enhanced is None
+    assert run_2.enhanced_from_reuse is False
+    assert await llm_calls(engine) == []
+    await close_run(engine, site_id, run_2, started_at=utcnow())
+
+    second = await last_check(engine, site_id)
+    # The episode rides on rather than being cleared to unchanged, and no new
+    # version is minted.
+    assert second.outcome == "update_pending"
+    assert second.detail["pending_since"] == first.detail["pending_since"]
+    assert [v.number for v in await versions(engine, site_id)] == [1]
+
+
+async def test_confirmed_loss_forces_the_deterministic_fallback_instead_of_holding(engine, monkeypatch):
+    # A page the current published file links now 404s while the model is still
+    # down. A confirmed dead page outranks the hold: the served file points at a
+    # gone page, so the deterministic fallback goes out at once rather than
+    # opening a pending episode over a file known to be wrong.
+    routes = two_page_site()
+    routes["site.test/docs/intro"] = httpx.Response(404)
+    use_site(monkeypatch, engine, routes)
+    site_id = await seed_full_over_routes(engine, [ROOT, DOCS])
+
+    await run_task(site_id)
+
+    rows = await versions(engine, site_id)
+    assert [v.number for v in rows] == [1, 2]
+    assert rows[1].enhancement_state == "none"
+    check = await last_check(engine, site_id)
+    assert check.outcome == "changed"
+    assert check.detail["forced_fallback"] == "confirmed_loss"
+    assert "pending_since" not in check.detail
+
+
+async def test_hold_retries_the_model_and_a_recovered_provider_ends_it(engine, monkeypatch):
+    # The whole retry policy in one run: a full version holds when the provider is
+    # down, and once the provider recovers the next due crawl actually calls it,
+    # publishes the fresh file, and ends the episode. A configured provider makes
+    # the difference between reuse and a real call visible in the call rows.
+    crawl_full, classified = s_crawl()
+    site_id, _ = await seed_full_version(engine, crawl_full, classified)
+
+    def dropped():
+        # The same site with one published URL gone, so the inputs read as changed
+        # against the seeded three URL baseline and open a hold.
+        return result_of(
+            classify_page(SROOT),
+            classify_page("https://s.test/docs"),
+            root_url=SROOT,
+        )
+
+    # First due crawl with the provider failing. The full artifact holds and the
+    # episode opens, and exactly one model call was attempted before it failed.
+    monkeypatch.setattr(tasks, "LLMClient", lambda *args, **kwargs: _AuthFailClient())
+    await backdate(engine, site_id)
+    site = await load_site(engine, site_id)
+    run_down = await tasks._evaluate(engine, configured_settings(), site, dropped(), job_id=2)
+    assert run_down.enhanced is None
+    await close_run(engine, site_id, run_down, started_at=utcnow())
+    first = await last_check(engine, site_id)
+    assert first.outcome == "update_pending"
+    assert "pending_since" in first.detail
+    calls_while_down = await llm_calls(engine)
+    assert len(calls_while_down) == 1
+    assert calls_while_down[0].status == "failed"
+
+    # Second due crawl, identical inputs, provider recovered. The hold suppresses
+    # the reuse fast path, so the run really calls the model, and the recovery
+    # publishes a fresh full version and ends the episode.
+    recovered = dropped()
+    monkeypatch.setattr(
+        tasks, "LLMClient",
+        lambda *args, **kwargs: _RecoveredClient(recovered, classify(recovered)),
+    )
+    await backdate(engine, site_id)
+    site = await load_site(engine, site_id)
+    run_up = await tasks._evaluate(engine, configured_settings(), site, recovered, job_id=3)
+    assert run_up.enhanced is not None
+    assert run_up.enhanced_from_reuse is False
+    calls_after_recovery = await llm_calls(engine)
+    # A real second attempt reached the provider rather than reusing the held file.
+    assert len(calls_after_recovery) > len(calls_while_down)
+    assert any(c.status == "succeeded" for c in calls_after_recovery)
+
+    await close_run(engine, site_id, run_up, started_at=utcnow())
+    second = await last_check(engine, site_id)
+    assert second.outcome == "changed"
+    assert "pending_since" not in second.detail
+    rows = await versions(engine, site_id)
+    assert [v.number for v in rows] == [1, 2]
+    assert rows[1].enhancement_state == "full"

@@ -47,6 +47,10 @@ class Settings(BaseSettings):
     llm_describe_output_micros_per_million: int = Field(default=0, ge=0)
     llm_synthesize_input_micros_per_million: int = Field(default=0, ge=0)
     llm_synthesize_output_micros_per_million: int = Field(default=0, ge=0)
+    # How long a site may serve its last enhanced file while the model keeps
+    # failing. Once this many hours pass since the outage began, the closeout
+    # stops waiting and publishes the deterministic fallback.
+    llm_update_pending_max_hours: int = Field(default=72, gt=0)
 
     @property
     def sqlalchemy_database_url(self) -> str:
