@@ -7,6 +7,7 @@ import { useRouter } from "next/navigation";
 import { api } from "@/lib/api/client";
 import { submitErrorText, submitFormCopy } from "@/lib/copy";
 import { normalizeUrl, routeForSubmit } from "@/lib/submit";
+import { btnPrimary } from "@/lib/ui";
 
 export function SubmitForm({ initialUrl = "" }: { initialUrl?: string }) {
   const router = useRouter();
@@ -43,33 +44,40 @@ export function SubmitForm({ initialUrl = "" }: { initialUrl?: string }) {
   }
 
   return (
-    <form onSubmit={handleSubmit} className="w-full max-w-xl" noValidate>
+    <form onSubmit={handleSubmit} className="w-full" noValidate>
       <label htmlFor={`${errorId}-input`} className="sr-only">
         {submitFormCopy.inputLabel}
       </label>
-      <div className="flex flex-col gap-3 sm:flex-row">
+      <div className="flex items-center rounded-md border border-border-input bg-raised p-1.5 focus-within:border-accent">
+        <span aria-hidden="true" className="select-none pl-3.5 pr-2 text-[16px] text-accent">
+          $
+        </span>
+        <span aria-hidden="true" className="select-none whitespace-pre text-[16px] text-dim">
+          {submitFormCopy.commandPrefix}
+        </span>
         <input
           id={`${errorId}-input`}
           type="text"
           inputMode="url"
           autoComplete="url"
+          spellCheck={false}
           value={url}
           onChange={(event) => setUrl(event.target.value)}
           placeholder={submitFormCopy.placeholder}
           aria-invalid={error ? true : undefined}
           aria-describedby={error ? errorId : undefined}
-          className="flex-1 rounded-lg border border-neutral-300 bg-transparent px-4 py-3 text-base outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-400 dark:border-neutral-700 dark:focus:border-neutral-400"
+          className="min-w-0 flex-1 bg-transparent px-1 py-3 text-[16px] text-hi outline-none placeholder:text-dim"
         />
         <button
           type="submit"
           disabled={pending}
-          className="rounded-lg bg-neutral-900 px-6 py-3 text-base font-medium text-white transition-colors hover:bg-neutral-700 focus:outline-none focus:ring-2 focus:ring-neutral-400 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
+          className={`${btnPrimary} shrink-0 disabled:cursor-not-allowed disabled:opacity-60`}
         >
           {pending ? submitFormCopy.submitting : submitFormCopy.button}
         </button>
       </div>
       {error ? (
-        <p id={errorId} role="alert" className="mt-2 text-sm text-red-600 dark:text-red-400">
+        <p id={errorId} role="alert" className="mt-2 text-[13px] text-error">
           {error}
         </p>
       ) : null}

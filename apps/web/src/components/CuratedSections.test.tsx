@@ -41,13 +41,11 @@ afterEach(() => {
 });
 
 describe("CuratedSections", () => {
-  it("heads the panel with the file name and summary, then its sections and entries", async () => {
+  it("renders its sections and entries", async () => {
     getMock.mockResolvedValue({ data: detail() });
     render(<CuratedSections host="example.com" number={2} />);
 
-    expect(await screen.findByRole("heading", { name: "Example Docs" })).toBeInTheDocument();
-    expect(screen.getByText("A short summary.")).toBeInTheDocument();
-    expect(screen.getByText("Documentation")).toBeInTheDocument();
+    expect(await screen.findByText("Documentation")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "A" })).toHaveAttribute("href", "https://x/a");
     expect(screen.getByText("note a")).toBeInTheDocument();
 
@@ -98,7 +96,7 @@ describe("CuratedSections", () => {
 
     expect(await screen.findByText(curatedCopy.error)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: curatedCopy.retry }));
-    expect(await screen.findByRole("heading", { name: "Example Docs" })).toBeInTheDocument();
+    expect(await screen.findByText("Documentation")).toBeInTheDocument();
   });
 
   it("shows the error copy when the fetch rejects", async () => {

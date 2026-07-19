@@ -58,6 +58,39 @@ function stepStatus(index: number, currentIndex: number, finished: boolean): Ste
   return finished ? "complete" : "active";
 }
 
+// The mark and colors a log line wears for its status. A complete step reads as a
+// green check, the published line as a bright star, the active step as a live dot,
+// and a step still to come as a faint dot.
+function lineLook(id: StepId, status: StepStatus): {
+  mark: string;
+  markClass: string;
+  textClass: string;
+} {
+  if (status === "complete") {
+    return id === "done"
+      ? { mark: "★", markClass: "text-hi", textClass: "text-hi" }
+      : { mark: "✓", markClass: "text-accent", textClass: "text-file" };
+  }
+  if (status === "active") {
+    return { mark: "·", markClass: "text-dim", textClass: "text-file" };
+  }
+  return { mark: "·", markClass: "text-faint", textClass: "text-faint" };
+}
+
+const blockClass =
+  "min-h-[280px] overflow-x-auto rounded-md border border-border bg-inset px-8 py-7 text-[13.5px] leading-[2.1] text-file";
+
+// A green block that blinks on the last line while a run is live, sitting where
+// the next log line will land. Decorative, so it carries no time of its own.
+function CursorLine() {
+  return (
+    <div aria-hidden="true" className="flex items-baseline gap-2">
+      <span className="text-log-ts">──:──</span>
+      <span className="inline-block h-[17px] w-[9px] animate-[blink_1s_step-end_infinite] bg-accent align-text-bottom" />
+    </div>
+  );
+}
+
 export function ProgressStepper({ state, phase, counters }: ProgressStepperProps) {
   const active = state === "queued" || state === "running";
   const stepId = currentStep(state, phase);
@@ -81,7 +114,7 @@ export function ProgressStepper({ state, phase, counters }: ProgressStepperProps
   const liveLabel = stepId ? progressStepCopy[stepId] : progressWorkingText;
 
   return (
-    <div className="w-full max-w-xl">
+    <div className="w-full">
       <p role="status" aria-live="polite" className="sr-only">
         {liveLabel}
       </p>
@@ -90,45 +123,52 @@ export function ProgressStepper({ state, phase, counters }: ProgressStepperProps
           role="progressbar"
           aria-busy="true"
           aria-label={progressWorkingText}
-          className="flex items-center gap-2 text-sm text-neutral-600 dark:text-neutral-400"
+          className={blockClass}
         >
-          <span
-            aria-hidden="true"
-            className="h-3 w-3 animate-pulse rounded-full bg-neutral-400"
-          />
-          {progressWorkingText}
+          <div className="flex items-baseline gap-2">
+            <span aria-hidden="true" className="text-log-ts">
+              ──:──
+            </span>
+            <span aria-hidden="true" className="text-dim">
+              ·
+            </span>
+            <span>{progressWorkingText}</span>
+          </div>
+          <CursorLine />
         </div>
       ) : (
-        <ol className="flex flex-col gap-2">
-          {steps.map((id, index) => {
-            const status = stepStatus(index, currentIndex, finished);
-            const showCount =
-              id === "crawling" && counters !== null && status !== "pending";
-            return (
-              <li
-                key={id}
-                data-status={status}
-                aria-current={status === "active" ? "step" : undefined}
-                className="flex items-baseline gap-2 text-sm"
-              >
-                <span
-                  className={
-                    status === "pending"
-                      ? "text-neutral-400 dark:text-neutral-600"
-                      : "font-medium text-neutral-900 dark:text-neutral-100"
-                  }
+        <div className={blockClass}>
+          <ol className="flex flex-col">
+            {steps.map((id, index) => {
+              const status = stepStatus(index, currentIndex, finished);
+              const showCount =
+                id === "crawling" && counters !== null && status !== "pending";
+              const look = lineLook(id, status);
+              return (
+                <li
+                  key={id}
+                  data-status={status}
+                  aria-current={status === "active" ? "step" : undefined}
+                  className="flex items-baseline gap-2"
                 >
-                  {progressStepCopy[id]}
-                </span>
-                {showCount ? (
-                  <span className="text-neutral-500 dark:text-neutral-400">
-                    {crawlCountText(counters.fetched, counters.discovered, counters.page_cap)}
+                  <span aria-hidden="true" className="text-log-ts">
+                    ──:──
                   </span>
-                ) : null}
-              </li>
-            );
-          })}
-        </ol>
+                  <span aria-hidden="true" className={look.markClass}>
+                    {look.mark}
+                  </span>
+                  <span className={look.textClass}>{progressStepCopy[id]}</span>
+                  {showCount ? (
+                    <span className="text-dim">
+                      {crawlCountText(counters.fetched, counters.discovered, counters.page_cap)}
+                    </span>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ol>
+          {active ? <CursorLine /> : null}
+        </div>
       )}
     </div>
   );

@@ -4,16 +4,13 @@ import { redirect } from "next/navigation";
 import { CuratedSections } from "@/components/CuratedSections";
 import { DiffPanel } from "@/components/DiffPanel";
 import { SubmitForm } from "@/components/SubmitForm";
+import { VersionTimeline } from "@/components/VersionTimeline";
 import { serverApi } from "@/lib/api/server";
-import {
-  degradedText,
-  filePanelCopy,
-  generatedAtText,
-  historicalCopy,
-  siteCopy,
-} from "@/lib/copy";
+import { degradedText, filePanelCopy, historicalCopy, siteCopy } from "@/lib/copy";
 import type { components } from "@/lib/api/schema";
+import { LlmsTxt } from "@/lib/renderLlmsTxt";
 import { bracketHost } from "@/lib/submit";
+import { Command, Notice } from "@/lib/ui";
 
 type VersionDetail = components["schemas"]["VersionDetail"];
 
@@ -73,28 +70,30 @@ export default async function VersionPage({ params }: VersionPageProps) {
   const siteHref = `/site/${encodeURIComponent(host)}`;
 
   return (
-    <main className="flex min-h-screen flex-col items-center px-6 py-16">
-      <div className="flex w-full max-w-xl flex-col gap-8">
-        <div
-          role="status"
-          className="rounded-lg border border-neutral-200 bg-neutral-50 px-4 py-3 text-sm text-neutral-700 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-300"
-        >
-          {historicalCopy.banner(number, detail.created_at)}{" "}
-          <Link
-            href={siteHref}
-            className="font-medium underline underline-offset-4 hover:no-underline"
-          >
-            {historicalCopy.backToCurrent}
-          </Link>
-        </div>
-
-        <HistoricalFile host={host} number={number} detail={detail} fileText={fileText} />
-
-        <CuratedSections host={host} number={number} />
-
-        <DiffPanel host={host} number={number} />
+    <div className="mx-auto flex max-w-[860px] flex-col gap-8 px-[clamp(20px,5vw,40px)] pt-[clamp(44px,8vw,72px)] pb-20">
+      <div
+        role="status"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border-soft bg-raised px-4 py-3 text-[13px]"
+      >
+        <span className="text-mute">
+          <span aria-hidden="true" className="mr-2 text-warn">
+            ◷
+          </span>
+          {historicalCopy.banner(number, detail.created_at)}
+        </span>
+        <Link href={siteHref} className="text-accent hover:text-accent-hover">
+          {historicalCopy.backToCurrent}
+        </Link>
       </div>
-    </main>
+
+      <HistoricalFile host={host} number={number} detail={detail} fileText={fileText} />
+
+      <CuratedSections host={host} number={number} />
+
+      <DiffPanel host={host} number={number} />
+
+      <VersionTimeline host={host} activeNumber={number} />
+    </div>
   );
 }
 
@@ -118,42 +117,48 @@ function HistoricalFile({
 
   return (
     <div className="flex w-full flex-col gap-4">
-      <header className="flex flex-col gap-1">
-        <h1 className="text-2xl font-semibold break-words">{host}</h1>
-        <p className="text-xs font-medium uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
-          {filePanelCopy.machineGeneratedLabel}
-        </p>
-        <p className="text-sm text-neutral-600 dark:text-neutral-400">
-          {generatedAtText(detail.created_at)}
-        </p>
+      <header className="flex flex-col gap-2">
+        <h1 className="text-[clamp(22px,5vw,30px)] font-bold break-words text-hi">
+          {host}
+          <span aria-hidden="true" className="font-normal text-faint">
+            /llms.txt
+          </span>
+          <span aria-hidden="true" className="font-normal text-faint">
+            {" "}
+            @ v{number}
+          </span>
+        </h1>
+        <p className="text-[12px] text-faint">{historicalCopy.meta}</p>
       </header>
 
       {degraded ? (
-        <p
-          role="status"
-          className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200"
-        >
+        <Notice tone="warn" role="status" aria-live="polite">
           {degraded}
-        </p>
+        </Notice>
       ) : null}
 
-      <pre className="max-h-[28rem] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-neutral-200 bg-neutral-50 p-4 font-mono text-sm leading-relaxed text-neutral-800 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-200">
-        {fileText}
-      </pre>
+      <div className="flex flex-col gap-3">
+        <Command>{historicalCopy.fileCaption(number)}</Command>
+        <LlmsTxt text={fileText} />
+      </div>
 
       <div className="flex flex-wrap items-center gap-3">
         <a
           href={rawHref}
-          className="text-sm font-medium underline underline-offset-4 hover:no-underline"
+          className="text-[13px] text-dim underline underline-offset-4 hover:text-accent hover:no-underline"
         >
           {filePanelCopy.rawLinkLabel}
         </a>
       </div>
 
-      <div className="flex flex-col gap-1 text-xs text-neutral-500 dark:text-neutral-400">
+      <div className="mt-8 flex flex-col gap-1 text-[12px] leading-[1.8] text-faint">
         <p>
-          {filePanelCopy.provenance}{" "}
-          <a href="/removal" className="underline underline-offset-4 hover:no-underline">
+          <span>{filePanelCopy.provenance}</span>
+          {" · "}
+          <a
+            href="/removal"
+            className="text-dim underline underline-offset-[3px] hover:text-accent hover:no-underline"
+          >
             {filePanelCopy.removalLinkLabel}
           </a>
         </p>
@@ -167,19 +172,18 @@ function HistoricalFile({
 // lists the versions that do exist.
 function UnknownVersion({ host, label }: { host: string; label: string }) {
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center px-6 py-16">
-      <div className="flex w-full max-w-xl flex-col items-center gap-6 text-center">
-        <h1 className="text-2xl font-semibold sm:text-3xl">
-          {historicalCopy.versionNotFound(label)}
-        </h1>
-        <Link
-          href={`/site/${encodeURIComponent(host)}`}
-          className="font-medium underline underline-offset-4 hover:no-underline"
-        >
-          {historicalCopy.backToCurrent}
-        </Link>
-      </div>
-    </main>
+    <div className="mx-auto max-w-[860px] px-[clamp(20px,5vw,40px)] pt-[clamp(44px,8vw,72px)] pb-20">
+      <Command className="mb-5">{siteCopy.prompt}</Command>
+      <h1 className="mb-5 text-[clamp(22px,5vw,30px)] font-bold leading-[1.15] tracking-[-0.02em] text-hi">
+        {historicalCopy.versionNotFound(label)}
+      </h1>
+      <Link
+        href={`/site/${encodeURIComponent(host)}`}
+        className="text-[13px] text-accent hover:text-accent-hover"
+      >
+        {historicalCopy.backToCurrent}
+      </Link>
+    </div>
   );
 }
 
@@ -187,12 +191,15 @@ function UnknownVersion({ host, label }: { host: string; label: string }) {
 // form, prefilled with what they typed so one click starts a run.
 function NotFoundFunnel({ host }: { host: string }) {
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center px-6 py-16">
-      <div className="flex w-full max-w-xl flex-col items-center gap-6 text-center">
-        <h1 className="text-2xl font-semibold sm:text-3xl">{siteCopy.notFoundHeading}</h1>
-        <p className="text-neutral-600 dark:text-neutral-400">{siteCopy.notFoundBody}</p>
-        <SubmitForm initialUrl={bracketHost(host)} />
-      </div>
-    </main>
+    <div className="mx-auto max-w-[860px] px-[clamp(20px,5vw,40px)] pt-[clamp(44px,8vw,72px)] pb-20">
+      <Command className="mb-5">{siteCopy.prompt}</Command>
+      <h1 className="mb-5 text-[clamp(22px,5vw,30px)] font-bold leading-[1.15] tracking-[-0.02em] text-hi">
+        {siteCopy.notFoundHeading}
+      </h1>
+      <p className="mb-8 max-w-[620px] text-[15px] leading-[1.7] text-mute">
+        {siteCopy.notFoundBody}
+      </p>
+      <SubmitForm initialUrl={bracketHost(host)} />
+    </div>
   );
 }

@@ -132,11 +132,12 @@ describe("FilePanel", () => {
   });
 
   it("links to the raw file at its hosted domain shaped address", () => {
-    render(<FilePanel site={siteInfo()} fileText={fileText} />);
-    expect(screen.getByRole("link", { name: filePanelCopy.rawLinkLabel })).toHaveAttribute(
-      "href",
-      "/example.com/llms.txt",
-    );
+    const { container } = render(<FilePanel site={siteInfo()} fileText={fileText} />);
+    const rawLink = container.querySelector<HTMLAnchorElement>('a[href="/example.com/llms.txt"]');
+    expect(rawLink).not.toBeNull();
+    // The visible URL is the link's accessible name now, so the two match and no
+    // aria-label overrides the label with a different sentence.
+    expect(rawLink).toHaveAccessibleName(filePanelCopy.rawLink("example.com"));
   });
 
   it("states the file's provenance and links to the removal page", () => {

@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 
 import { CuratedSections } from "@/components/CuratedSections";
@@ -12,8 +13,18 @@ import { ThinContentNotice } from "@/components/ThinContentNotice";
 import { VersionTimeline } from "@/components/VersionTimeline";
 import { api } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
-import { checkCooldownText, checkNowCopy, jobFailureText, siteCopy, submitErrorText } from "@/lib/copy";
+import {
+  checkCooldownText,
+  checkNowCopy,
+  failureCard,
+  jobFailureText,
+  progressLog,
+  siteCopy,
+  submitErrorText,
+  successCtaLabel,
+} from "@/lib/copy";
 import { bracketHost } from "@/lib/submit";
+import { btnPrimary, btnSecondary } from "@/lib/ui";
 import { useSiteProgress, type SiteProgress } from "@/lib/useSiteProgress";
 
 type SiteInfo = components["schemas"]["SiteInfo"];
@@ -163,9 +174,9 @@ function CheckWatch({
     <div
       role="status"
       aria-live="polite"
-      className="flex items-center gap-2 text-sm text-neutral-600 dark:text-neutral-400"
+      className="flex items-center gap-2 text-[13px] text-mute"
     >
-      <span aria-hidden="true" className="h-3 w-3 animate-pulse rounded-full bg-neutral-400" />
+      <span aria-hidden="true" className="h-2.5 w-2.5 animate-pulse rounded-full bg-accent" />
       {checkNowCopy.checking}
     </div>
   );
@@ -238,23 +249,23 @@ function CheckNow({
   const busy = phase === "submitting" || phase === "checking";
 
   return (
-    <div className="flex w-full max-w-xl flex-col gap-3">
+    <div className="flex w-full flex-col gap-3">
       <button
         type="button"
         onClick={start}
         disabled={busy}
-        className="self-start rounded-lg bg-neutral-900 px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-neutral-700 focus:outline-none focus:ring-2 focus:ring-neutral-400 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
+        className={`${btnSecondary} self-start disabled:cursor-not-allowed disabled:opacity-60`}
       >
         {checkNowCopy.button}
       </button>
       {phase === "checking" ? <CheckWatch key={run} host={host} onDone={settle} /> : null}
       {phase === "done" && update.state !== "pending" ? (
-        <p role="status" aria-live="polite" className="text-sm text-neutral-600 dark:text-neutral-400">
+        <p role="status" aria-live="polite" className="text-[13px] text-accent">
           {checkNowCopy.upToDate}
         </p>
       ) : null}
       {notice ? (
-        <p role="status" aria-live="polite" className="text-sm text-neutral-600 dark:text-neutral-400">
+        <p role="status" aria-live="polite" className="text-[13px] text-mute">
           {notice}
         </p>
       ) : null}
@@ -284,23 +295,19 @@ export function SiteLive({ host, initialSite }: SiteLiveProps) {
   );
 }
 
-type View = "ready" | "failed" | "active";
+type View = "ready" | "succeeded" | "failed" | "active";
 
 // Before the first poll lands the hook reports a null state, so fall back to
-// what the server already knew. Once polling reports a terminal state with no
-// published file, the run ended with nothing to show.
+// what the server already knew. A terminal run with a published file goes
+// straight to the file, a terminal failure to the failure card, and a terminal
+// success whose file has not loaded yet to a link that opens it.
 function viewFor(progress: SiteProgress, initialSite: SiteInfo | null): View {
   if (progress.versionReady) return "ready";
   if (progress.state === null) {
     return initialSite?.generation_state === "failed" ? "failed" : "active";
   }
-  if (
-    progress.state === "failed" ||
-    progress.state === "succeeded" ||
-    progress.state === "degraded"
-  ) {
-    return "failed";
-  }
+  if (progress.state === "failed") return "failed";
+  if (progress.state === "succeeded" || progress.state === "degraded") return "succeeded";
   return "active";
 }
 
@@ -329,10 +336,31 @@ function LiveView({ host, initialSite, onRetried }: LiveViewProps) {
     return <ReadyFileView host={host} initialSite={null} initialFileText={null} />;
   }
 
+  if (view === "succeeded") {
+    // The run finished but the file has not loaded into this view yet. Point at
+    // the site page, which serves the freshly published file on its own.
+    return (
+      <div className="flex w-full flex-wrap items-center gap-5">
+        <Link
+          href={`/site/${encodeURIComponent(host)}`}
+          className={btnPrimary}
+        >
+          {successCtaLabel}
+        </Link>
+        <span className="text-[13px] text-faint">{progressLog.publishedCaption}</span>
+      </div>
+    );
+  }
+
   if (view === "failed") {
     const reason = progress.outcome?.reason ?? initialSite?.last_check?.reason ?? null;
     const degradedReason = progress.outcome?.degraded_reason ?? null;
-    const policyDenial = reason === "robots_disallowed";
+    // Headline reasons carry their own retry wording. Everything else keeps the
+    // plain label and the transient hint. The robots card reuses the policy hint,
+    // so a policy denial still reads softer without a special case here.
+    const card = reason ? failureCard[reason] : undefined;
+    const retryLabel = card?.retryLabel ?? siteCopy.retryLabel;
+    const retryHint = card?.retryHint ?? siteCopy.retryHint;
 
     async function retry() {
       if (retrying) return;
@@ -357,21 +385,21 @@ function LiveView({ host, initialSite, onRetried }: LiveViewProps) {
     }
 
     return (
-      <div className="flex w-full max-w-xl flex-col gap-4">
+      <div className="flex w-full flex-col gap-5">
         <OutcomeNotice failureReason={reason} degradedReason={degradedReason} />
-        <p className="text-sm text-neutral-600 dark:text-neutral-400">
-          {policyDenial ? siteCopy.retryHintPolicy : siteCopy.retryHint}
-        </p>
-        <button
-          type="button"
-          onClick={retry}
-          disabled={retrying}
-          className="self-start rounded-lg bg-neutral-900 px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-neutral-700 focus:outline-none focus:ring-2 focus:ring-neutral-400 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
-        >
-          {siteCopy.retryLabel}
-        </button>
+        <div className="flex flex-wrap items-center gap-4">
+          <button
+            type="button"
+            onClick={retry}
+            disabled={retrying}
+            className={`${btnPrimary} disabled:cursor-not-allowed disabled:opacity-60`}
+          >
+            {retryLabel}
+          </button>
+          <span className="text-[12px] text-faint">{retryHint}</span>
+        </div>
         {retryError ? (
-          <p role="alert" className="text-sm text-red-600 dark:text-red-400">
+          <p role="alert" className="text-[13px] text-error">
             {retryError}
           </p>
         ) : null}
@@ -380,16 +408,15 @@ function LiveView({ host, initialSite, onRetried }: LiveViewProps) {
   }
 
   return (
-    <div className="flex w-full max-w-xl flex-col gap-3">
+    <div className="flex w-full flex-col gap-4">
       <ProgressStepper
         state={progress.state}
         phase={progress.phase}
         counters={progress.counters}
       />
+      <p className="text-[12px] text-faint">{progressLog.runningNote}</p>
       {progress.reconnecting ? (
-        <p className="text-xs text-neutral-400 dark:text-neutral-500">
-          {siteCopy.reconnectingHint}
-        </p>
+        <p className="text-[12px] text-faint">{siteCopy.reconnectingHint}</p>
       ) : null}
     </div>
   );

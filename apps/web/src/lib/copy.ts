@@ -38,25 +38,55 @@ export function submitErrorText(reason: string): string {
   );
 }
 
-// The visible words on the home page submit form. Kept here so the one place
-// that owns product copy stays the one place, and components never inline it.
+// The visible words on the home page hero and submit form. Kept here so the one
+// place that owns product copy stays the one place, and components never inline
+// it. The heading carries its line break as a newline the hero splits on.
 export const submitFormCopy = {
-  heading: "Generate an llms.txt for any website",
-  tagline: "Paste a URL. We crawl the site, build a clean llms.txt, and keep it current as the site changes.",
+  prompt: "~/web $",
+  heading: "llms.txt for any site.\nGenerated, hosted, kept fresh.",
+  tagline:
+    "We crawl your site, distill a spec conformant llms.txt, serve it at a stable URL you can proxy, and recrawl on a schedule so it never goes stale.",
   inputLabel: "Website address",
-  placeholder: "example.com",
-  button: "Generate",
-  submitting: "Working",
+  commandPrefix: "generate ",
+  placeholder: "acmelabs.dev",
+  button: "run →",
+  submitting: "working…",
+  subCaption: "free · no signup · yours at llmstxt.host/<your-site>/llms.txt",
+  helpCaption: "$ llmstxt --help",
 };
+
+// The three feature cards under the help caption on the home page. Each has an
+// eyebrow, a short title, and one supporting line, in the terminal voice.
+export const homeFeatures: ReadonlyArray<{
+  eyebrow: string;
+  title: string;
+  body: string;
+}> = [
+  {
+    eyebrow: "01 / crawl",
+    title: "We read your public pages",
+    body: "Respects robots rules, up to 100 pages, metadata extracted from every one.",
+  },
+  {
+    eyebrow: "02 / curate",
+    title: "A model names and groups them",
+    body: "Short descriptions, named sections, always linted against the spec, never malformed.",
+  },
+  {
+    eyebrow: "03 / host",
+    title: "Stable URL, updated automatically",
+    body: "Proxy it from your own domain. A new version only when content actually changes.",
+  },
+];
 
 // The step labels for the live progress view. Same home as the rest of the
 // product copy so a component never spells these out inline.
 export const progressStepCopy = {
-  submitted: "Submitted",
-  crawling: "Crawling",
-  describing: "Describing",
-  assembling: "Assembling",
-  done: "Done",
+  submitted: "run queued",
+  crawling: "crawling the site",
+  describing: "describing pages",
+  assembling: "assembling the file",
+  done: "published",
 } as const;
 
 // Shown while a run is live but the backend has not reported a phase yet.
@@ -71,6 +101,17 @@ export function crawlCountText(fetched: number, discovered: number, cap: number 
   const line = `fetched ${fetched} of ${discovered} ${pages} found`;
   return cap !== null && discovered > cap ? `${line}, capped at ${cap}` : line;
 }
+
+// Supporting lines for the live progress log. The line text for each phase is
+// progressStepCopy above. These two are the note under a running log and the
+// caption beside the finished run link.
+export const progressLog = {
+  runningNote: "this usually takes ~30 seconds · the page keeps itself updated",
+  publishedCaption: "published · next check in 24h",
+};
+
+// The link shown once a run finishes. It points at the published file.
+export const successCtaLabel = "cat llms.txt →";
 
 type JobFailureReason =
   | "unreachable"
@@ -129,8 +170,9 @@ export function degradedText(reason: string): string {
 // progress, a run that failed, a finished file, or a site we do not track yet.
 // The words live here with the rest of the product copy.
 export const siteCopy = {
-  notFoundHeading: "We are not tracking that site yet",
-  notFoundBody: "Enter its address below to generate one now.",
+  prompt: "~/web $",
+  notFoundHeading: "We do not track that site yet.",
+  notFoundBody: "Enter its address below and we will crawl it and generate an llms.txt now.",
   readyBody: "The generated file lives at its stable address.",
   readyLinkLabel: "Open the raw llms.txt",
   preparingFile: "Preparing the file.",
@@ -142,15 +184,51 @@ export const siteCopy = {
   retryHintPolicy: "If the site later allows crawlers, you can start another run here.",
 };
 
+type FailureCardCopy = {
+  tag: string;
+  title: string;
+  body: string;
+  retryLabel: string;
+  retryHint: string;
+};
+
+// The three headline failure variants each get their own titled card. Every
+// other reason falls back to a plain error card built from its jobFailureCopy
+// sentence, so this map only needs the three. The robots case reuses the policy
+// retry hint so the softer wording stays in one place.
+export const failureCard: Record<string, FailureCardCopy> = {
+  robots_disallowed: {
+    tag: "policy",
+    title: "This site asks crawlers to stay out",
+    body: "The site's robots.txt disallows crawling, so we cannot generate a file for it. This is the site's own choice, not an outage.",
+    retryLabel: "check again",
+    retryHint: siteCopy.retryHintPolicy,
+  },
+  unreachable: {
+    tag: "error",
+    title: "We could not reach the site",
+    body: "The origin did not respond within our time budget. This is usually temporary, a scheduled recheck will try again automatically.",
+    retryLabel: "try again",
+    retryHint: "or wait, we retry on our own shortly",
+  },
+  no_html: {
+    tag: "error",
+    title: "No readable pages found",
+    body: "We reached the site but found no HTML pages to work from. It may be a single page app that renders without server HTML, or gated behind a login.",
+    retryLabel: "try again",
+    retryHint: "check the address points at public pages",
+  },
+};
+
 // The recheck control on a published site. A visitor can ask for a fresh check
 // instead of waiting for the scheduled one. These strings cover the button, the
 // live line while it runs, the confirmation once it settles, the plain line for
 // a recheck that could not complete, and the throttle reply the API sends when
 // checks come too fast.
 export const checkNowCopy = {
-  button: "Check now",
-  checking: "Checking for updates.",
-  upToDate: "Up to date.",
+  button: "check now",
+  checking: "checking for updates…",
+  upToDate: "✓ up to date",
   // Shown when a recheck ends in failure but the API gave no specific reason.
   // The last good file is still on the page, so this points back to it.
   recheckFailed: "We could not finish the recheck this time. The file above is the last version we generated.",
@@ -177,36 +255,68 @@ function formatUtc(iso: string): string {
 
 // The banner shown when someone resubmits a site we already track.
 export function trackedNoticeText(nextCheckAt: string): string {
-  return `We already track this site. The next check is scheduled for ${formatUtc(nextCheckAt)} UTC.`;
+  return `This site is already tracked. The next check is scheduled for ${formatUtc(nextCheckAt)} UTC.`;
 }
 
 // The words on the finished file panel. Grouped here so the component stays copy
 // free like the rest of the product surface.
 export const filePanelCopy = {
   machineGeneratedLabel: "Unofficial, machine generated",
-  copyButton: "Copy",
-  copyConfirmation: "Copied to clipboard",
-  downloadButton: "Download",
+  // The current version pill and the model enhancement badge in the panel header.
+  currentPill: (number: number) => `v${number} · current`,
+  enhancedPill: "enhanced",
+  caption: "$ cat llms.txt",
+  copyButton: "copy",
+  copyConfirmation: "✓ copied",
+  downloadButton: "download",
+  // The stable address an owner can proxy, shown as the link's own text so its
+  // visible label and its accessible name are the same. The trailing arrow is
+  // decorative and rendered on its own, so it stays out of this text.
+  rawLink: (host: string) => `llmstxt.host/${host}/llms.txt`,
+  // A plain sentence label for the raw link on the historical version view, where
+  // the address is not spelled out inline.
   rawLinkLabel: "Open the raw file",
   formatChecked: "Checked against the llms.txt format before publishing.",
   provenance:
-    "This file was generated automatically from a public crawl and is not published or endorsed by the site owner.",
-  removalLinkLabel: "Request removal",
+    "generated automatically from a public crawl · not published or endorsed by the site owner",
+  removalLinkLabel: "request removal",
 };
 
 // The static removal page. No form and no button: with no accounts there is
 // nothing to authenticate a self serve delete against, so it describes a human
-// reviewed request rather than dressing up a flow that does not exist.
+// reviewed request rather than dressing up a flow that does not exist. The
+// steps split into segments because the design paints the contact address a
+// shade brighter than the words around it.
 export const removalCopy = {
-  heading: "Request removal of a site",
-  whatThisIs:
-    "This service generates an llms.txt from a public crawl of a site, hosts it at a stable address, and rechecks it on a schedule. A generated file is not official and carries no endorsement from the site owner.",
-  howTo:
-    "To have a site and its history removed, email removal@llmstxt.host from an address at that domain, or ask us to verify a DNS TXT record you place. Once we confirm you control the domain, the site and every version we hold are deleted.",
-  reviewed:
-    "A person reviews each request, usually within a few days. There is no account system, so there is no way to prove ownership in the browser, which is why this is handled by hand.",
-  future:
-    "DNS TXT verification is the path that would let an owner claim a site and automate this.",
+  prompt: "~/web $",
+  heading: "$ man llmstxt-removal",
+  whatThis: {
+    label: "WHAT THIS IS",
+    body: "This service generates an llms.txt from a public crawl of your site, hosts it at a stable address, and rechecks it on a schedule. Every file is unofficial and carries no endorsement from you.",
+  },
+  howTo: {
+    label: "HOW TO REMOVE YOUR SITE",
+    intro:
+      "Prove you control the domain, and we delete the site and every version we hold. Two ways:",
+    steps: [
+      {
+        marker: "1.",
+        segments: [
+          { text: "email ", hi: false },
+          { text: "removal@llmstxt.host", hi: true },
+          { text: " from an address at your domain", hi: false },
+        ],
+      },
+      {
+        marker: "2.",
+        segments: [{ text: "or place a DNS TXT record we give you", hi: false }],
+      },
+    ],
+  },
+  notes: {
+    label: "NOTES",
+    body: "A person reviews each request, usually within a few days. There are no accounts, so ownership can't be proven in the browser, which is why this is handled by hand.",
+  },
 };
 
 export function generatedAtText(createdAt: string): string {
@@ -218,11 +328,14 @@ export function nextCheckText(nextCheckAt: string): string {
 }
 
 // The gallery of files this deployment has already generated, shown on the home
-// page below the submit form. The subheading says plainly where the list comes
-// from so it reads as our own testing, not a public directory of submissions.
+// page below the feature grid. The caption is the section heading, and the
+// subheading says plainly where the list comes from so it reads as our own
+// testing, not a public directory of submissions.
 export const galleryCopy = {
-  heading: "Generated files",
-  subheading: "A few of the sites we generated while testing this across the real web.",
+  heading: "$ ls ~/generated",
+  subheading: "A few sites we ran while testing across the real web.",
+  viewLabel: "view site →",
+  fileLabel: "llms.txt ↗",
 };
 
 // One card's version line: which version is current and when it was made.
@@ -294,12 +407,13 @@ export const thinContentCopy = {
 // The curated page list for one version. Kept copy free like the rest of the
 // product surface so the component only arranges what these strings say.
 export const curatedCopy = {
+  tree: "$ tree --sections",
   empty: "This version lists no pages.",
   error: "Could not load the page list.",
   retry: "Try again",
   // Some pages are marked optional by the generator. The label flags them in
   // place rather than moving them into a section of their own.
-  optional: "Optional",
+  optional: "optional",
 };
 
 type ChangeCounts = components["schemas"]["ChangeCounts"];
@@ -312,11 +426,16 @@ function pageWord(count: number): string {
 // readable sentence, tolerating the nulls the API sends (version 1 has no byte
 // delta, and a version with no publishing check has no counts at all).
 export const timelineCopy = {
-  heading: "Version history",
+  gitLog: "$ git log --versions",
   error: "Could not load the version history.",
   retry: "Try again",
-  current: "Current",
-  degraded: "Generated with limitations",
+  current: "● current",
+  viewing: "● viewing",
+  view: "view →",
+  degraded: "△ generated with limitations",
+  // The fuller label a screen reader reads for a row, since the visible number is
+  // a terse "v3".
+  rowLabel: (number: number) => `Version ${number}`,
   changeLine(change: ChangeCounts | null): string | null {
     if (change === null) return null;
     const parts: string[] = [];
@@ -341,9 +460,10 @@ export const timelineCopy = {
 // distinct: a first version has no predecessor, while a byte identical republish
 // has one but changed no bytes.
 export const diffCopy = {
-  heading: "Changes from the previous version",
-  show: "Show changes",
-  hide: "Hide changes",
+  // The git style caption above the diff, naming the two versions it compares.
+  caption: (previous: number, current: number) => `$ diff v${previous} v${current}`,
+  show: "show changes",
+  hide: "hide changes",
   firstVersion: "This is the first version, so there is nothing to compare it against.",
   noChanges: "No textual changes in this version.",
   error: "Could not load the changes.",
@@ -354,14 +474,19 @@ export const diffCopy = {
 // and when it was made, and the fallback line answers a number that has no
 // version behind it.
 export const historicalCopy = {
-  backToCurrent: "Back to the current version",
+  backToCurrent: "back to current →",
+  // The static meta line under the historical file header. The bytes are pinned to
+  // this version and cached, so they read the same forever once published.
+  meta: "unofficial, machine generated · pinned bytes, cached forever",
+  // The command caption above a pinned version's file block.
+  fileCaption: (number: number) => `$ cat llms.txt@v${number}`,
   // States only the historical fact. It does not name the current version number:
   // the site snapshot and the version detail are separate fetches, so a publish
   // landing between them would make any such number stale. The link back to the
   // site page resolves to whatever is current at click time, so that carries the
   // pointer instead of a number that can go wrong.
   banner(number: number, createdAt: string): string {
-    return `Historical version ${number}, generated ${formatUtc(createdAt)} UTC.`;
+    return `historical version ${number} · generated ${formatUtc(createdAt)} UTC`;
   },
   versionNotFound(label: string): string {
     return `Version ${label} was not found for this site.`;
@@ -373,4 +498,25 @@ export const historicalCopy = {
 export const historicalErrorCopy = {
   message: "Something went wrong loading this version. Please try again.",
   retry: "Try again",
+};
+
+type ChromeNavItem = { label: string; href: string; external?: boolean };
+
+// The header wordmark, nav links, and footer lines shown on every route. The nav
+// arrow and the footer middot are terminal glyphs a visitor reads, so they live
+// in the copy. "machine generated" stays unhyphenated to match the file panel.
+export const chromeCopy: {
+  wordmark: string;
+  nav: ReadonlyArray<ChromeNavItem>;
+  footerLeft: string;
+  footerRight: string;
+} = {
+  wordmark: "llmstxt.host",
+  nav: [
+    { label: "generate", href: "/" },
+    { label: "removal", href: "/removal" },
+    { label: "github ↗", href: "https://github.com/TDemeco/llms-txt-tobias-demeco", external: true },
+  ],
+  footerLeft: "llmstxt.host · unofficial, machine generated files",
+  footerRight: "removal@llmstxt.host",
 };

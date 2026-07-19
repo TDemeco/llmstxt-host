@@ -1,4 +1,5 @@
 import { pendingUpdateCopy, relativeTime, type Update } from "@/lib/copy";
+import { Notice } from "@/lib/ui";
 
 type PendingUpdateBannerProps = {
   update?: Update | null;
@@ -20,15 +21,9 @@ export function PendingUpdateBanner({ update }: PendingUpdateBannerProps) {
     lines.push(pendingUpdateCopy.nextAttempt(relativeTime(update.next_retry_at)));
   }
   return (
-    <div
-      role="status"
-      aria-live="polite"
-      className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 dark:border-amber-900 dark:bg-amber-950"
-    >
-      <p className="text-sm font-semibold text-amber-900 dark:text-amber-200">
-        {pendingUpdateCopy.heading}
-      </p>
-      <p className="mt-1 text-sm text-amber-800 dark:text-amber-300">{lines.join(" ")}</p>
-    </div>
+    <Notice tone="warn" role="status" aria-live="polite">
+      <p className="font-semibold">{pendingUpdateCopy.heading}</p>
+      <p className="mt-1 leading-relaxed">{lines.join(" ")}</p>
+    </Notice>
   );
 }

@@ -3,6 +3,7 @@ import Link from "next/link";
 import { apiOrigin } from "@/lib/api/server";
 import type { components } from "@/lib/api/schema";
 import { galleryCopy, galleryVersionText, nextCheckText } from "@/lib/copy";
+import { cardGrid, Command } from "@/lib/ui";
 
 type SiteInfo = components["schemas"]["SiteInfo"];
 type VersionInfo = components["schemas"]["VersionInfo"];
@@ -78,38 +79,31 @@ export async function Gallery() {
   if (cards.length === 0) return null;
 
   return (
-    <section className="flex w-full max-w-4xl flex-col gap-6">
-      <div className="flex flex-col gap-1 text-center">
-        <h2 className="text-xl font-semibold sm:text-2xl">{galleryCopy.heading}</h2>
-        <p className="text-sm text-neutral-600 dark:text-neutral-400">{galleryCopy.subheading}</p>
-      </div>
-      <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+    <section className="mt-20">
+      <Command className="mb-2">{galleryCopy.heading}</Command>
+      <p className="mb-4 text-[13px] text-mute">{galleryCopy.subheading}</p>
+      <ul className={`${cardGrid} [grid-template-columns:repeat(auto-fit,minmax(240px,1fr))]`}>
         {cards.map(({ host, site, version }) => (
-          <li
-            key={host}
-            className="flex flex-col gap-2 rounded-lg border border-neutral-200 bg-neutral-50 p-4 text-left dark:border-neutral-800 dark:bg-neutral-900"
-          >
-            <span className="font-medium">{host}</span>
-            <span className="text-xs text-neutral-600 dark:text-neutral-400">
+          <li key={host} className="flex flex-col gap-2 bg-bg p-7">
+            <span className="text-[15px] font-medium text-hi">{host}</span>
+            <span className="text-[12px] text-faint">
               {galleryVersionText(version.number, version.created_at)}
             </span>
-            <span className="text-xs text-neutral-600 dark:text-neutral-400">
-              {nextCheckText(site.next_check_at)}
-            </span>
-            <span className="mt-1 flex gap-4 text-sm">
+            <span className="text-[12px] text-faint">{nextCheckText(site.next_check_at)}</span>
+            <span className="mt-2 flex flex-wrap gap-4 text-[13px]">
               <Link
                 href={`/site/${host}`}
                 aria-label={`View the site page for ${host}`}
-                className="underline underline-offset-4 hover:no-underline"
+                className="text-accent hover:text-accent-hover"
               >
-                view site page
+                {galleryCopy.viewLabel}
               </Link>
               <a
                 href={`/${encodeURIComponent(host)}/llms.txt`}
                 aria-label={`Open the llms.txt for ${host}`}
-                className="underline underline-offset-4 hover:no-underline"
+                className="text-dim underline underline-offset-4 hover:text-accent"
               >
-                llms.txt
+                {galleryCopy.fileLabel}
               </a>
             </span>
           </li>

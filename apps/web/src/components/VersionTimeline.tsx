@@ -6,8 +6,10 @@ import { useEffect, useState } from "react";
 import { api } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
 import { degradedText, generatedAtText, timelineCopy } from "@/lib/copy";
+import { btnSecondary, Command } from "@/lib/ui";
 
 type VersionTimelineItem = components["schemas"]["VersionTimelineItem"];
+type ChangeCounts = components["schemas"]["ChangeCounts"];
 
 type State =
   | { status: "loading" }
@@ -15,8 +17,16 @@ type State =
   | { status: "loaded"; versions: VersionTimelineItem[] };
 
 // Every version this site has published, newest first. The current version reads
-// as plain text, and each older one links into its own read only view.
-export function VersionTimeline({ host }: { host: string }) {
+// as plain text, and each older one links into its own read only view. On a
+// version page activeNumber names the version being viewed, which pins that row
+// and turns the current row into a link back to the site page.
+export function VersionTimeline({
+  host,
+  activeNumber,
+}: {
+  host: string;
+  activeNumber?: number;
+}) {
   const [state, setState] = useState<State>({ status: "loading" });
   const [reload, setReload] = useState(0);
 
@@ -52,12 +62,12 @@ export function VersionTimeline({ host }: { host: string }) {
 
   if (state.status === "error") {
     return (
-      <div className="flex w-full max-w-xl flex-col gap-3">
-        <p className="text-sm text-neutral-600 dark:text-neutral-400">{timelineCopy.error}</p>
+      <div className="flex w-full flex-col gap-3">
+        <p className="text-[13px] text-mute">{timelineCopy.error}</p>
         <button
           type="button"
           onClick={() => setReload((n) => n + 1)}
-          className="self-start rounded-lg border border-neutral-300 px-4 py-2 text-sm font-medium text-neutral-800 transition-colors hover:bg-neutral-100 focus:outline-none focus:ring-2 focus:ring-neutral-400 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
+          className={`${btnSecondary} self-start`}
         >
           {timelineCopy.retry}
         </button>
@@ -66,55 +76,134 @@ export function VersionTimeline({ host }: { host: string }) {
   }
 
   return (
-    <section className="flex w-full max-w-xl flex-col gap-3">
-      <h2 className="text-xl font-semibold">{timelineCopy.heading}</h2>
-      <ol className="flex flex-col gap-3">
+    <section className="flex w-full flex-col gap-4">
+      <Command>{timelineCopy.gitLog}</Command>
+      <ol className="overflow-hidden rounded-md border border-border">
         {state.versions.map((item) => (
-          <TimelineRow key={item.number} host={host} item={item} />
+          <TimelineRow key={item.number} host={host} item={item} activeNumber={activeNumber} />
         ))}
       </ol>
     </section>
   );
 }
 
-function TimelineRow({ host, item }: { host: string; item: VersionTimelineItem }) {
-  const title = `Version ${item.number}`;
-  const change = timelineCopy.changeLine(item.change);
+// Color by the net change, so a version that both added and removed still reads
+// as grow or shrink rather than washing out to neutral. The byte delta decides
+// the sign when it is known, since it captures growth a page count can miss.
+// Version 1 rows carry no byte delta, so they fall back to the net page count.
+function deltaClass(change: ChangeCounts): string {
+  const net =
+    change.rendered_bytes_delta ?? (change.pages_added ?? 0) - (change.pages_removed ?? 0);
+  if (net > 0) return "text-accent";
+  if (net < 0) return "text-error";
+  return "text-mute";
+}
 
+function RowMeta({ item }: { item: VersionTimelineItem }) {
   return (
-    <li className="flex flex-col gap-1 rounded-lg border border-neutral-200 px-4 py-3 dark:border-neutral-800">
-      <div className="flex flex-wrap items-center gap-2">
-        {item.is_current ? (
-          <>
-            <span className="font-medium">{title}</span>
-            <span className="rounded bg-green-100 px-1.5 py-0.5 text-xs font-medium text-green-800 dark:bg-green-900 dark:text-green-200">
-              {timelineCopy.current}
-            </span>
-          </>
-        ) : (
-          <Link
-            href={`/site/${encodeURIComponent(host)}/versions/${item.number}`}
-            className="font-medium underline underline-offset-4 hover:no-underline"
-          >
-            {title}
-          </Link>
-        )}
-        <span className="text-xs capitalize text-neutral-500 dark:text-neutral-400">
-          {item.trigger}
-        </span>
-      </div>
-      <p className="text-sm text-neutral-600 dark:text-neutral-400">
-        {generatedAtText(item.created_at)}
-      </p>
+    <span className="min-w-0 flex-1 text-[13px] text-mute">
+      {item.trigger}
+      <span className="text-faint"> · {generatedAtText(item.created_at)}</span>
       {item.degraded_reason ? (
-        <p
-          className="text-xs text-amber-700 dark:text-amber-400"
-          title={degradedText(item.degraded_reason)}
-        >
+        <span className="ml-2 text-[11px] text-warn" title={degradedText(item.degraded_reason)}>
           {timelineCopy.degraded}
-        </p>
+        </span>
       ) : null}
-      {change ? <p className="text-sm text-neutral-600 dark:text-neutral-400">{change}</p> : null}
+    </span>
+  );
+}
+
+function TimelineRow({
+  host,
+  item,
+  activeNumber,
+}: {
+  host: string;
+  item: VersionTimelineItem;
+  activeNumber?: number;
+}) {
+  const change = timelineCopy.changeLine(item.change);
+  const label = `v${item.number}`;
+  const delta =
+    change && item.change ? (
+      <span className={`text-[12px] ${deltaClass(item.change)}`}>{change}</span>
+    ) : null;
+  const isActive = activeNumber !== undefined && item.number === activeNumber;
+
+  // The version being viewed sits here, so its row is static and pinned with a
+  // green left bar. The bottom hairline drops on the last row, but the bar stays.
+  if (isActive) {
+    return (
+      <li className="flex flex-wrap items-baseline gap-4 border-b border-l-2 border-border border-l-accent bg-raised px-6 py-[18px] last:border-b-0">
+        <div className="flex min-w-0 flex-1 items-baseline gap-4">
+          <span className="text-[13px] font-bold text-accent">{label}</span>
+          <RowMeta item={item} />
+        </div>
+        <div className="flex items-baseline gap-4">
+          {delta}
+          <span className="text-[11px] font-bold text-accent">{timelineCopy.viewing}</span>
+        </div>
+      </li>
+    );
+  }
+
+  // The current version. On the site page the visitor is already there, so the row
+  // is static. On a version page (activeNumber set) it links back to the site page
+  // so they can hop to current without stepping back first.
+  if (item.is_current) {
+    if (activeNumber === undefined) {
+      return (
+        <li className="flex flex-wrap items-baseline gap-4 border-b border-border bg-raised px-6 py-[18px] last:border-0">
+          <div className="flex min-w-0 flex-1 items-baseline gap-4">
+            <span className="text-[13px] font-bold text-accent">{label}</span>
+            <RowMeta item={item} />
+          </div>
+          <div className="flex items-baseline gap-4">
+            {delta}
+            <span className="text-[11px] font-bold text-accent">{timelineCopy.current}</span>
+          </div>
+        </li>
+      );
+    }
+    return (
+      <li className="border-b border-border last:border-0">
+        <Link
+          href={`/site/${encodeURIComponent(host)}`}
+          aria-label={timelineCopy.rowLabel(item.number)}
+          className="flex w-full flex-wrap items-baseline gap-4 bg-raised px-6 py-[18px] text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+        >
+          <div className="flex min-w-0 flex-1 items-baseline gap-4">
+            <span className="text-[13px] font-bold text-accent">{label}</span>
+            <RowMeta item={item} />
+          </div>
+          <div className="flex items-baseline gap-4">
+            {delta}
+            <span className="text-[11px] font-bold text-accent">{timelineCopy.current}</span>
+          </div>
+        </Link>
+      </li>
+    );
+  }
+
+  // The whole row is the link into that version. The label carries a terse `v3`,
+  // so an aria-label gives assistive tech the fuller "Version 3" instead of the
+  // concatenated row text.
+  return (
+    <li className="border-b border-border last:border-0">
+      <Link
+        href={`/site/${encodeURIComponent(host)}/versions/${item.number}`}
+        aria-label={timelineCopy.rowLabel(item.number)}
+        className="flex w-full flex-wrap items-baseline gap-4 px-6 py-[18px] text-left hover:bg-raised focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+      >
+        <div className="flex min-w-0 flex-1 items-baseline gap-4">
+          <span className="text-[13px] font-bold text-dim">{label}</span>
+          <RowMeta item={item} />
+        </div>
+        <div className="flex items-baseline gap-4">
+          {delta}
+          <span className="text-[12px] text-faint">{timelineCopy.view}</span>
+        </div>
+      </Link>
     </li>
   );
 }
@@ -122,10 +211,10 @@ function TimelineRow({ host, item }: { host: string; item: VersionTimelineItem }
 // A short placeholder while the timeline loads.
 function TimelineSkeleton() {
   return (
-    <div className="flex w-full max-w-xl flex-col gap-3" aria-hidden="true">
-      <div className="h-6 w-40 animate-pulse rounded bg-neutral-200 dark:bg-neutral-800" />
-      <div className="h-16 w-full animate-pulse rounded-lg bg-neutral-200 dark:bg-neutral-800" />
-      <div className="h-16 w-full animate-pulse rounded-lg bg-neutral-200 dark:bg-neutral-800" />
+    <div className="flex w-full flex-col gap-3" aria-hidden="true">
+      <div className="h-6 w-40 animate-pulse rounded bg-raised" />
+      <div className="h-16 w-full animate-pulse rounded-md bg-raised" />
+      <div className="h-16 w-full animate-pulse rounded-md bg-raised" />
     </div>
   );
 }

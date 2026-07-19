@@ -12,7 +12,7 @@ afterEach(() => {
 test("removal page states the manual process and shows no form", () => {
   render(<RemovalPage />);
   expect(screen.getByText(removalCopy.heading)).toBeInTheDocument();
-  expect(screen.getByText(removalCopy.howTo)).toBeInTheDocument();
+  expect(screen.getByText(removalCopy.howTo.intro)).toBeInTheDocument();
   expect(document.querySelector("form")).toBeNull();
   expect(document.querySelector("button")).toBeNull();
 });

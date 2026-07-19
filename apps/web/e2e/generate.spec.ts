@@ -8,7 +8,7 @@ test("generates and shows the llms.txt for the replayed site", async ({ page }) 
   await page.goto("/");
 
   await page.getByRole("textbox", { name: "Website address" }).fill(SITE_URL);
-  await page.getByRole("button", { name: "Generate" }).click();
+  await page.getByRole("button", { name: "run →" }).click();
 
   // The per response replay delay keeps the crawl on screen long enough to see
   // the crawling step before the file is ready.
