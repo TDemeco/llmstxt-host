@@ -81,11 +81,11 @@ export const homeFeatures: ReadonlyArray<{
 // The step labels for the live progress view. Same home as the rest of the
 // product copy so a component never spells these out inline.
 export const progressStepCopy = {
-  submitted: "Submitted",
-  crawling: "Crawling",
-  describing: "Describing",
-  assembling: "Assembling",
-  done: "Done",
+  submitted: "run queued",
+  crawling: "crawling the site",
+  describing: "describing pages",
+  assembling: "assembling the file",
+  done: "published",
 } as const;
 
 // Shown while a run is live but the backend has not reported a phase yet.
@@ -100,6 +100,17 @@ export function crawlCountText(fetched: number, discovered: number, cap: number 
   const line = `fetched ${fetched} of ${discovered} ${pages} found`;
   return cap !== null && discovered > cap ? `${line}, capped at ${cap}` : line;
 }
+
+// Supporting lines for the live progress log. The per-phase line text is
+// progressStepCopy above. These two are the note under a running log and the
+// caption beside the finished run link.
+export const progressLog = {
+  runningNote: "this usually takes ~30 seconds · the page keeps itself updated",
+  publishedCaption: "published · next check in 24h",
+};
+
+// The link shown once a run finishes. It points at the published file.
+export const succeeded = "cat llms.txt →";
 
 type JobFailureReason =
   | "unreachable"
@@ -169,6 +180,42 @@ export const siteCopy = {
   // A robots block is the site's own choice, so retrying only helps once that
   // choice changes. The wording says so rather than promising a fresh attempt.
   retryHintPolicy: "If the site later allows crawlers, you can start another run here.",
+};
+
+type FailureCardCopy = {
+  tag: string;
+  title: string;
+  body: string;
+  retryLabel: string;
+  retryHint: string;
+};
+
+// The three headline failure variants each get their own titled card. Every
+// other reason falls back to a plain error card built from its jobFailureCopy
+// sentence, so this map only needs the three. The robots case reuses the policy
+// retry hint so the softer wording stays in one place.
+export const failureCard: Record<string, FailureCardCopy> = {
+  robots_disallowed: {
+    tag: "policy",
+    title: "This site asks crawlers to stay out",
+    body: "The site's robots.txt disallows crawling, so we cannot generate a file for it. This is the site's own choice, not an outage.",
+    retryLabel: "check again",
+    retryHint: siteCopy.retryHintPolicy,
+  },
+  unreachable: {
+    tag: "error",
+    title: "We could not reach the site",
+    body: "The origin did not respond within our time budget. This is usually temporary, a scheduled recheck will try again automatically.",
+    retryLabel: "try again",
+    retryHint: "or wait, we retry on our own shortly",
+  },
+  no_html: {
+    tag: "error",
+    title: "No readable pages found",
+    body: "We reached the site but found no HTML pages to work from. It may be a single page app that renders without server HTML, or gated behind a login.",
+    retryLabel: "try again",
+    retryHint: "check the address points at public pages",
+  },
 };
 
 // The recheck control on a published site. A visitor can ask for a fresh check

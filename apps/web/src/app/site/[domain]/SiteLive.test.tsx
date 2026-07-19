@@ -6,6 +6,7 @@ import type { components } from "@/lib/api/schema";
 import {
   checkCooldownText,
   checkNowCopy,
+  failureCard,
   filePanelCopy,
   jobFailureCopy,
   pendingUpdateCopy,
@@ -208,7 +209,7 @@ describe("SiteLive", () => {
     );
     render(<SiteLive host="example.com" initialSite={siteInfo({ generation_state: "failed" })} />);
 
-    expect(screen.getByText(jobFailureCopy.robots_disallowed)).toBeInTheDocument();
+    expect(screen.getByText(failureCard.robots_disallowed.title)).toBeInTheDocument();
     expect(screen.getByText(siteCopy.retryHintPolicy)).toBeInTheDocument();
     expect(screen.queryByText(siteCopy.retryHint)).not.toBeInTheDocument();
   });

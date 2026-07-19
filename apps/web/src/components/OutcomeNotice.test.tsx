@@ -1,17 +1,25 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { degradedCopy, jobFailureCopy } from "@/lib/copy";
+import { degradedCopy, failureCard, jobFailureCopy, jobFailureText } from "@/lib/copy";
 
 import { OutcomeNotice } from "./OutcomeNotice";
 
 afterEach(cleanup);
 
 describe("OutcomeNotice", () => {
-  it("renders the mapped copy for every failure reason", () => {
-    for (const [reason, text] of Object.entries(jobFailureCopy)) {
+  it("renders a card for every failure reason", () => {
+    for (const reason of Object.keys(jobFailureCopy)) {
       const { unmount } = render(<OutcomeNotice failureReason={reason} />);
-      expect(screen.getByText(text)).toBeInTheDocument();
+      const card = failureCard[reason];
+      if (card) {
+        // The three headline variants show a title and a body.
+        expect(screen.getByText(card.title)).toBeInTheDocument();
+        expect(screen.getByText(card.body)).toBeInTheDocument();
+      } else {
+        // Every other reason falls back to its plain sentence.
+        expect(screen.getByText(jobFailureText(reason))).toBeInTheDocument();
+      }
       unmount();
     }
   });
