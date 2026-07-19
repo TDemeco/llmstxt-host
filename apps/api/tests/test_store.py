@@ -9,10 +9,19 @@ from support import TEST_DB_URL, backdate, pages, versions
 from test_classify import page, result_of
 
 from api import store
+from api.enhancement import RenderCandidate
 from api.orm import Check, Page, Site, Version, utcnow
-from api.store import CloseoutResult, RunResult, _gate, canonical_host, close_run
+from api.store import (
+    CloseoutResult,
+    RunResult,
+    canonical_host,
+    close_run,
+    decide_closeout,
+    load_generation_baseline,
+)
 from llmstxt_core.classify import classify
-from llmstxt_core.pipeline import GENERATOR_VERSION, build_manifest
+from llmstxt_core.models import RenderManifest
+from llmstxt_core.pipeline import GENERATOR_VERSION, PIPELINE_VERSION, build_manifest
 
 ROOT = "https://s.test/"
 
@@ -27,31 +36,113 @@ def site_pages():
     ]
 
 
-def make_run(*, outcome="succeeded", reason=None, observed_host=None, text="v1", pages=None):
+def site_pages_hashed(gen_hash):
+    # The same page set with a moved generation baseline. Titles and descriptions
+    # are untouched, so a render over these pages stays byte identical.
+    built = site_pages()
+    for p in built:
+        p.extract.generation_input_hash = gen_hash
+    return built
+
+
+def _detail(*reasons):
+    # The enhancement detail shape every candidate carries, with whatever
+    # degradation reasons a test wants recorded.
+    return {
+        "reasons": list(reasons),
+        "provider": None,
+        "describe": {"model": None, "attempted": False, "needed": 0, "cache_hits": 0, "generated": 0, "fallback": 0},
+        "synthesize": {"model": None, "attempted": False, "succeeded": False},
+    }
+
+
+def _extracted(crawl, classified):
+    decisions = classified.decisions
+    descriptions, sources = {}, {}
+    for p in crawl.pages:
+        if decisions[p.url].disposition in ("keep", "optional"):
+            descriptions[p.url] = " ".join(p.extract.meta_description.split())
+            sources[p.url] = "extracted"
+    return descriptions, sources
+
+
+def llm_maps(crawl, classified):
+    # Model written descriptions for every surviving page, so a seeded full
+    # version carries llm sourced inventory to preserve on a failed upgrade.
+    decisions = classified.decisions
+    descriptions, sources = {}, {}
+    for p in crawl.pages:
+        if decisions[p.url].disposition in ("keep", "optional"):
+            descriptions[p.url] = f"Model written description for {p.url} with plenty of detail."
+            sources[p.url] = "llm"
+    return descriptions, sources
+
+
+def enhanced_candidate(crawl, classified, *, text, state="full", degraded=None):
+    descriptions, sources = llm_maps(crawl, classified)
+    return RenderCandidate(
+        text=text,
+        manifest=build_manifest(crawl, classified),
+        enhancement_state=state,
+        enhancement_detail=_detail(*([degraded] if degraded else [])),
+        degraded_reason=degraded,
+        descriptions=descriptions,
+        description_sources=sources,
+    )
+
+
+def make_run(
+    *, outcome="succeeded", reason=None, observed_host=None, text="v1", pages=None,
+    enhanced=None, generation_changed=True, state="none", degraded=None, detail=None,
+):
     crawl = result_of(*(pages or site_pages()), root_url=ROOT)
     classified = classify(crawl)
     manifest = build_manifest(crawl, classified)
+    extracted, extracted_sources = _extracted(crawl, classified)
+    if degraded is None and reason in ("partial_crawl", "truncated_content"):
+        degraded = reason
+    if detail is None:
+        detail = _detail(*([degraded] if degraded else []))
+    deterministic = RenderCandidate(
+        text=text,
+        manifest=manifest,
+        enhancement_state=state,
+        enhancement_detail=detail,
+        degraded_reason=degraded,
+        descriptions=extracted,
+        description_sources=extracted_sources,
+    )
+    inventory_descriptions = enhanced.descriptions if enhanced is not None else extracted
+    inventory_sources = enhanced.description_sources if enhanced is not None else extracted_sources
     return RunResult(
         outcome=outcome,
         reason=reason,
-        text=text,
-        manifest=manifest,
+        deterministic=deterministic,
+        enhanced=enhanced,
         crawl_result=crawl,
         classify_result=classified,
         observed_host=observed_host,
+        job_id=1,
+        generation_changed=generation_changed,
+        inventory_descriptions=inventory_descriptions,
+        inventory_description_sources=inventory_sources,
     )
 
 
 def failed_run(*, outcome="render_invalid", reason=None, observed_host=None):
-    # A run that fell over before rendering carries no crawl or manifest.
+    # A run that fell over before rendering carries no candidate at all.
     return RunResult(
         outcome=outcome,
         reason=reason,
-        text="",
-        manifest=None,
+        deterministic=None,
+        enhanced=None,
         crawl_result=None,
         classify_result=None,
         observed_host=observed_host,
+        job_id=1,
+        generation_changed=False,
+        inventory_descriptions={},
+        inventory_description_sources={},
     )
 
 
@@ -107,49 +198,78 @@ async def version_rows(engine, site_id):
         return _row_dicts(Version, rows)
 
 
-# --- gate table tests (pure logic, no database) -----------------------------
+# --- closeout decision tests (pure logic, no database) ----------------------
 
-def _gate_run(text):
+def _manifest():
+    return RenderManifest(site_name="s", summary="s", sections=[])
+
+
+def candidate(text, *, state="none", degraded=None):
+    return RenderCandidate(
+        text=text,
+        manifest=_manifest(),
+        enhancement_state=state,
+        enhancement_detail=_detail(*([degraded] if degraded else [])),
+        degraded_reason=degraded,
+        descriptions={},
+        description_sources={},
+    )
+
+
+def version(text, *, gen=GENERATOR_VERSION, pipe=PIPELINE_VERSION, state="none", degraded=None):
+    return Version(
+        rendered_text=text, generator_version=gen, pipeline_version=pipe,
+        enhancement_state=state, degraded_reason=degraded,
+    )
+
+
+def successful_run(cand, *, generation_changed):
     return RunResult(
-        outcome="succeeded", reason=None, text=text, manifest=None,
-        crawl_result=None, classify_result=None, observed_host=None,
+        outcome="succeeded", reason=None, deterministic=cand, enhanced=None,
+        crawl_result=None, classify_result=None, observed_host=None, job_id=1,
+        generation_changed=generation_changed, inventory_descriptions={},
+        inventory_description_sources={},
     )
 
 
-def _existing(text, gen=GENERATOR_VERSION):
-    return Version(rendered_text=text, generator_version=gen)
+@pytest.mark.parametrize(
+    ("current", "cand", "publish", "reason"),
+    [
+        (None, candidate("same", state="none"), True, "initial"),
+        (version("old", state="full"), candidate("new", state="full"), True, "rendered_text"),
+        (version("same", gen="gen-0", state="full"), candidate("same", state="full"), True, "generator_version"),
+        (version("same", pipe="pipe-0", state="full"), candidate("same", state="full"), True, "pipeline_version"),
+        (version("same", state="none"), candidate("same", state="full"), True, "enhancement_state"),
+        (version("same", state="partial"), candidate("same", state="full"), True, "enhancement_state"),
+        (version("same", state="full"), candidate("same", state="partial"), False, None),
+    ],
+)
+def test_closeout_decision(current, cand, publish, reason):
+    decision = decide_closeout(successful_run(cand, generation_changed=True), current)
+    assert (decision.publish, decision.publish_reason) == (publish, reason)
 
 
-def test_gate_no_version_publishes_initial():
-    assert _gate(_gate_run("body"), None) == (True, "initial")
+def test_failed_upgrade_on_unchanged_partial_keeps_current_artifact():
+    current = version("enhanced body", state="partial")
+    fallback = candidate("deterministic body", state="none")
+    decision = decide_closeout(successful_run(fallback, generation_changed=False), current)
+    assert (decision.publish, decision.publish_reason) == (False, None)
 
 
-def test_gate_changed_render_publishes_rendered_text():
-    assert _gate(_gate_run("new"), _existing("old")) == (True, "rendered_text")
+def test_failed_pipeline_upgrade_on_unchanged_full_keeps_current_artifact():
+    # The hold on an unchanged enhanced artifact outranks the pipeline bump: a
+    # deterministic downgrade never replaces a full version just to restamp it.
+    current = version("enhanced body", state="full", pipe="pipe-0")
+    fallback = candidate("deterministic body", state="none")
+    decision = decide_closeout(successful_run(fallback, generation_changed=False), current)
+    assert (decision.publish, decision.publish_reason) == (False, None)
 
 
-def test_gate_generator_bump_publishes():
-    assert _gate(_gate_run("same"), _existing("same", gen="gen-0")) == (True, "generator_version")
-
-
-def test_gate_rendered_text_wins_over_generator_bump():
-    # Both clauses fire, and the text clause is checked first, so it names the reason.
-    assert _gate(_gate_run("new"), _existing("old", gen="gen-0")) == (True, "rendered_text")
-
-
-def test_gate_identical_render_and_generator_does_not_publish():
-    assert _gate(_gate_run("same"), _existing("same")) == (False, None)
-
-
-def test_gate_ignores_non_gated_fields_and_does_not_publish():
-    # The gate reads only rendered text and generator version. A run that
-    # differs elsewhere, a degraded reason and an observed host here, still does
-    # not publish while those two match.
-    run = RunResult(
-        outcome="succeeded_degraded", reason="truncated_content", text="same",
-        manifest=None, crawl_result=None, classify_result=None, observed_host="www.s.test",
-    )
-    assert _gate(run, _existing("same")) == (False, None)
+def test_clearing_primary_degradation_publishes_at_same_state():
+    current = version("same", state="full", degraded="truncated_content")
+    cleared = candidate("same", state="full", degraded=None)
+    decision = decide_closeout(successful_run(cleared, generation_changed=False), current)
+    assert (decision.publish, decision.publish_reason) == (True, "enhancement_state")
 
 
 # --- closeout tests ---------------------------------------------------------
@@ -505,10 +625,10 @@ async def test_concurrent_runs_serialize_on_the_row_lock(engine, monkeypatch):
     let_go = asyncio.Event()
     real_replace = store._replace_inventory
 
-    async def parked_replace(session, sid, run):
+    async def parked_replace(session, sid, run, descriptions, sources, held_hashes=None):
         holding.set()
         await let_go.wait()
-        await real_replace(session, sid, run)
+        await real_replace(session, sid, run, descriptions, sources, held_hashes)
 
     monkeypatch.setattr(store, "_replace_inventory", parked_replace)
 
@@ -557,6 +677,178 @@ async def test_concurrent_runs_serialize_on_the_row_lock(engine, monkeypatch):
     await backdate(engine, site_id)
     await close_run(engine, site_id, make_run(text="four"), started_at=utcnow())
     assert [v.number for v in await versions(engine, site_id)] == [1, 2, 3]
+
+
+# --- enhancement provenance and inventory preservation ----------------------
+
+async def _seed_full_version(engine, site_id, *, text="enhanced body"):
+    # Publish a full enhanced version so later tests can exercise upgrades,
+    # holds, and the baseline read against a real stored artifact.
+    crawl = result_of(*site_pages(), root_url=ROOT)
+    classified = classify(crawl)
+    enhanced = enhanced_candidate(crawl, classified, text=text)
+    await close_run(engine, site_id, make_run(text=text, enhanced=enhanced), started_at=utcnow())
+    return crawl, classified
+
+
+async def test_initial_partial_crawl_records_none_state_and_reason(engine):
+    site_id = await new_site(engine)
+    await close_run(
+        engine, site_id,
+        make_run(outcome="succeeded_degraded", reason="partial_crawl", text="one"),
+        started_at=utcnow(),
+    )
+    v = (await versions(engine, site_id))[0]
+    assert v.enhancement_state == "none"
+    assert v.degraded_reason == "partial_crawl"
+    assert v.enhancement_detail["reasons"] == ["partial_crawl"]
+
+
+async def test_check_detail_records_job_id_and_enhancement_result(engine):
+    site_id = await new_site(engine)
+    await close_run(engine, site_id, make_run(text="one"), started_at=utcnow())
+    detail = (await checks(engine, site_id))[-1].detail
+    assert detail["job_id"] == 1
+    # A deterministic candidate with no valid synthesis reports unavailable.
+    assert detail["enhancement_result"] == "unavailable"
+
+
+async def test_failed_run_check_records_job_id(engine):
+    # A crashed or failing run must still leave its job id on the check, so its
+    # llm_calls rows stay joinable from the check that recorded the failure.
+    site_id = await new_site(engine)
+    await close_run(engine, site_id, failed_run(outcome="unreachable"), started_at=utcnow())
+    last = (await checks(engine, site_id))[-1]
+    assert last.outcome == "failed"
+    assert last.detail["job_id"] == 1
+
+
+async def test_held_upgrade_preserves_generation_baseline(engine):
+    # A held version stays published, so its stored generation baseline must not
+    # advance to the fresh crawl. Otherwise a later identical crawl reads as
+    # unchanged and the fast path reuses the stale artifact forever.
+    site_id = await new_site(engine)
+    await _seed_full_version(engine, site_id, text="enhanced body")
+    baseline = {p.url: p.generation_input_hash for p in await pages(engine, site_id)}
+    assert set(baseline.values()) == {"g"}
+    await backdate(engine, site_id)
+
+    # Inputs moved to "b" and the model was unavailable, but the render is byte
+    # identical, so the full version holds rather than downgrading to deterministic.
+    await close_run(
+        engine, site_id,
+        make_run(
+            text="enhanced body", state="none", degraded="llm_failed",
+            generation_changed=True, pages=site_pages_hashed("b"),
+        ),
+        started_at=utcnow(),
+    )
+
+    assert [v.number for v in await versions(engine, site_id)] == [1]
+    held = {p.url: p.generation_input_hash for p in await pages(engine, site_id)}
+    assert held == baseline
+
+
+async def test_seeded_full_version_reports_full_enhancement_result(engine):
+    site_id = await new_site(engine)
+    await _seed_full_version(engine, site_id)
+    assert (await checks(engine, site_id))[-1].detail["enhancement_result"] == "full"
+
+
+async def test_load_generation_baseline_reads_current_and_llm_inventory(engine):
+    site_id = await new_site(engine)
+    crawl, classified = await _seed_full_version(engine, site_id)
+    baseline = await load_generation_baseline(engine, site_id)
+    assert baseline.current_version is not None
+    assert baseline.current_version.enhancement_state == "full"
+    docs = "https://s.test/docs/intro"
+    assert baseline.description_sources[docs] == "llm"
+    assert baseline.descriptions[docs].startswith("Model written")
+    assert baseline.generation_hashes[docs] == "g"
+
+
+async def test_failed_upgrade_holds_current_and_preserves_llm_inventory(engine):
+    site_id = await new_site(engine)
+    await _seed_full_version(engine, site_id)
+    await backdate(engine, site_id)
+
+    # A later run cannot enhance and offers only deterministic output, but the
+    # inputs are unchanged, so the full artifact holds and its model
+    # descriptions survive the inventory refresh.
+    await close_run(
+        engine, site_id,
+        make_run(text="deterministic body", state="none", degraded="llm_failed", generation_changed=False),
+        started_at=utcnow(),
+    )
+
+    assert [v.number for v in await versions(engine, site_id)] == [1]
+    last = (await checks(engine, site_id))[-1]
+    assert last.outcome == "unchanged"
+    sources = {p.description_source for p in await pages(engine, site_id) if p.disposition in ("keep", "optional")}
+    assert "llm" in sources
+
+
+async def test_changed_input_model_failure_publishes_deterministic(engine):
+    site_id = await new_site(engine)
+    await _seed_full_version(engine, site_id)
+    await backdate(engine, site_id)
+
+    # Inputs changed and the model failed, so closeout publishes fresh
+    # deterministic output rather than holding the stale enhanced artifact.
+    await close_run(
+        engine, site_id,
+        make_run(text="brand new deterministic", state="none", degraded="llm_failed", generation_changed=True),
+        started_at=utcnow(),
+    )
+
+    rows = await versions(engine, site_id)
+    assert [v.number for v in rows] == [1, 2]
+    assert rows[1].enhancement_state == "none"
+    assert rows[1].degraded_reason == "llm_failed"
+
+
+async def test_byte_identical_enhancement_upgrade_publishes(engine):
+    site_id = await new_site(engine)
+    # First a deterministic version, then a full one over identical bytes and
+    # unchanged inputs. Provenance alone motivates the new version.
+    await close_run(engine, site_id, make_run(text="body", state="none"), started_at=utcnow())
+    await backdate(engine, site_id)
+    crawl = result_of(*site_pages(), root_url=ROOT)
+    classified = classify(crawl)
+    enhanced = enhanced_candidate(crawl, classified, text="body")
+    await close_run(
+        engine, site_id,
+        make_run(text="body", enhanced=enhanced, generation_changed=False),
+        started_at=utcnow(),
+    )
+
+    rows = await versions(engine, site_id)
+    assert [v.number for v in rows] == [1, 2]
+    assert rows[1].enhancement_state == "full"
+    assert (await checks(engine, site_id))[-1].detail["publish_reason"] == "enhancement_state"
+
+
+async def test_pipeline_bump_publishes_over_identical_text(engine):
+    site_id = await new_site(engine)
+    crawl, classified = await _seed_full_version(engine, site_id, text="frozen")
+    await backdate(engine, site_id)
+    # Pretend the live version came from an older pipeline.
+    async with AsyncSession(engine) as session:
+        async with session.begin():
+            v1 = (await session.execute(select(Version).where(Version.site_id == site_id))).scalar_one()
+            v1.pipeline_version = "pipe-0"
+
+    enhanced = enhanced_candidate(crawl, classified, text="frozen")
+    await close_run(
+        engine, site_id,
+        make_run(text="frozen", enhanced=enhanced, generation_changed=False),
+        started_at=utcnow(),
+    )
+
+    rows = await versions(engine, site_id)
+    assert [v.number for v in rows] == [1, 2]
+    assert rows[1].pipeline_version == PIPELINE_VERSION
+    assert (await checks(engine, site_id))[-1].detail["publish_reason"] == "pipeline_version"
 
 
 def test_canonical_host_table():

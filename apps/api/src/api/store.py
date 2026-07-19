@@ -13,13 +13,25 @@ from typing import Any, Literal
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from api.enhancement import RenderCandidate, Source
 from api.orm import Check, Page, Site, Version, utcnow
 from llmstxt_core.classify import ClassifyResult
 from llmstxt_core.discover import CrawlResult
-from llmstxt_core.models import RenderManifest
-from llmstxt_core.pipeline import GENERATOR_VERSION
+from llmstxt_core.pipeline import GENERATOR_VERSION, PIPELINE_VERSION
 
 logger = logging.getLogger(__name__)
+
+# Ranks the three enhancement states so a publish decision can tell an upgrade
+# from a downgrade. A higher rank is a better artifact.
+_STATE_RANK = {"none": 0, "partial": 1, "full": 2}
+
+PublishReason = Literal[
+    "initial",
+    "rendered_text",
+    "generator_version",
+    "pipeline_version",
+    "enhancement_state",
+]
 
 # Failure reasons that usually clear on their own: a DNS blip, a TLS hiccup, a
 # slow origin, or a crawl that fell short of the whole site once. Their first
@@ -38,19 +50,89 @@ def canonical_host(raw_host: str) -> str:
     return raw_host.lower().rstrip(".")
 
 
-@dataclass
+@dataclass(frozen=True)
 class RunResult:
-    """Everything close_run needs from a finished pipeline run."""
+    """Everything close_run needs from a finished pipeline run.
+
+    A successful run carries two candidates: the deterministic fallback, always
+    built, and the enhanced one, present only when a valid synthesis rendered.
+    The closeout picks between them and decides publication.
+    """
 
     outcome: str            # the pipeline outcome, plus "failed" for a crash
                             # inside the task and for identity drift
     reason: str | None      # partial_crawl / truncated_content / failure
                             # reason (internal or identity_drift for "failed")
-    text: str
-    manifest: RenderManifest | None
+    deterministic: RenderCandidate | None
+    enhanced: RenderCandidate | None
     crawl_result: CrawlResult | None
     classify_result: ClassifyResult | None
     observed_host: str | None   # canonical form of the crawl's final root host
+    job_id: int
+    # True when the crawl's generation inputs differ from the stored inventory.
+    # Drives whether a failed enhancement upgrade holds the current artifact.
+    generation_changed: bool
+    # The final description and its source for every surviving page, from the
+    # selected candidate. What the refreshed inventory records.
+    inventory_descriptions: dict[str, str]
+    inventory_description_sources: dict[str, Source]
+
+
+@dataclass(frozen=True)
+class GenerationBaseline:
+    """The current published state a new run compares against before spending.
+
+    Read once before enhancement so the run can detect an unchanged full site
+    and reuse its stored manifest without any model call.
+    """
+
+    current_version: Version | None
+    generation_hashes: dict[str, str]
+    descriptions: dict[str, str]
+    description_sources: dict[str, Source]
+
+
+@dataclass(frozen=True)
+class CloseoutDecision:
+    """The sole publication authority's verdict for one run."""
+
+    candidate: RenderCandidate
+    publish: bool
+    publish_reason: PublishReason | None
+    # True only for a held downgrade: an unchanged run whose deterministic
+    # fallback would replace a better current artifact. The inventory refresh
+    # reads this to keep the held version's model descriptions.
+    held: bool = False
+
+
+async def load_generation_baseline(engine: AsyncEngine, site_id: int) -> GenerationBaseline:
+    """Read the current version and the stored inventory for a site.
+
+    The generation hashes and stored descriptions let a run tell an unchanged
+    full site from one that needs fresh model work, and let a held artifact keep
+    its model descriptions when an upgrade attempt fails.
+    """
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        current = (
+            await session.execute(
+                select(Version)
+                .where(Version.site_id == site_id)
+                .order_by(Version.number.desc())
+                .limit(1)
+            )
+        ).scalars().first()
+        rows = (
+            await session.execute(
+                select(Page.url, Page.generation_input_hash, Page.description, Page.description_source)
+                .where(Page.site_id == site_id)
+            )
+        ).all()
+    generation_hashes = {url: gen_hash for url, gen_hash, _, _ in rows}
+    descriptions = {url: description for url, _, description, _ in rows}
+    sources: dict[str, Source] = {
+        url: ("llm" if source == "llm" else "extracted") for url, _, _, source in rows
+    }
+    return GenerationBaseline(current, generation_hashes, descriptions, sources)
 
 
 @dataclass(frozen=True)
@@ -98,51 +180,140 @@ async def close_run(engine: AsyncEngine, site_id: int, run: RunResult, *, starte
                 bump = await _bump(session, run, site)
                 _write_check(
                     session, site, trigger, "failed", run.reason or run.outcome, run,
-                    version=None, started_at=started_at,
+                    version=None, started_at=started_at, detail={"job_id": run.job_id},
                 )
                 site.next_check_at = utcnow() + bump
                 return CloseoutResult("committed", "failed", run.reason or run.outcome)
 
             # The failure branch returned above, so the fields the success path
             # persists are all present past this point.
-            assert run.manifest is not None
             assert run.crawl_result is not None
             assert run.classify_result is not None
-            detail = await _inventory_detail(session, site_id, run, current)
-            await _replace_inventory(session, site_id, run)
-            publish, publish_reason = _gate(run, current)
+            decision = decide_closeout(run, current)
+            candidate = decision.candidate
+            detail = await _inventory_detail(session, site_id, run, current, candidate)
+            descriptions, sources = await _inventory_maps(session, site_id, run, decision)
+            # Any run that leaves the current version published, whether an
+            # explicit hold or simply nothing worth a new version, must keep its
+            # generation baseline describing that version's inputs. Advancing the
+            # stored hashes to this crawl would let a later identical crawl read
+            # as unchanged and reuse the stale artifact forever.
+            held_hashes = None if decision.publish else await _stored_generation_hashes(session, site_id)
+            await _replace_inventory(session, site_id, run, descriptions, sources, held_hashes)
             version: Version | None = None
-            if publish:
+            if decision.publish:
                 version = Version(
                     site_id=site_id,
                     number=1 if current is None else current.number + 1,
-                    rendered_text=run.text,
-                    render_manifest=asdict(run.manifest),
+                    rendered_text=candidate.text,
+                    render_manifest=asdict(candidate.manifest),
                     trigger=trigger,
                     generator_version=GENERATOR_VERSION,
-                    degraded_reason=run.reason if run.outcome == "succeeded_degraded" else None,
+                    pipeline_version=PIPELINE_VERSION,
+                    enhancement_state=candidate.enhancement_state,
+                    enhancement_detail=candidate.enhancement_detail,
+                    degraded_reason=candidate.degraded_reason,
                 )
                 session.add(version)
                 await session.flush()
             merged: dict[str, Any] = dict(detail)
-            if publish:
-                merged["publish_reason"] = publish_reason
+            merged["job_id"] = run.job_id
+            merged["enhancement_result"] = _enhancement_result(candidate)
+            if decision.publish:
+                merged["publish_reason"] = decision.publish_reason
             _write_check(
-                session, site, trigger, "changed" if publish else "unchanged", run.reason, run,
+                session, site, trigger, "changed" if decision.publish else "unchanged", run.reason, run,
                 version, started_at=started_at, detail=merged,
             )
             site.next_check_at = utcnow() + timedelta(seconds=site.check_interval_s)
-            return CloseoutResult("committed", "changed" if publish else "unchanged", run.reason)
+            return CloseoutResult("committed", "changed" if decision.publish else "unchanged", run.reason)
 
 
-def _gate(run: RunResult, current: Version | None) -> tuple[bool, str | None]:
+def _provenance_improves(current: Version, candidate: RenderCandidate) -> bool:
+    # A better enhancement state is an upgrade. So is clearing the primary
+    # degradation reason while holding the same state: the artifact got cleaner.
+    current_rank = _STATE_RANK[current.enhancement_state]
+    candidate_rank = _STATE_RANK[candidate.enhancement_state]
+    if candidate_rank > current_rank:
+        return True
+    return (
+        candidate_rank == current_rank
+        and current.degraded_reason is not None
+        and candidate.degraded_reason is None
+    )
+
+
+def decide_closeout(run: RunResult, current: Version | None) -> CloseoutDecision:
+    """The single publication authority: choose the candidate and whether it
+    publishes.
+
+    A valid enhanced candidate wins the selection. Publication then follows
+    changed text, either version axis, or a material provenance improvement. A
+    run whose generation inputs did not change, offering only a deterministic
+    downgrade, holds the current enhanced or partial artifact instead of
+    replacing it.
+    """
+    # A non-failure run always carries a deterministic candidate, so the enhanced
+    # candidate wins when present and the deterministic one is the guaranteed floor.
+    candidate = run.enhanced or run.deterministic
+    assert candidate is not None
     if current is None:
-        return True, "initial"
-    if run.text != current.rendered_text:
-        return True, "rendered_text"
+        return CloseoutDecision(candidate, True, "initial")
+    if (
+        not run.generation_changed
+        and current.enhancement_state in ("partial", "full")
+        and candidate.enhancement_state == "none"
+    ):
+        return CloseoutDecision(candidate, False, None, held=True)
+    if candidate.text != current.rendered_text:
+        return CloseoutDecision(candidate, True, "rendered_text")
     if current.generator_version != GENERATOR_VERSION:
-        return True, "generator_version"
-    return False, None
+        return CloseoutDecision(candidate, True, "generator_version")
+    if current.pipeline_version != PIPELINE_VERSION:
+        return CloseoutDecision(candidate, True, "pipeline_version")
+    if _provenance_improves(current, candidate):
+        return CloseoutDecision(candidate, True, "enhancement_state")
+    return CloseoutDecision(candidate, False, None)
+
+
+def _enhancement_result(candidate: RenderCandidate) -> str:
+    # What happened to enhancement this run, for the check record. A published
+    # or held enhanced candidate reports its state, while a deterministic
+    # fallback reports why the model did not produce one.
+    if candidate.enhancement_state in ("full", "partial"):
+        return candidate.enhancement_state
+    reasons = candidate.enhancement_detail.get("reasons", [])
+    if "partial_crawl" in reasons:
+        return "not_run"
+    if "budget_hit" in reasons:
+        return "budget_skipped"
+    return "unavailable"
+
+
+async def _inventory_maps(
+    session: AsyncSession,
+    site_id: int,
+    run: RunResult,
+    decision: CloseoutDecision,
+) -> tuple[dict[str, str], dict[str, Source]]:
+    # A held downgrade keeps the current artifact, so its stored model
+    # descriptions must survive the inventory refresh rather than being
+    # overwritten by the extracted fallback. Every other outcome writes the
+    # selected candidate's descriptions.
+    if not decision.held:
+        return run.inventory_descriptions, run.inventory_description_sources
+    rows = (
+        await session.execute(
+            select(Page.url, Page.description, Page.description_source).where(
+                Page.site_id == site_id
+            )
+        )
+    ).all()
+    descriptions = {url: description for url, description, _ in rows}
+    sources: dict[str, Source] = {
+        url: ("llm" if source == "llm" else "extracted") for url, _, source in rows
+    }
+    return descriptions, sources
 
 
 def _is_failure(run: RunResult, current: Version | None) -> bool:
@@ -206,7 +377,11 @@ async def _bump(session: AsyncSession, run: RunResult, site: Site) -> timedelta:
 
 
 async def _inventory_detail(
-    session: AsyncSession, site_id: int, run: RunResult, current: Version | None
+    session: AsyncSession,
+    site_id: int,
+    run: RunResult,
+    current: Version | None,
+    candidate: RenderCandidate,
 ) -> dict[str, int]:
     # Read the stored inventory before the wholesale replace wipes it, so the
     # check row can carry cheap diff counts without a manifest differ.
@@ -235,13 +410,32 @@ async def _inventory_detail(
     # How much the rendered file grew or shrank, in utf-8 bytes. Only meaningful
     # once there is a prior version to measure against.
     if current is not None:
-        detail["rendered_bytes_delta"] = len(run.text.encode("utf-8")) - len(
+        detail["rendered_bytes_delta"] = len(candidate.text.encode("utf-8")) - len(
             current.rendered_text.encode("utf-8")
         )
     return detail
 
 
-async def _replace_inventory(session: AsyncSession, site_id: int, run: RunResult) -> None:
+async def _stored_generation_hashes(session: AsyncSession, site_id: int) -> dict[str, str]:
+    # The generation baseline the current version keeps when this run does not
+    # publish, read before the replace wipes it, keyed by url so each surviving
+    # page can carry its own hash forward.
+    rows = (
+        await session.execute(
+            select(Page.url, Page.generation_input_hash).where(Page.site_id == site_id)
+        )
+    ).all()
+    return {url: gen_hash for url, gen_hash in rows}
+
+
+async def _replace_inventory(
+    session: AsyncSession,
+    site_id: int,
+    run: RunResult,
+    descriptions: dict[str, str],
+    sources: dict[str, Source],
+    held_hashes: dict[str, str] | None = None,
+) -> None:
     assert run.crawl_result is not None
     assert run.classify_result is not None
     await session.execute(delete(Page).where(Page.site_id == site_id))
@@ -252,6 +446,19 @@ async def _replace_inventory(session: AsyncSession, site_id: int, run: RunResult
     for page in run.crawl_result.pages:
         decision = decisions[page.url]
         extract = page.extract
+        # A surviving page carries the selected candidate's final description and
+        # source. Everything else keeps its extracted meta text.
+        description = descriptions.get(page.url, extract.meta_description)
+        source = sources.get(page.url, "extracted")
+        # When this run does not publish, the generation baseline stays what it
+        # was so the reuse predicate keeps comparing against the published
+        # inputs, not this latest crawl. Every other column mirrors the crawl
+        # and refreshes.
+        generation_input_hash = (
+            held_hashes.get(page.url, extract.generation_input_hash)
+            if held_hashes is not None
+            else extract.generation_input_hash
+        )
         rows.append(
             Page(
                 site_id=site_id,
@@ -261,9 +468,9 @@ async def _replace_inventory(session: AsyncSession, site_id: int, run: RunResult
                 heading_outline=extract.headings,
                 truncated_text=extract.truncated_text,
                 content_hash=extract.content_hash,
-                generation_input_hash=extract.generation_input_hash,
-                description=extract.meta_description,
-                description_source="extracted",
+                generation_input_hash=generation_input_hash,
+                description=description,
+                description_source=source,
                 bucket=decision.bucket,
                 curation_score=decision.score,
                 disposition=decision.disposition,

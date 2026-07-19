@@ -7,6 +7,12 @@ project is growing into a platform: a monorepo with a FastAPI service and a
 shared pipeline that crawls a site and renders its llms.txt, run both from the
 command line and as a background queue task.
 
+When a model provider is configured, a bounded enhancement step writes a short
+description for each page and groups the pages into named sections. Without a
+provider, or once the day's budget is spent, the pipeline publishes a fully
+deterministic file built from page metadata, so a run always produces valid
+output whether or not a model is in the loop.
+
 Right now the API serves a health endpoint and three site endpoints (submit a
 URL, read a site's state, fetch its current llms.txt), the pipeline runs from the
 command line through `crawl-preview`, and the same pipeline runs as a queue task
@@ -149,8 +155,9 @@ Three things worth knowing about submit:
   exist.
 
 Read a site's state, including a coarse `generation_state` (`queued`, `running`,
-`ready`, `failed`, or `pending`), its current version metadata, and its last
-check:
+`ready`, `failed`, or `pending`), its current version metadata, its last check,
+an `enhancement` block that reports how the model pass went (see Model
+enhancement below), and an `update` block that today always reports `current`:
 
     curl https://llmstxt.host/api/sites/example.com
 
@@ -197,16 +204,50 @@ All settings are read from the environment with the defaults below:
 | `PAGE_CAP` | `100` | Maximum pages a crawl keeps for one site. |
 | `WORKER_CONCURRENCY` | `5` | How many generation jobs one worker process runs at once. |
 
+Model enhancement is off until these are set. It turns on only with a key, both
+model identifiers, and all four positive cost rates present; any gap keeps the
+stack deterministic. The evaluated default for both tiers is MiniMax-M3.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LLM_PROVIDER_NAME` | `openrouter` | Label for the configured provider, recorded on each call row. |
+| `LLM_BASE_URL` | `https://openrouter.ai/api/v1` | Base URL of the provider's chat completions endpoint. |
+| `LLM_API_KEY` | empty | Provider API key. Empty keeps the stack on the deterministic path. |
+| `LLM_DESCRIBE_MODEL` | empty | Model that writes a description for each page. Evaluated default MiniMax-M3. |
+| `LLM_SYNTHESIZE_MODEL` | empty | Model that groups pages into sections. Evaluated default MiniMax-M3. |
+| `LLM_DESCRIBE_RESPONSE_MODE` | `structured` | `structured` or `prompt_json` for the describe tier (see below). |
+| `LLM_SYNTHESIZE_RESPONSE_MODE` | `structured` | `structured` or `prompt_json` for the synthesize tier (see below). |
+| `LLM_DESCRIBE_REASONING_EFFORT` | unset | Optional reasoning effort, sent only when set. |
+| `LLM_SYNTHESIZE_REASONING_EFFORT` | unset | Optional reasoning effort, sent only when set. |
+| `LLM_DESCRIBE_TEXT_CHARS` | `6000` | Page text truncation before it enters a describe prompt. |
+| `LLM_DESCRIBE_BATCH_SIZE` | `10` | Pages per describe request (10 is the ceiling). |
+| `LLM_DESCRIBE_OUTPUT_TOKENS` | `1200` | Output token ceiling for one describe request. |
+| `LLM_SYNTHESIZE_OUTPUT_TOKENS` | `4096` | Output token ceiling for the synthesis request. |
+| `LLM_GENERATION_TOKEN_BUDGET` | `120000` | Hard token cap for one generation, durable across worker retries. |
+| `LLM_DAILY_BUDGET_MICROS` | `0` | Soft daily spend ceiling in micros. Zero disables all model traffic. |
+| `LLM_DESCRIBE_INPUT_MICROS_PER_MILLION` | `0` | Describe input cost rate. Must be positive to enable model calls. |
+| `LLM_DESCRIBE_OUTPUT_MICROS_PER_MILLION` | `0` | Describe output cost rate. Must be positive to enable model calls. |
+| `LLM_SYNTHESIZE_INPUT_MICROS_PER_MILLION` | `0` | Synthesis input cost rate. Must be positive to enable model calls. |
+| `LLM_SYNTHESIZE_OUTPUT_MICROS_PER_MILLION` | `0` | Synthesis output cost rate. Must be positive to enable model calls. |
+
+Changing any input or output bound needs a pipeline version bump so cached
+descriptions built under the old bound are not reused. Reasoning effort is read
+from the host environment and is not forwarded by compose, so an unset value
+never becomes a stray empty string on the wire.
+
 ## Monitoring and scaling
 
 A tracked site is rechecked on its own interval. Every fifteen minutes the
 scheduler wakes, counts the sites whose `next_check_at` has passed, and queues a
 fresh full recrawl for each, most overdue first. A recheck runs the same
-pipeline the first generation did: crawl, classify, render, lint, then a publish
-gate that writes a new immutable version only when the rendered file actually
-changed (or the generator itself was upgraded). An unchanged site refreshes its
-stored inventory and records a check, but mints no new version, so version
-history stays honest about what changed.
+pipeline the first generation did: crawl, classify, optionally enhance with a
+model, render, lint, then a publish gate that writes a new immutable version
+when the rendered file changed, the generator or pipeline version moved, or the
+enhancement improved on what is already published. When generation inputs are
+unchanged and the current version is fully enhanced, the recheck reuses the
+stored descriptions and manifest and spends nothing on the model. An unchanged
+site refreshes its stored inventory and records a check, but mints no new
+version, so version history stays honest about what changed.
 
 The scheduler is also the recovery path. A site is due the moment it is created,
 so if the submit request could not queue its first run (a brief queue outage
@@ -228,6 +269,89 @@ job to exactly one worker through `FOR UPDATE SKIP LOCKED`, so replicas share th
 one queue with no coordination. Add them with compose:
 
     docker compose -f docker/compose.yml up -d --scale worker=3
+
+## Model enhancement
+
+Every full generation can go one step past the deterministic file. When a
+provider is configured, the pipeline asks a model to write a short description
+for each page that needs one, then to group the kept pages into named sections.
+Both results run through the same llms.txt linter the deterministic path uses,
+so a model can make the file richer but never malformed. Nothing a model returns
+is trusted as markdown: descriptions are length checked, and a section plan must
+reference the exact set of kept URLs or the pipeline discards the model output
+and publishes the deterministic file instead.
+
+Each stored version records how its enhancement went, reported by the site read
+endpoint under `enhancement.state`:
+
+- `full` : the model wrote the site synthesis and a valid description for every
+  page that needed one.
+- `partial` : the synthesis is valid, but at least one page that needed a
+  description fell back to its extracted metadata.
+- `none` : no valid synthesis, so the published file is the deterministic one.
+
+When a run degrades, `enhancement.degraded_reasons` explains why, drawn from
+`partial_crawl` (the crawl itself was incomplete), `budget_hit` (a spend or
+token ceiling stopped the model), `llm_failed` (the provider could not produce
+usable output), and `truncated_content` (a page was cut before the model saw all
+of it).
+
+The `update` block always reports `state: "current"` today: the file you read is
+the latest the pipeline produced, with nothing held back. Hold and retry states
+belong to monitored update handling and are not part of this release.
+
+### Budgets
+
+Two independent ceilings bound model spend, and both default to off:
+
+- `LLM_GENERATION_TOKEN_BUDGET` is a hard cap on the tokens one generation may
+  reserve. It is durable across worker retries of the same job, so a crash and
+  requeue cannot spend the budget twice.
+- `LLM_DAILY_BUDGET_MICROS` is a soft daily ceiling in micros (millionths of a
+  dollar). It is checked without a lock, so concurrent jobs can overshoot it by
+  a small bounded amount, a deliberate trade-off to avoid serializing every
+  generation. A value of zero disables all provider traffic: the run records a
+  skip and publishes the deterministic file.
+
+Spend is estimated from token counts and the four configured rate settings,
+which is why every rate must be positive for enhancement to run. Without a rate
+there is no safe estimate, so the pipeline stays deterministic rather than risk
+unbounded spend.
+
+### Response mode
+
+Some providers accept a JSON schema on the request and then ignore it, answering
+`200` without enforcing the shape. For those, set the tier's response mode to
+`prompt_json`, which folds the schema into the prompt and starts in the
+compatible mode directly rather than spending a retry to discover the provider
+does not enforce it. Providers that honor a schema use the default `structured`.
+MiniMax-M3 runs in `prompt_json`.
+
+### Choosing models
+
+`scripts/evaluate_models.py` measures candidate models over a fixed, committed
+corpus of extracted page inputs before any get wired into a deployment. It runs
+the real describe and synthesize schemas through the production client and cost
+accounting, refuses to start without an explicit spend cap, and writes machine
+metrics (schema success, token and cost totals, a projected cost for 100 pages,
+and latency) alongside blind, randomized description and synthesis outputs for a
+human to score. It needs the stack's Postgres running, since it uses a throwaway
+site and job on the same database.
+
+    cd apps/api && uv run python scripts/evaluate_models.py \
+      --describe-model "model-a:prompt_json" --describe-model "model-b" \
+      --synthesize-model "model-a:prompt_json" --synthesize-model "model-b" \
+      --max-spend-micros 1000000 --output /tmp/model-eval.json
+
+That first pass writes the metrics, a blind scoring template
+(`model-eval.scores.json`), and a measurement artifact
+(`model-eval.artifact.json`) next to the output. Fill in the template, then rank
+the pairs against the quality and cost gates without spending again:
+
+    cd apps/api && uv run python scripts/evaluate_models.py \
+      --scores /tmp/model-eval.scores.json \
+      --artifact /tmp/model-eval.artifact.json \
+      --output /tmp/model-eval-final.json
 
 ## CLI generator preview
 
