@@ -86,6 +86,9 @@ class Version(Base):
     enhancement_detail: Mapped[dict[str, Any]] = mapped_column(
         JSONB, default=dict, server_default=text("'{}'::jsonb")
     )
+    # Share of the pages this crawl kept whose extracted text is sparse
+    # relative to markup. Null on versions published before the column existed.
+    thin_share: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     __table_args__ = (

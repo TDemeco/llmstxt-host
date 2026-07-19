@@ -68,7 +68,7 @@ async def seed_site(engine, *, host="site.test", root_url=FINAL, interval=86400,
         return site.id
 
 
-async def add_version(engine, site_id, *, number=1, text="v1 body", degraded_reason=None):
+async def add_version(engine, site_id, *, number=1, text="v1 body", degraded_reason=None, thin_share=None):
     async with AsyncSession(engine) as session:
         async with session.begin():
             session.add(
@@ -80,6 +80,7 @@ async def add_version(engine, site_id, *, number=1, text="v1 body", degraded_rea
                     trigger="initial",
                     generator_version="g1",
                     degraded_reason=degraded_reason,
+                    thin_share=thin_share,
                 )
             )
 
@@ -519,8 +520,18 @@ async def test_get_site_shape_with_version_and_check(engine):
     assert body["check_interval_s"] == 3600
     assert body["current_version"]["number"] == 1
     assert body["current_version"]["degraded_reason"] == "truncated_content"
+    # A version predating the thin_share column surfaces as null, not zero.
+    assert body["current_version"]["thin_share"] is None
     assert body["last_check"]["outcome"] == "changed"
     assert body["last_check"]["reason"] == "truncated_content"
+
+
+async def test_get_site_surfaces_thin_share(engine):
+    site_id = await seed_site(engine)
+    await add_version(engine, site_id, thin_share=0.25)
+    async with api_client(engine) as client:
+        body = (await client.get("/api/sites/site.test")).json()
+    assert body["current_version"]["thin_share"] == 0.25
 
 
 # --- GET site: enhancement and update provenance ----------------------------

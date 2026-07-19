@@ -391,7 +391,11 @@ def _rebuild(case: Case) -> tuple[CrawlResult, ClassifyResult]:
         robots_denied=False,
         limit_hit=None,
     )
-    classify_result = ClassifyResult(decisions=decisions, boilerplate_descriptions=set(), thin_pages=[])
+    # thin_density_share is required by the dataclass but the evaluation never
+    # reads it, so the zero here is a filler value, not a real measurement.
+    classify_result = ClassifyResult(
+        decisions=decisions, boilerplate_descriptions=set(), thin_pages=[], thin_density_share=0.0
+    )
     return crawl_result, classify_result
 
 

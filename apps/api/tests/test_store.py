@@ -290,6 +290,17 @@ async def test_initial_run_publishes_version_one(engine):
     assert check.version_id == rows[0].id
 
 
+async def test_closeout_writes_thin_share_on_published_version(engine):
+    site_id = await new_site(engine)
+    # Every crawled page reads sparse on density, so the classify share is 1.0
+    # and the published version records it.
+    thin = [page(ROOT, density=0.01), page("https://s.test/docs/a", density=0.01)]
+    await close_run(engine, site_id, make_run(text="one", pages=thin), started_at=utcnow())
+
+    rows = await versions(engine, site_id)
+    assert rows[0].thin_share == 1.0
+
+
 async def test_identical_render_does_not_publish(engine):
     site_id = await new_site(engine)
     await close_run(engine, site_id, make_run(text="same"), started_at=utcnow())

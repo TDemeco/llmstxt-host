@@ -63,6 +63,7 @@ class VersionInfo(BaseModel):
     trigger: str
     generator_version: str
     degraded_reason: str | None
+    thin_share: float | None
 
 
 EnhancementReason = Literal["partial_crawl", "truncated_content", "budget_hit", "llm_failed"]
@@ -590,6 +591,7 @@ async def get_site(
                 trigger=version.trigger,
                 generator_version=version.generator_version,
                 degraded_reason=version.degraded_reason,
+                thin_share=version.thin_share,
             )
             if version is not None
             else None
