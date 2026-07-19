@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -8,7 +9,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api import sites, tasks
-from api.orm import Check, Site, Version, utcnow
+from api.orm import Check, JobProgress, Site, Version, utcnow
+from api.sites import _derive_progress
 from llmstxt_core.fetch import FetchFailure, ProbeResult
 
 FINAL = "https://site.test/en"
@@ -492,3 +494,317 @@ async def test_lifespan_builds_probe_semaphore(monkeypatch):
             semaphore = app.state.probe_semaphore
     assert isinstance(semaphore, asyncio.Semaphore)
     assert semaphore._value == 3
+
+
+# ===========================================================================
+# Progress endpoint and derivation
+# ===========================================================================
+
+# A fixed clock for the pure derivation tests. The stale bound and the clock are
+# arguments to _derive_progress, so no database or wall clock is involved.
+_NOW = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+_STALE_S = 600
+
+
+def make_row(*, job_id=1, phase="crawling", discovered=5, fetched=3, described=2,
+             page_cap=25, updated_at=_NOW):
+    return JobProgress(
+        job_id=job_id, site_id=1, phase=phase, discovered=discovered,
+        fetched=fetched, described=described, page_cap=page_cap,
+        detail={}, updated_at=updated_at,
+    )
+
+
+def make_check(*, outcome="failed", reason="internal"):
+    return Check(
+        site_id=1, started_at=_NOW, finished_at=_NOW, trigger="initial",
+        outcome=outcome, reason=reason, detail={},
+    )
+
+
+def assert_withheld(result):
+    assert result.phase is None
+    assert result.counters.discovered == 0
+    assert result.counters.fetched == 0
+    assert result.counters.described == 0
+    assert result.counters.page_cap is None
+    assert result.updated_at is None
+
+
+def derive(**kwargs):
+    args = dict(
+        row=None, last_check=None, has_todo=False, doing_id=None,
+        version_ready=False,
+    )
+    args.update(kwargs)
+    return _derive_progress(**args, stale_after_s=_STALE_S, now=_NOW)
+
+
+# --- queue and progress helpers (used inside an api_client block) ------------
+
+async def start_doing(site_id):
+    # Defer a run and pull it into doing, returning the queue job id so a
+    # progress row can be seeded against the job that would have written it.
+    await tasks.defer_run_pipeline(tasks.app, site_id)
+    worker = await tasks.app.job_manager.register_worker()
+    job = await tasks.app.job_manager.fetch_job(queues=None, worker_id=worker)
+    return job.id
+
+
+async def defer_twin(site_id):
+    # A second todo behind a running job. defer_run_pipeline refuses this once a
+    # doing job exists, so configure and defer the twin directly.
+    lock = f"site:{site_id}"
+    await tasks.run_pipeline.configure(lock=lock, queueing_lock=lock).defer_async(site_id=site_id)
+
+
+async def add_progress(engine, site_id, job_id, *, phase="crawling", discovered=5,
+                       fetched=3, described=2, page_cap=25, updated_at=None):
+    async with AsyncSession(engine) as session:
+        async with session.begin():
+            row = JobProgress(
+                job_id=job_id, site_id=site_id, phase=phase, discovered=discovered,
+                fetched=fetched, described=described, page_cap=page_cap, detail={},
+            )
+            if updated_at is not None:
+                row.updated_at = updated_at
+            session.add(row)
+
+
+# --- pure derivation: rule 1, a doing job -----------------------------------
+
+def test_derive_running_with_fresh_matching_row():
+    result = derive(
+        row=make_row(job_id=7, phase="describing", discovered=10, fetched=8, described=4),
+        doing_id=7,
+    )
+    assert result.state == "running"
+    assert result.phase == "describing"
+    assert result.counters.discovered == 10
+    assert result.counters.fetched == 8
+    assert result.counters.described == 4
+    assert result.counters.page_cap == 25
+    assert result.updated_at == _NOW
+
+
+def test_derive_running_no_row_withheld():
+    result = derive(row=None, doing_id=7)
+    assert result.state == "running"
+    assert_withheld(result)
+
+
+def test_derive_running_stale_row_withheld():
+    stale = make_row(job_id=7, updated_at=_NOW - timedelta(seconds=_STALE_S + 1))
+    result = derive(row=stale, doing_id=7)
+    assert result.state == "running"
+    assert_withheld(result)
+
+
+def test_derive_running_row_at_stale_boundary_shown():
+    # The bound is inclusive: a row exactly at the edge is still fresh.
+    edge = make_row(job_id=7, updated_at=_NOW - timedelta(seconds=_STALE_S))
+    result = derive(row=edge, doing_id=7)
+    assert result.state == "running"
+    assert result.phase == "crawling"
+
+
+def test_derive_running_mismatched_job_withheld():
+    result = derive(row=make_row(job_id=1), doing_id=7)
+    assert result.state == "running"
+    assert_withheld(result)
+
+
+def test_derive_running_terminal_phase_row_withheld():
+    # The row can hold a terminal phase the queue and checks own, so it never
+    # surfaces as a live phase here.
+    result = derive(row=make_row(job_id=7, phase="succeeded"), doing_id=7)
+    assert result.state == "running"
+    assert_withheld(result)
+
+
+def test_derive_doing_outranks_todo_twin():
+    # Rule 1 beats rule 2: a site with a running job and a queued twin reports
+    # running, the deliberate divergence from _generation_state.
+    result = derive(row=None, doing_id=7, has_todo=True)
+    assert result.state == "running"
+
+
+# --- pure derivation: rule 2, a queued job ----------------------------------
+
+def test_derive_todo_over_old_failed_check_is_queued():
+    result = derive(has_todo=True, last_check=make_check(outcome="failed", reason="internal"))
+    assert result.state == "queued"
+    assert_withheld(result)
+
+
+# --- pure derivation: rule 3, terminal checks -------------------------------
+
+@pytest.mark.parametrize("outcome", ["changed", "unchanged"])
+def test_derive_terminal_no_reason_is_succeeded(outcome):
+    result = derive(last_check=make_check(outcome=outcome, reason=None))
+    assert result.state == "succeeded"
+    assert result.outcome.reason is None
+    assert result.outcome.degraded_reason is None
+    assert_withheld(result)
+
+
+@pytest.mark.parametrize("outcome", ["changed", "unchanged"])
+def test_derive_terminal_with_reason_is_degraded(outcome):
+    result = derive(last_check=make_check(outcome=outcome, reason="truncated_content"))
+    assert result.state == "degraded"
+    assert result.outcome.degraded_reason == "truncated_content"
+    assert result.outcome.reason is None
+
+
+def test_derive_terminal_failed_carries_reason():
+    result = derive(last_check=make_check(outcome="failed", reason="identity_drift"))
+    assert result.state == "failed"
+    assert result.outcome.reason == "identity_drift"
+    assert result.outcome.degraded_reason is None
+
+
+@pytest.mark.parametrize(
+    "reason", ["budget_hit", "llm_failed", "partial_crawl", "truncated_content"]
+)
+def test_derive_any_degraded_reason_maps_to_degraded(reason):
+    # Enhancement reasons map the same way the deterministic ones do: any
+    # reason present on a changed or unchanged check is degraded.
+    result = derive(last_check=make_check(outcome="changed", reason=reason))
+    assert result.state == "degraded"
+    assert result.outcome.degraded_reason == reason
+
+
+# --- pure derivation: rule 4, nothing yet -----------------------------------
+
+def test_derive_no_job_no_check_is_queued():
+    result = derive()
+    assert result.state == "queued"
+    assert_withheld(result)
+
+
+def test_derive_version_ready_passes_through():
+    assert derive(version_ready=True).version_ready is True
+    assert derive(version_ready=False).version_ready is False
+
+
+# --- route wiring -----------------------------------------------------------
+
+async def test_progress_route_running_with_row(engine):
+    site_id = await seed_site(engine)
+    async with api_client(engine) as client:
+        job_id = await start_doing(site_id)
+        await add_progress(engine, site_id, job_id, phase="crawling",
+                           discovered=7, fetched=4, described=1, page_cap=25)
+        response = await client.get("/api/sites/site.test/progress")
+    body = response.json()
+    assert response.status_code == 200
+    assert body["state"] == "running"
+    assert body["phase"] == "crawling"
+    assert body["counters"] == {"discovered": 7, "fetched": 4, "described": 1, "page_cap": 25}
+    assert body["updated_at"] is not None
+
+
+async def test_progress_route_doing_outranks_todo_twin(engine):
+    site_id = await seed_site(engine)
+    async with api_client(engine) as client:
+        await start_doing(site_id)
+        await defer_twin(site_id)
+        response = await client.get("/api/sites/site.test/progress")
+    assert response.json()["state"] == "running"
+
+
+async def test_progress_route_resubmit_todo_over_old_failed(engine):
+    # A zero version site with a queued retry over an old failed check reports
+    # queued, not the stale failed terminal.
+    site_id = await seed_site(engine)
+    await add_check(engine, site_id, outcome="failed", reason="internal")
+    async with api_client(engine) as client:
+        await tasks.defer_run_pipeline(tasks.app, site_id)
+        response = await client.get("/api/sites/site.test/progress")
+    assert response.json()["state"] == "queued"
+
+
+async def test_progress_route_terminal_succeeded(engine):
+    site_id = await seed_site(engine)
+    await add_version(engine, site_id)
+    await add_check(engine, site_id, outcome="changed", reason=None)
+    async with api_client(engine) as client:
+        response = await client.get("/api/sites/site.test/progress")
+    body = response.json()
+    assert body["state"] == "succeeded"
+    assert body["version_ready"] is True
+
+
+async def test_progress_route_degraded_initial_partial_crawl(engine):
+    # A zero version site whose first publish flagged degraded is a changed check
+    # with reason partial_crawl, so the endpoint reports degraded.
+    site_id = await seed_site(engine)
+    await add_check(engine, site_id, outcome="changed", reason="partial_crawl")
+    async with api_client(engine) as client:
+        response = await client.get("/api/sites/site.test/progress")
+    body = response.json()
+    assert body["state"] == "degraded"
+    assert body["outcome"]["degraded_reason"] == "partial_crawl"
+
+
+async def test_progress_route_superseded_falls_through_to_check(engine):
+    # Looks like the terminal succeeded test, but covers a different production
+    # path: a superseded run deleted its row, so with no row the newest check of
+    # the winning run owns the terminal state.
+    site_id = await seed_site(engine)
+    await add_version(engine, site_id)
+    await add_check(engine, site_id, outcome="unchanged", reason=None)
+    async with api_client(engine) as client:
+        response = await client.get("/api/sites/site.test/progress")
+    assert response.json()["state"] == "succeeded"
+
+
+async def test_progress_route_finishing_race_reports_running(engine):
+    # The retry is still doing while an old failed check sits in the table. The
+    # queue read comes first, so the endpoint reports running and the client
+    # keeps polling instead of stranding on the stale terminal.
+    site_id = await seed_site(engine)
+    await add_check(engine, site_id, outcome="failed", reason="internal")
+    async with api_client(engine) as client:
+        await start_doing(site_id)
+        response = await client.get("/api/sites/site.test/progress")
+    assert response.json()["state"] == "running"
+
+
+async def test_progress_route_rule4_no_job_no_check_queued(engine):
+    await seed_site(engine)
+    async with api_client(engine) as client:
+        response = await client.get("/api/sites/site.test/progress")
+    body = response.json()
+    assert body["state"] == "queued"
+    assert body["version_ready"] is False
+
+
+async def test_progress_route_unknown_host_404(engine):
+    async with api_client(engine) as client:
+        response = await client.get("/api/sites/nope.test/progress")
+    assert response.status_code == 404
+    assert response.json()["reason"] == "not_found"
+
+
+async def test_progress_route_host_canonicalization(engine):
+    await seed_site(engine, host="site.test")
+    async with api_client(engine) as client:
+        mixed = await client.get("/api/sites/SITE.test/progress")
+        dotted = await client.get("/api/sites/site.test./progress")
+    assert mixed.status_code == 200
+    assert dotted.status_code == 200
+
+
+async def test_progress_route_withheld_fields_serialize_as_null(engine):
+    site_id = await seed_site(engine)
+    async with api_client(engine) as client:
+        await tasks.defer_run_pipeline(tasks.app, site_id)
+        response = await client.get("/api/sites/site.test/progress")
+    body = response.json()
+    assert body["phase"] is None
+    assert body["updated_at"] is None
+    assert body["counters"]["page_cap"] is None
+    assert body["counters"]["discovered"] == 0
+    assert body["counters"]["fetched"] == 0
+    assert body["counters"]["described"] == 0

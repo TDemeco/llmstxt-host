@@ -6,6 +6,7 @@ import pytest
 
 from llmstxt_core.classify import classify
 from llmstxt_core.discover import (
+    CrawlResult,
     _normalize,
     _parse_lastmod,
     _recency_rank,
@@ -15,6 +16,7 @@ from llmstxt_core.discover import (
 )
 from llmstxt_core.fetch import CrawlLimits, Fetcher
 from llmstxt_core.pipeline import outcome_of
+from llmstxt_core.progress import ProgressSnapshot
 
 HTML = "<html><head><title>{t}</title></head><body><p>hello world content here</p>{links}</body></html>"
 
@@ -1615,3 +1617,54 @@ async def test_thin_sitemap_recovers_by_expanding_links():
     assert "https://site.test/b" in kept
     assert "https://site.test/c" in kept  # only reached by following /b's own links
     assert any("expanded links to recover" in detail for _, detail in result.diagnostics)
+
+
+# --- progress reporting seam ---
+
+async def test_on_progress_emits_crawling_snapshots_per_page():
+    # The callback fires once as the crawl opens and again on every fetched page,
+    # so a reader can watch the count climb. Snapshots stay in the crawling phase
+    # here, described stays zero, and the fetched count never goes backwards.
+    seen: list[ProgressSnapshot] = []
+
+    async def record(snapshot):
+        seen.append(snapshot)
+
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": _html(links='<a href="/a">a</a><a href="/b">b</a>'),
+        "site.test/a": _html(),
+        "site.test/b": _html(),
+    }
+    limits = CrawlLimits(politeness_delay=0, page_cap=10)
+    fetcher = routed_fetcher(routes, limits)
+    await crawl("https://site.test/", limits, fetcher=fetcher, on_progress=record)
+    await fetcher.aclose()
+
+    assert seen
+    assert all(s.phase == "crawling" for s in seen)
+    assert all(s.described == 0 for s in seen)  # no describing phase emitted yet
+    # The opening snapshot fires before any fetch, so both counts start at zero.
+    assert seen[0].fetched == 0
+    assert seen[0].discovered == 0
+    # fetched is non decreasing and reaches the three pages kept.
+    assert [s.fetched for s in seen] == sorted(s.fetched for s in seen)
+    assert seen[-1].fetched == 3
+    # discovered counts the links admitted to the frontier after the scope
+    # filter, so the root's two in scope links land and the root itself does not.
+    assert seen[-1].discovered == 2
+
+
+async def test_crawl_without_on_progress_returns_a_normal_result():
+    # The seam is optional. With no callback the crawl behaves exactly as before,
+    # which is what the CLI and the offline path rely on.
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": _html(links='<a href="/a">a</a>'),
+        "site.test/a": _html(),
+    }
+    result = await run(routes)
+    assert isinstance(result, CrawlResult)
+    assert {p.url for p in result.pages} == {"https://site.test/", "https://site.test/a"}

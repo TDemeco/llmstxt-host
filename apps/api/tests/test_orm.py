@@ -8,10 +8,12 @@ from sqlalchemy.orm import Session
 from support import PSYCOPG_TEST_DB_URL, TEST_DB_URL, reset_to_bare_schema
 
 from api.migrate import main
-from api.orm import Check, DescriptionCache, LlmCall, Page, Site, Version, utcnow
+from api.orm import Check, DescriptionCache, JobProgress, LlmCall, Page, Site, Version, utcnow
 from llmstxt_core.pipeline import PIPELINE_VERSION
 
-TABLES = ("sites", "pages", "versions", "checks", "description_cache", "llm_calls")
+TABLES = (
+    "sites", "pages", "versions", "checks", "description_cache", "llm_calls", "job_progress",
+)
 
 HASH64 = "a" * 64
 
@@ -97,6 +99,17 @@ def make_cache_entry(url="https://example.com/a", **overrides):
     )
     fields.update(overrides)
     return DescriptionCache(**fields)
+
+
+def make_job_progress(site_id, job_id=1, **overrides):
+    fields = dict(
+        job_id=job_id,
+        site_id=site_id,
+        phase="queued",
+        page_cap=100,
+    )
+    fields.update(overrides)
+    return JobProgress(**fields)
 
 
 def test_migration_creates_all_tables(engine):
@@ -287,3 +300,55 @@ def test_version_columns_apply_server_defaults(engine):
             (site_id,),
         ).fetchone()
     assert row == (PIPELINE_VERSION, "none", {})
+
+
+def test_job_progress_rejects_unknown_phase(engine):
+    with Session(engine) as session:
+        site = Site(host="k.example", root_url="https://k.example/")
+        session.add(site)
+        session.flush()
+        session.add(make_job_progress(site.id, phase="wandering"))
+        with pytest.raises(IntegrityError):
+            session.commit()
+
+
+def test_job_progress_rejects_negative_fetched(engine):
+    with Session(engine) as session:
+        site = Site(host="l.example", root_url="https://l.example/")
+        session.add(site)
+        session.flush()
+        session.add(make_job_progress(site.id, fetched=-1))
+        with pytest.raises(IntegrityError):
+            session.commit()
+
+
+def test_deleting_site_cascades_to_job_progress(engine):
+    with Session(engine) as session:
+        site = Site(host="m.example", root_url="https://m.example/")
+        session.add(site)
+        session.flush()
+        session.add(make_job_progress(site.id))
+        session.commit()
+        site_id = site.id
+
+    with Session(engine) as session:
+        session.delete(session.get(Site, site_id))
+        session.commit()
+
+    with Session(engine) as session:
+        count = session.scalar(
+            select(func.count()).select_from(JobProgress).where(JobProgress.site_id == site_id)
+        )
+        assert count == 0
+
+
+def test_job_progress_rejects_duplicate_job_id(engine):
+    with Session(engine) as session:
+        site = Site(host="n.example", root_url="https://n.example/")
+        session.add(site)
+        session.flush()
+        session.add(make_job_progress(site.id, job_id=42))
+        session.commit()
+        session.add(make_job_progress(site.id, job_id=42))
+        with pytest.raises(IntegrityError):
+            session.commit()

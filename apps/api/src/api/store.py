@@ -8,7 +8,7 @@ never interleave with a concurrent job on the same site.
 import logging
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -53,7 +53,19 @@ class RunResult:
     observed_host: str | None   # canonical form of the crawl's final root host
 
 
-async def close_run(engine: AsyncEngine, site_id: int, run: RunResult, *, started_at: datetime) -> None:
+@dataclass(frozen=True)
+class CloseoutResult:
+    """What close_run reports to the worker so it can write the terminal
+    progress state. superseded means the run produced no durable outcome.
+    committed carries the check outcome and its failure or degraded reason.
+    Version existence is not carried: the progress endpoint derives that."""
+
+    status: Literal["superseded", "committed"]
+    check_outcome: Literal["changed", "unchanged", "failed"] | None = None
+    reason: str | None = None
+
+
+async def close_run(engine: AsyncEngine, site_id: int, run: RunResult, *, started_at: datetime) -> CloseoutResult:
     async with AsyncSession(engine, expire_on_commit=False) as session:
         async with session.begin():
             site = (
@@ -75,7 +87,7 @@ async def close_run(engine: AsyncEngine, site_id: int, run: RunResult, *, starte
             # and the schedule has moved on, so this claim is a redundant twin.
             if current is not None and site.next_check_at > utcnow():
                 logger.info("run for site %s superseded, skipping", site_id)
-                return
+                return CloseoutResult("superseded")
 
             if _is_failure(run, current):
                 # The bump reads the previous check row, so it runs before this
@@ -89,7 +101,7 @@ async def close_run(engine: AsyncEngine, site_id: int, run: RunResult, *, starte
                     version=None, started_at=started_at,
                 )
                 site.next_check_at = utcnow() + bump
-                return
+                return CloseoutResult("committed", "failed", run.reason or run.outcome)
 
             # The failure branch returned above, so the fields the success path
             # persists are all present past this point.
@@ -120,6 +132,7 @@ async def close_run(engine: AsyncEngine, site_id: int, run: RunResult, *, starte
                 version, started_at=started_at, detail=merged,
             )
             site.next_check_at = utcnow() + timedelta(seconds=site.check_interval_s)
+            return CloseoutResult("committed", "changed" if publish else "unchanged", run.reason)
 
 
 def _gate(run: RunResult, current: Version | None) -> tuple[bool, str | None]:

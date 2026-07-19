@@ -1,15 +1,17 @@
 import logging
+from datetime import timedelta
 from urllib.parse import urlsplit
 
 import procrastinate
 import sqlalchemy.exc
 from procrastinate import JobContext, RetryStrategy, exceptions, jobs
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from api.config import Settings
 from api.db import get_engine
-from api.orm import Site, Version, utcnow
+from api.orm import JobProgress, Site, Version, utcnow
+from api.progress import JOB_RETENTION_HOURS
 from api.store import RunResult, canonical_host, close_run
 from llmstxt_core.assemble import render
 from llmstxt_core.classify import classify
@@ -163,16 +165,33 @@ async def retry_stalled_jobs(context: JobContext, timestamp: int) -> None:
             logger.exception("could not retry stalled job %s", job.id)
 
 
+# Finished queue jobs and the progress rows they wrote age out on the same
+# window, so both clear together. The window lives in api.progress next to the
+# writer that stamps those rows.
+
+
 @app.periodic(cron="30 3 * * *")
 @app.task(queueing_lock="remove_old_jobs", pass_context=True)
 async def remove_old_jobs(context: JobContext, timestamp: int) -> None:
-    """Finished jobs are table rows and nothing deletes them by default."""
+    """Finished jobs are table rows and nothing deletes them by default, and the
+    progress rows those jobs wrote outlive them, so sweep both."""
     await context.app.job_manager.delete_old_jobs(
-        nb_hours=72,
+        nb_hours=JOB_RETENTION_HOURS,
         include_failed=True,
         include_cancelled=True,
         include_aborted=True,
     )
+    await _sweep_progress(get_engine())
+
+
+async def _sweep_progress(engine: AsyncEngine) -> None:
+    # Its own short transaction after the queue delete, so a slow delete here
+    # never holds a lock across the queue sweep. func.now() is the database
+    # clock, matching how the rows are stamped.
+    async with AsyncSession(engine) as session:
+        async with session.begin():
+            cutoff = func.now() - timedelta(hours=JOB_RETENTION_HOURS)
+            await session.execute(delete(JobProgress).where(JobProgress.updated_at < cutoff))
 
 
 @app.periodic(cron=SCHEDULER_CRON)

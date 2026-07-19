@@ -14,6 +14,7 @@ from sqlalchemy import (
     Integer,
     Text,
     UniqueConstraint,
+    func,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -206,4 +207,39 @@ class LlmCall(Base):
         Index("ix_llm_calls_site_started", "site_id", "started_at"),
         Index("ix_llm_calls_job", "job_id"),
         Index("ix_llm_calls_started_status", "started_at", "status"),
+    )
+
+
+class JobProgress(Base):
+    __tablename__ = "job_progress"
+
+    # The procrastinate job id, one row per job. BigInteger because the queue's
+    # own job id is a bigserial. No foreign key to the queue's own tables: those
+    # are queue internal and their retention sweep would fight ours.
+    job_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    site_id: Mapped[int] = mapped_column(ForeignKey("sites.id", ondelete="CASCADE"))
+    phase: Mapped[str] = mapped_column(Text)
+    discovered: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    fetched: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    described: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # The denominator captured at run start, so the reader never reads config to
+    # size the bar and a run started under an older cap reports its own cap.
+    page_cap: Mapped[int] = mapped_column(Integer)
+    # Singular reason and degraded_reason, same vocabularies as checks.reason and
+    # versions.degraded_reason. The enhancement object's plural degraded_reasons
+    # lives on that object, not here.
+    detail: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, server_default="{}")
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint(
+            "phase IN ('queued', 'crawling', 'describing', 'assembling', "
+            "'finishing', 'succeeded', 'degraded', 'failed')",
+            name="ck_job_progress_phase",
+        ),
+        CheckConstraint("discovered >= 0", name="ck_job_progress_discovered_nonneg"),
+        CheckConstraint("fetched >= 0", name="ck_job_progress_fetched_nonneg"),
+        CheckConstraint("described >= 0", name="ck_job_progress_described_nonneg"),
+        Index("ix_job_progress_site_started", "site_id", "started_at"),
     )

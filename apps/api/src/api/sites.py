@@ -9,14 +9,14 @@ inspected.
 """
 import asyncio
 from collections.abc import Callable
-from datetime import datetime
-from typing import Any, Literal
+from datetime import datetime, timedelta
+from typing import Any, Literal, cast, get_args
 from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from api import tasks
 from api.config import Settings
 from api.db import get_engine
-from api.orm import Check, Site, Version
+from api.orm import Check, JobProgress, Site, Version
 from api.store import canonical_host
 from llmstxt_core.fetch import CrawlLimits, Fetcher, FetchFailure, ProbeResult
 
@@ -441,3 +441,192 @@ async def get_llms_txt(
     if text is None:
         return _error(404, "not_found", "No version has been generated for that host yet.")
     return PlainTextResponse(text)
+
+
+# Live Progress
+# Read side of the crawl progress a running job publishes. State derives from the
+# queue and the checks, never from the progress row: the row supplies display
+# data only, so a stale or mismatched row can never change what state a caller
+# sees.
+
+ProgressPhase = Literal["queued", "crawling", "describing", "assembling", "finishing"]
+
+# Phases a running job can be in. The row can also hold succeeded, degraded, or
+# failed, but those are terminal writes the queue and checks already own, so the
+# display is withheld unless the phase is one of these live ones.
+_LIVE_PHASES: frozenset[str] = frozenset(get_args(ProgressPhase))
+
+
+class ProgressCounters(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    discovered: int
+    fetched: int
+    described: int
+    page_cap: int | None
+
+
+class ProgressOutcome(BaseModel):
+    reason: str | None
+    degraded_reason: str | None
+
+
+class ProgressResponse(BaseModel):
+    state: Literal["queued", "running", "succeeded", "degraded", "failed"]
+    phase: ProgressPhase | None
+    counters: ProgressCounters
+    outcome: ProgressOutcome
+    version_ready: bool
+    updated_at: datetime | None
+
+
+@router.get(
+    "/api/sites/{host}/progress",
+    response_model=ProgressResponse,
+    responses={404: {"model": ApiError}},
+)
+async def get_progress(
+    host: str,
+    engine: AsyncEngine = Depends(get_engine_dep),
+) -> ProgressResponse | JSONResponse:
+    key = canonical_host(host)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        site_id = (
+            await session.execute(select(Site.id).where(Site.host == key))
+        ).scalar_one_or_none()
+    if site_id is None:
+        return _error(404, "not_found", "No site is tracked under that host.")
+
+    # Read the queue state before the check and version. A retry that finishes
+    # between those two reads would otherwise let the endpoint hand back the old
+    # failed check as terminal, and the client stops polling for good. With the
+    # queue read first, a job still todo or doing reports queued or running no
+    # matter what the check says, and once the queue shows no job for the site,
+    # the check read below is guaranteed to see the row close_run committed
+    # before the job left doing.
+    has_todo, doing_id = await _job_states(site_id)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        row = (
+            await session.execute(
+                select(JobProgress)
+                .where(JobProgress.site_id == site_id)
+                .order_by(JobProgress.started_at.desc())
+                .limit(1)
+            )
+        ).scalars().first()
+        last_check = (
+            await session.execute(
+                select(Check).where(Check.site_id == site_id)
+                .order_by(Check.finished_at.desc(), Check.id.desc()).limit(1)
+            )
+        ).scalars().first()
+        version_ready = (
+            await session.execute(
+                select(Version.id).where(Version.site_id == site_id).limit(1)
+            )
+        ).first() is not None
+        db_now = (await session.execute(select(func.now()))).scalar_one()
+
+    return _derive_progress(
+        row, last_check, has_todo, doing_id, version_ready,
+        stale_after_s=Settings().progress_stale_after_s, now=db_now,
+    )
+
+
+async def _job_states(site_id: int) -> tuple[bool, int | None]:
+    # Mirrors _generation_state's queue lookups, but reports which run is doing
+    # so the reader can match a progress row to the job that wrote it.
+    lock = f"site:{site_id}"
+    manager = tasks.app.job_manager
+    todo = list(await manager.list_jobs_async(task="run_pipeline", lock=lock, status="todo"))
+    doing = list(await manager.list_jobs_async(task="run_pipeline", lock=lock, status="doing"))
+    doing_id = doing[0].id if doing else None
+    return bool(todo), doing_id
+
+
+# Shared placeholder when counters are not surfaced. Frozen, so one instance is
+# safe to hand back on every withheld response.
+_WITHHELD_COUNTERS = ProgressCounters(discovered=0, fetched=0, described=0, page_cap=None)
+
+
+def _derive_progress(
+    row: JobProgress | None,
+    last_check: Check | None,
+    has_todo: bool,
+    doing_id: int | None,
+    version_ready: bool,
+    *,
+    stale_after_s: int,
+    now: datetime,
+) -> ProgressResponse:
+    """Turn the queue state, the newest progress row, and the newest check into a
+    caller facing progress view. Pure: the clock and the stale bound are passed
+    in, so this is unit testable without a database.
+
+    The four rules run in order. A doing job outranks a queued one, which
+    outranks a terminal check, which outranks the just submitted case. The
+    freshness bound gates display only, never state: an indeterminate running job
+    still reports running so the client keeps polling.
+    """
+    no_outcome = ProgressOutcome(reason=None, degraded_reason=None)
+
+    # Rule 1: a job in doing is the run actually producing counters, so it wins
+    # over any queued twin waiting behind it. Display comes from the row only
+    # when the row belongs to this job, its phase is still live, and it is fresh
+    # enough to trust, otherwise the run is running but its progress is unknown.
+    if doing_id is not None:
+        fresh = row is not None and row.updated_at >= now - timedelta(seconds=stale_after_s)
+        if row is not None and row.job_id == doing_id and row.phase in _LIVE_PHASES and fresh:
+            return ProgressResponse(
+                state="running",
+                phase=cast(ProgressPhase, row.phase),
+                counters=ProgressCounters(
+                    discovered=row.discovered,
+                    fetched=row.fetched,
+                    described=row.described,
+                    page_cap=row.page_cap,
+                ),
+                outcome=no_outcome,
+                version_ready=version_ready,
+                updated_at=row.updated_at,
+            )
+        return ProgressResponse(
+            state="running", phase=None, counters=_WITHHELD_COUNTERS,
+            outcome=no_outcome, version_ready=version_ready, updated_at=None,
+        )
+
+    # Rule 2: a job still waiting in todo.
+    if has_todo:
+        return ProgressResponse(
+            state="queued", phase=None, counters=_WITHHELD_COUNTERS,
+            outcome=no_outcome, version_ready=version_ready, updated_at=None,
+        )
+
+    # Rule 3: no live job, so the newest check owns the terminal state, mapped
+    # exactly as close_run wrote it. A failed check reports failed with its
+    # reason, a changed or unchanged check reports succeeded, or degraded when it
+    # carries any reason.
+    if last_check is not None:
+        if last_check.outcome == "failed":
+            return ProgressResponse(
+                state="failed", phase=None, counters=_WITHHELD_COUNTERS,
+                outcome=ProgressOutcome(reason=last_check.reason, degraded_reason=None),
+                version_ready=version_ready, updated_at=None,
+            )
+        if last_check.reason is not None:
+            return ProgressResponse(
+                state="degraded", phase=None, counters=_WITHHELD_COUNTERS,
+                outcome=ProgressOutcome(reason=None, degraded_reason=last_check.reason),
+                version_ready=version_ready, updated_at=None,
+            )
+        return ProgressResponse(
+            state="succeeded", phase=None, counters=_WITHHELD_COUNTERS,
+            outcome=no_outcome, version_ready=version_ready, updated_at=None,
+        )
+
+    # Rule 4: no job and no check. The submit inserted the row and the defer just
+    # happened, or the scheduler will heal it on its next tick.
+    return ProgressResponse(
+        state="queued", phase=None, counters=_WITHHELD_COUNTERS,
+        outcome=no_outcome, version_ready=version_ready, updated_at=None,
+    )
