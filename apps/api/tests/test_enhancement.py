@@ -302,6 +302,20 @@ async def test_budget_hit_stops_remaining_batches(engine, site_id):
     assert len(runner.operations) == 1
 
 
+async def test_oversized_fallback_ships_a_whole_sentence(engine, site_id):
+    # An oversized meta routes to the model, but a budget halt falls back to
+    # the extracted text. That fallback ships the whole first sentence, never a
+    # hard cut mid word.
+    long_url = "https://s.test/long"
+    oversized = "A full first sentence about the page. " + "Tail " * 60
+    crawl = result_of(page(ROOT), page(long_url, description=oversized), *good_filler(9))
+    runner = StubRunner([unavailable("budget_hit", halt_job=True)])
+    result = await _run(engine, runner, site_id, crawl=crawl, batch_size=1)
+    assert result.sources[long_url] == "extracted"
+    assert long_url in result.fallback_urls
+    assert result.descriptions[long_url] == "A full first sentence about the page."
+
+
 # --- enhancement state ---
 
 

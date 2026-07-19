@@ -10,6 +10,7 @@ never touches the provider or the database.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Sequence
 
@@ -84,6 +85,79 @@ def collapse_whitespace(text: str) -> str:
     return " ".join(text.split())
 
 
+# Sentence terminators the note truncation recognizes. A note is only ever a run
+# of whole sentences, so a description with no terminator under the cap ships no
+# note rather than a fragment cut mid word.
+_SENTENCE_END = re.compile(r"[.?!](?:\s|$)")
+
+
+# Common abbreviations that end in a period without ending a sentence. Stored
+# lowercase so the match ignores case. No list is ever complete, so this pairs
+# with the two shape rules in _ends_sentence (an initial or a dotted form).
+_ABBREVIATIONS = frozenset(
+    "mr mrs ms dr prof sr jr st mt inc ltd corp co llc plc vs etc eg ie "
+    "vol dept approx".split()
+)
+
+
+def _ends_sentence(text: str, pos: int) -> bool:
+    # text[pos] is a terminator finditer already matched, so it is followed by a
+    # space or the end of the text. A question mark or exclamation always ends a
+    # sentence. A period does not: it also sits inside abbreviations and
+    # initials, and there the scan should keep going.
+    if text[pos] != ".":
+        return True
+    after = text[pos + 1 :].lstrip()
+    # A new sentence can open with a capital, a digit, or a quote. Only a
+    # lowercase word after the period means the sentence is still going, so
+    # that is the one case that skips this boundary.
+    if after and after[0].islower():
+        return False
+    # Read the token that ends at this period. Letters, digits, and inner dots
+    # all belong to it, so "Python 3." and "U.S." read as whole tokens.
+    start = pos
+    while start > 0 and (text[start - 1].isalnum() or text[start - 1] == "."):
+        start -= 1
+    word = text[start:pos]
+    stripped = word.replace(".", "")
+    if len(stripped) == 1 and stripped.isalpha():
+        # A single letter is an initial like "A." or a letter of "U.S.".
+        return False
+    if "." in word:
+        # A dotted form like "U.S." or "e.g." keeps the sentence going.
+        return False
+    return word.lower() not in _ABBREVIATIONS
+
+
+def sentence_note(text: str, cap: int) -> str:
+    """The longest run of whole sentences that fits under `cap`, else empty.
+
+    Whitespace is collapsed first, so a description already at or under the cap
+    comes back with internal double spaces reduced to single spaces but is
+    otherwise unchanged, even without a trailing period, so a good short summary
+    is kept rather than dropped for punctuation. A longer one is trimmed back to
+    its last full sentence under the cap, and one whose first sentence alone
+    overflows yields no note. A period that ends an abbreviation or an initial is
+    treated as inside the sentence, so the scan keeps going to the real sentence
+    end and returns the whole sentence rather than a fragment cut at the period.
+    """
+    collapsed = collapse_whitespace(text)
+    if len(collapsed) <= cap:
+        return collapsed
+    end = 0
+    for match in _SENTENCE_END.finditer(collapsed):
+        stop = match.start() + 1  # include the terminator itself
+        if stop > cap:
+            break
+        # Only stop where the terminator really ends a sentence. _ends_sentence
+        # keeps the scan going past abbreviations and initials so the note holds
+        # the whole sentence instead of a fragment cut at the period.
+        if not _ends_sentence(collapsed, match.start()):
+            continue
+        end = stop
+    return collapsed[:end].rstrip()
+
+
 def _truncate_sentence(text: str, limit: int) -> str:
     # Cut at the last sentence end under the limit. If the nearest one sits in
     # the first half, the sentence is too long to keep whole, so fall back to a
@@ -117,15 +191,21 @@ def select_describe_inputs(
     """The eligible pages that need a model description, in stable URL order.
 
     A page needs describe when it survives curation but its extracted
-    description failed the deterministic quality gate. The gate itself is
-    classification's, read straight off the decision so the two never drift.
-    Classification covers every crawled page, so the lookup indexes directly.
+    description failed the deterministic quality gate, or passed it yet runs
+    past the ship limit. The gate itself is classification's, read straight off
+    the decision so the two never drift. Length is decided here, not folded
+    into classification's score, since this function already decides whether
+    a page needs the model. Classification covers every crawled page, so the
+    lookup indexes directly.
     """
     decisions = classify_result.decisions
     inputs: list[DescribeInput] = []
     for page in crawl_result.pages:
         decision = decisions[page.url]
-        if decision.disposition == "drop" or decision.description_ok:
+        if decision.disposition == "drop":
+            continue
+        oversized = len(collapse_whitespace(page.extract.meta_description)) > DESCRIPTION_MAX_CHARS
+        if decision.description_ok and not oversized:
             continue
         inputs.append(_input_for(page, text_chars))
     inputs.sort(key=lambda item: item.url)

@@ -34,7 +34,7 @@ from api.store import (
 )
 from llmstxt_core.assemble import render
 from llmstxt_core.classify import ClassifyResult, classify
-from llmstxt_core.describe import collapse_whitespace
+from llmstxt_core.describe import DESCRIPTION_MAX_CHARS, sentence_note
 from llmstxt_core.discover import CrawlResult, crawl, same_registrable_domain
 from llmstxt_core.fetch import CrawlLimits, Fetcher
 from llmstxt_core.linter import validate_generated_output
@@ -187,13 +187,16 @@ def _extracted_descriptions(
     crawl_result: CrawlResult, classify_result: ClassifyResult
 ) -> tuple[dict[str, str], dict[str, Source]]:
     # The deterministic candidate ships every surviving page's extracted meta
-    # description. This is also the inventory map when the model is unavailable.
+    # description, bounded the same way the model path bounds its output, so
+    # the inventory reads the same regardless of which one ran. This is also
+    # the inventory map when the model is unavailable. The full raw text stays
+    # in pages.meta_description, so nothing is lost.
     decisions = classify_result.decisions
     descriptions: dict[str, str] = {}
     sources: dict[str, Source] = {}
     for page in crawl_result.pages:
         if decisions[page.url].disposition in ("keep", "optional"):
-            descriptions[page.url] = collapse_whitespace(page.extract.meta_description)
+            descriptions[page.url] = sentence_note(page.extract.meta_description, DESCRIPTION_MAX_CHARS)
             sources[page.url] = "extracted"
     return descriptions, sources
 

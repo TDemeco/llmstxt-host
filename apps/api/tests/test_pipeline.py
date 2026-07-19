@@ -10,11 +10,12 @@ from dataclasses import asdict
 import httpx
 import pytest
 
-from llmstxt_core.classify import classify
+from llmstxt_core.classify import PageDecision, classify
 from llmstxt_core.discover import CrawlResult, PermanentLoss
 from llmstxt_core.fetch import CrawlLimits
 from llmstxt_core.linter import LintReport, validate_generated_output
 from llmstxt_core.pipeline import (
+    _entry,
     build_synthesized_manifest,
     exit_code,
     generate_offline,
@@ -387,6 +388,38 @@ def test_parsed_synthesis_always_survives_the_render_gate(site_name, summary, se
     manifest = build_synthesized_manifest(crawl, classified, descriptions, parsed)
     text = render_validated(manifest)  # raises RenderInvalid if the gate rejects
     assert text.startswith("# ")
+
+
+def test_deterministic_entry_note_is_whole_sentence():
+    # The deterministic note ends on a sentence boundary, never a hard cut in
+    # the middle of a run of characters past the cap.
+    meta = "Whole one. " + "X" * 250
+    built = _cpage(_DOCS, meta=meta)
+    decision = PageDecision(
+        bucket="docs", disposition="keep", score=0.9, drop_reason=None, description_ok=True
+    )
+    entry = _entry(built, decision, optional=False)
+    assert entry.note == "Whole one."
+
+
+def test_synthesized_note_ships_a_model_description_verbatim():
+    # A model description is bounded at or under the ship cap upstream, so the
+    # renderer passes it through untouched even without a trailing period. Only
+    # an oversized or externally supplied value is ever trimmed.
+    crawl = _synth_crawl()
+    classified = classify(crawl)
+    decisions = classified.decisions
+    survivors = [p.url for p in crawl.pages if decisions[p.url].disposition in ("keep", "optional")]
+    model_desc = (
+        "A model written description of the docs page that carries real detail "
+        "and stops before the cap with no trailing period at all"
+    )
+    assert len(model_desc) <= 200 and not model_desc.endswith((".", "?", "!"))
+    descriptions = {url: model_desc for url in survivors}
+    synthesis = _cover_all(crawl, classified)
+    manifest = build_synthesized_manifest(crawl, classified, descriptions, synthesis)
+    notes = [entry.note for section in manifest.sections for entry in section.entries]
+    assert notes and all(note == model_desc for note in notes)
 
 
 def test_manifest_round_trip_for_fast_path():

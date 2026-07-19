@@ -7,10 +7,12 @@ from llmstxt_core.classify import classify
 from llmstxt_core.describe import (
     DescribeInput,
     DescribeItem,
+    _ends_sentence,
     build_describe_request,
     describe_response_schema,
     parse_descriptions,
     select_describe_inputs,
+    sentence_note,
 )
 from test_classify import page as _classify_page
 from test_classify import result_of
@@ -228,3 +230,172 @@ def test_request_orders_pages_by_url_for_a_stable_hash():
     forward = build_describe_request([a, b], model="m", max_items=10, reasoning_effort=None)
     reversed_ = build_describe_request([b, a], model="m", max_items=10, reasoning_effort=None)
     assert forward == reversed_
+
+
+# --- sentence_note ---
+
+
+def test_sentence_note_keeps_whole_sentences_under_cap():
+    text = "First sentence here. Second one is longer and pushes over the limit."
+    assert sentence_note(text, 40) == "First sentence here."
+
+
+def test_sentence_note_handles_question_and_bang():
+    assert sentence_note("Ready? Then go now and do more.", 12) == "Ready?"
+    assert sentence_note("Go! Then keep going past the cap.", 8) == "Go!"
+
+
+def test_sentence_note_omits_when_no_sentence_fits():
+    # A single sentence longer than the cap yields no note rather than a bad cut.
+    assert sentence_note("One very long sentence with no early terminator at all here.", 20) == ""
+
+
+def test_sentence_note_returns_short_text_unchanged():
+    assert sentence_note("Short and whole.", 200) == "Short and whole."
+
+
+def test_sentence_note_keeps_short_unterminated_verbatim():
+    # A good short description with no trailing period ships as is, not dropped.
+    assert sentence_note("The React framework for the web", 200) == "The React framework for the web"
+
+
+def test_sentence_note_keeps_a_boundary_length_description_verbatim():
+    # A model description is capped at 200 characters upstream, so one at 199 with
+    # no terminator must ship whole rather than be dropped for lacking a sentence
+    # end. The short branch returns it before the sentence scan runs.
+    desc = "d" * 199
+    assert sentence_note(desc, 200) == desc
+
+
+def test_sentence_note_collapses_whitespace_before_measuring():
+    # Wide internal spacing does not push a short description over the cap: it is
+    # collapsed first, then measured, so the note ships whole.
+    assert sentence_note("Short     and     whole", 20) == "Short and whole"
+
+
+def test_sentence_note_extracts_the_full_sentence_past_an_abbreviation():
+    # The period in "Inc." is followed by a lowercase word, so the scan reads it
+    # as inside the sentence and keeps going to the real end, returning the whole
+    # first sentence rather than the fragment "Acme Inc." cut at the abbreviation.
+    text = (
+        "Acme Inc. builds durable widgets for busy teams. "
+        "It has shipped reliable hardware to thousands of customers across dozens of "
+        "countries every year for more than two decades without missing a delivery deadline."
+    )
+    assert sentence_note(text, 200) == "Acme Inc. builds durable widgets for busy teams."
+
+
+def test_sentence_note_cuts_at_an_uppercase_next_sentence():
+    # A period followed by a capital letter is a genuine boundary, so the note is
+    # trimmed back to that whole first sentence.
+    text = "First sentence here. " + "Y" * 250 + "."
+    assert sentence_note(text, 200) == "First sentence here."
+
+
+def test_sentence_note_reads_past_a_dotted_abbreviation_before_a_capital():
+    # "U.S." carries an inner period, so the period before "Government" is a
+    # dotted form and not a boundary even though a capital follows. The scan
+    # keeps going to the real end rather than stopping at "The U.S.".
+    text = (
+        "The U.S. Government runs many programs across the country. "
+        "Those programs reach into nearly every part of daily life for hundreds of "
+        "millions of residents and cost enormous sums to run each year without pause."
+    )
+    assert sentence_note(text, 200) == "The U.S. Government runs many programs across the country."
+
+
+def test_sentence_note_reads_past_a_title_abbreviation_before_a_capital():
+    # "Dr." is a known title abbreviation, so the period before "Smith" is not a
+    # boundary even with a capital after it. The whole first sentence survives
+    # rather than the fragment "Dr.".
+    text = (
+        "Dr. Smith leads the research team at the lab. "
+        "The team studies difficult problems in physics and chemistry and publishes "
+        "many detailed papers every single year for a wide global audience of curious readers."
+    )
+    assert sentence_note(text, 200) == "Dr. Smith leads the research team at the lab."
+
+
+def test_sentence_note_cuts_at_a_real_boundary_between_words():
+    # A plain word before the period and a capital after it is a real sentence
+    # end, so a long follow on sentence is trimmed away.
+    text = (
+        "First sentence here. "
+        "The second one runs on much longer and keeps going well past the two hundred "
+        "character cap so that only the whole first clause is what survives the trim "
+        "back to the boundary here on this very day."
+    )
+    assert sentence_note(text, 200) == "First sentence here."
+
+
+def test_sentence_note_keeps_a_sentence_before_a_quoted_next_sentence():
+    # The next sentence opens with a quote, not a capital letter. That period is
+    # still a real boundary, so the whole first sentence survives rather than the
+    # note collapsing to empty.
+    overflow = (
+        "and there is a great deal more explanatory text that keeps going well past "
+        "two hundred characters so the whole collapsed input clearly overflows. "
+    )
+    text = 'Our product leads the whole market today. "Best in class," say reviewers ' + overflow
+    assert sentence_note(text, 200) == "Our product leads the whole market today."
+
+
+def test_sentence_note_keeps_a_sentence_ending_in_a_number():
+    # "Python 3." ends in a digit. The token read must include the number so the
+    # period reads as a real sentence end, keeping the whole first sentence.
+    overflow = (
+        "and there is a great deal more explanatory text that keeps going well past "
+        "two hundred characters so the whole collapsed input clearly overflows. "
+    )
+    text = "This tool supports Python 3. It runs on every major platform " + overflow
+    assert sentence_note(text, 200) == "This tool supports Python 3."
+
+
+def test_sentence_note_keeps_a_sentence_ending_in_the_word_no():
+    # "no" is a real word, not an abbreviation, so a period after it ends the
+    # sentence. The whole first sentence survives.
+    overflow = (
+        "and there is a great deal more explanatory text that keeps going well past "
+        "two hundred characters so the whole collapsed input clearly overflows. "
+    )
+    text = "When asked if it is hard the answer is simply no. We then explain " + overflow
+    assert sentence_note(text, 200) == "When asked if it is hard the answer is simply no."
+
+
+def test_ends_sentence_distinguishes_boundaries_from_abbreviations():
+    # A question mark or a plain word before a period ends a sentence. An
+    # abbreviation, an initial, or a dotted form does not.
+    assert _ends_sentence("Go now? Then start.", 6) is True
+    assert _ends_sentence("End of the line. Next", 15) is True
+    assert _ends_sentence("Meet Dr. Smith", 7) is False
+    assert _ends_sentence("From J. Doe", 6) is False
+    assert _ends_sentence("The U.S. Census", 7) is False
+
+
+# --- oversized description routing ---
+
+LONG = "https://s.test/long"
+
+
+def _routing_crawl(meta):
+    return result_of(page(ROOT), page(LONG, description=meta), *good_filler(9))
+
+
+def test_oversized_description_routes_to_model():
+    # A survivor whose meta description runs past the ship limit needs the model,
+    # even though it clears the deterministic quality gate.
+    crawl = _routing_crawl("A" * 250)
+    classified = classify(crawl)
+    assert classified.decisions[LONG].disposition in ("keep", "optional")
+    # The gate must accept this description, so routing here is about length, not quality.
+    assert classified.decisions[LONG].description_ok is True
+    inputs = select_describe_inputs(crawl, classified, text_chars=1500)
+    assert any(item.url == LONG for item in inputs)
+
+
+def test_good_short_description_skips_model():
+    crawl = _routing_crawl("A clean short summary sentence that is well under the cap.")
+    classified = classify(crawl)
+    assert classified.decisions[LONG].disposition in ("keep", "optional")
+    inputs = select_describe_inputs(crawl, classified, text_chars=1500)
+    assert not any(item.url == LONG for item in inputs)

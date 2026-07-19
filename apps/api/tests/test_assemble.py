@@ -187,14 +187,24 @@ def test_summary_first_sentence_gets_a_clean_cut_at_the_cap():
     assert manifest.summary.endswith("word")
 
 
-def test_pathological_meta_is_capped_in_summary_and_note():
+def test_pathological_meta_without_a_sentence_drops_the_note():
+    # A meta that never completes a sentence under the cap ships no note at all,
+    # rather than a multi kilobyte line or a hard cut mid word. The summary is
+    # still capped from the same meta.
     huge = "meta word " * 400
     manifest = build_manifest(*_classified([("https://s.test/", "T", huge, "")]))
     assert len(manifest.summary) <= 200
     root_entry = manifest.sections[-1].entries[0]
-    assert root_entry.note is not None
-    assert len(root_entry.note) <= 200
-    assert root_entry.note.endswith("word")
+    assert root_entry.note is None
+
+
+def test_oversized_meta_with_a_sentence_cuts_the_note_whole():
+    # An oversized meta whose first sentence fits keeps that sentence and drops
+    # the overflow, so the note ends cleanly rather than mid word.
+    huge = "A short lead sentence. " + "Meta word " * 400
+    manifest = build_manifest(*_classified([("https://s.test/", "T", huge, "")]))
+    root_entry = manifest.sections[-1].entries[0]
+    assert root_entry.note == "A short lead sentence."
 
 
 def test_summary_falls_back_to_constant_for_pathological_home():

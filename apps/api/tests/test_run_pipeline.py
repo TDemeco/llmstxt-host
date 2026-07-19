@@ -240,6 +240,19 @@ async def test_pre_superseded_skips_the_crawl(engine, monkeypatch):
     assert [v.number for v in await versions(engine, site_id)] == [1]
 
 
+def test_extracted_inventory_description_is_bounded_to_a_whole_sentence():
+    # The deterministic inventory stores the shippable description, bounded the
+    # same way the model path bounds it, so the stored value is the same
+    # regardless of which path ran. An oversized meta with a clear lead
+    # sentence keeps that sentence rather than the full multi kilobyte text.
+    oversized = "A clear lead sentence about the home page. " + "Tail " * 80
+    crawl = result_of(classify_page(SROOT, meta=oversized))
+    classified = classify(crawl)
+    descriptions, sources = tasks._extracted_descriptions(crawl, classified)
+    assert descriptions[SROOT] == "A clear lead sentence about the home page."
+    assert sources[SROOT] == "extracted"
+
+
 # --- context aware generation: the zero spend fast path ---------------------
 
 def configured_settings(**overrides):
