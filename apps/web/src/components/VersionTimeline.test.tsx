@@ -107,6 +107,40 @@ describe("VersionTimeline", () => {
     );
   });
 
+  it("highlights the viewed version and links the current row back to the site page", async () => {
+    getMock.mockResolvedValue({
+      data: {
+        versions: [
+          item({ number: 4, is_current: true }),
+          item({ number: 3, is_current: false }),
+          item({ number: 2, is_current: false }),
+        ],
+      },
+    });
+    render(<VersionTimeline host="example.com" activeNumber={3} />);
+
+    const rows = await screen.findAllByRole("listitem");
+
+    // The viewed version is static, tagged, and not a link.
+    expect(within(rows[1]).getByText("v3")).toBeInTheDocument();
+    expect(within(rows[1]).getByText(timelineCopy.viewing)).toBeInTheDocument();
+    expect(within(rows[1]).queryByRole("link")).toBeNull();
+
+    // The current row links back to the site page so a reader can jump to current
+    // without going back first, keeping its current tag.
+    expect(within(rows[0]).getByRole("link", { name: "Version 4" })).toHaveAttribute(
+      "href",
+      "/site/example.com",
+    );
+    expect(within(rows[0]).getByText(timelineCopy.current)).toBeInTheDocument();
+
+    // The third row, neither viewed nor current, still links to its own version.
+    expect(within(rows[2]).getByRole("link", { name: "Version 2" })).toHaveAttribute(
+      "href",
+      "/site/example.com/versions/2",
+    );
+  });
+
   it("shows a degraded marker when a version carries a degraded reason", async () => {
     getMock.mockResolvedValue({
       data: { versions: [item({ number: 1, is_current: true, degraded_reason: "partial_crawl" })] },

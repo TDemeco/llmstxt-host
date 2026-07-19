@@ -47,14 +47,14 @@ describe("DiffPanel", () => {
 
     await user.click(toggle);
 
-    expect(screen.getByText("+new line").className).toMatch(/text-green/);
-    expect(screen.getByText("-old line").className).toMatch(/text-red/);
+    expect(screen.getByText("+new line").className).toMatch(/text-accent/);
+    expect(screen.getByText("-old line").className).toMatch(/text-error/);
 
     // The header lines of the unified diff carry a + or - too, so they must not
     // read as an added or removed line.
-    expect(screen.getByText("+++ b/llms.txt").className).not.toMatch(/text-(green|red)/);
-    expect(screen.getByText("--- a/llms.txt").className).not.toMatch(/text-(green|red)/);
-    expect(screen.getByText("@@ -1,3 +1,3 @@").className).not.toMatch(/text-(green|red)/);
+    expect(screen.getByText("+++ b/llms.txt").className).not.toMatch(/text-(accent|error)/);
+    expect(screen.getByText("--- a/llms.txt").className).not.toMatch(/text-(accent|error)/);
+    expect(screen.getByText("@@ -1,3 +1,3 @@").className).not.toMatch(/text-(accent|error)/);
 
     expect(getMock).toHaveBeenCalledWith("/api/sites/{host}/versions/{number}/diff", {
       params: { path: { host: "example.com", number: 2 } },
@@ -83,14 +83,14 @@ describe("DiffPanel", () => {
     // A removed markdown rule (content ---) reaches the diff as ----, and an
     // added line whose content starts with ++ reaches it as +++new. Both keep
     // their removed or added color rather than reading as a file header.
-    expect(screen.getByText("----").className).toMatch(/text-red/);
-    expect(screen.getByText("+++new").className).toMatch(/text-green/);
+    expect(screen.getByText("----").className).toMatch(/text-error/);
+    expect(screen.getByText("+++new").className).toMatch(/text-accent/);
 
     // The real difflib headers put a space after the three markers, so they stay
     // neutral.
-    expect(screen.getByText("--- version 1").className).not.toMatch(/text-(green|red)/);
-    expect(screen.getByText("+++ version 2").className).not.toMatch(/text-(green|red)/);
-    expect(screen.getByText("@@ -1,4 +1,4 @@").className).not.toMatch(/text-(green|red)/);
+    expect(screen.getByText("--- version 1").className).not.toMatch(/text-(accent|error)/);
+    expect(screen.getByText("+++ version 2").className).not.toMatch(/text-(accent|error)/);
+    expect(screen.getByText("@@ -1,4 +1,4 @@").className).not.toMatch(/text-(accent|error)/);
   });
 
   it("names the first version instead of a diff when there is no predecessor", async () => {

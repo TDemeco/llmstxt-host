@@ -17,8 +17,16 @@ type State =
   | { status: "loaded"; versions: VersionTimelineItem[] };
 
 // Every version this site has published, newest first. The current version reads
-// as plain text, and each older one links into its own read only view.
-export function VersionTimeline({ host }: { host: string }) {
+// as plain text, and each older one links into its own read only view. On a
+// version page activeNumber names the version being viewed, which pins that row
+// and turns the current row into a link back to the site page.
+export function VersionTimeline({
+  host,
+  activeNumber,
+}: {
+  host: string;
+  activeNumber?: number;
+}) {
   const [state, setState] = useState<State>({ status: "loading" });
   const [reload, setReload] = useState(0);
 
@@ -72,7 +80,7 @@ export function VersionTimeline({ host }: { host: string }) {
       <Command>{timelineCopy.gitLog}</Command>
       <ol className="overflow-hidden rounded-md border border-border">
         {state.versions.map((item) => (
-          <TimelineRow key={item.number} host={host} item={item} />
+          <TimelineRow key={item.number} host={host} item={item} activeNumber={activeNumber} />
         ))}
       </ol>
     </section>
@@ -105,22 +113,62 @@ function RowMeta({ item }: { item: VersionTimelineItem }) {
   );
 }
 
-function TimelineRow({ host, item }: { host: string; item: VersionTimelineItem }) {
+function TimelineRow({
+  host,
+  item,
+  activeNumber,
+}: {
+  host: string;
+  item: VersionTimelineItem;
+  activeNumber?: number;
+}) {
   const change = timelineCopy.changeLine(item.change);
   const label = `v${item.number}`;
   const delta =
     change && item.change ? (
       <span className={`text-[12px] ${deltaClass(item.change)}`}>{change}</span>
     ) : null;
+  const isActive = activeNumber !== undefined && item.number === activeNumber;
 
-  // The current version is where the visitor already is, so its row is static.
-  if (item.is_current) {
+  // The version being viewed sits here, so its row is static and pinned with a
+  // green left bar. The bottom hairline drops on the last row, but the bar stays.
+  if (isActive) {
     return (
-      <li className="flex flex-wrap items-center gap-4 border-b border-border bg-raised px-6 py-[18px] last:border-0">
+      <li className="flex flex-wrap items-center gap-4 border-b border-l-2 border-border border-l-accent bg-raised px-6 py-[18px] last:border-b-0">
         <span className="text-[13px] font-bold text-accent">{label}</span>
         <RowMeta item={item} />
         {delta}
-        <span className="text-[11px] font-bold text-accent">{timelineCopy.current}</span>
+        <span className="text-[11px] font-bold text-accent">{timelineCopy.viewing}</span>
+      </li>
+    );
+  }
+
+  // The current version. On the site page the visitor is already there, so the row
+  // is static. On a version page (activeNumber set) it links back to the site page
+  // so they can hop to current without stepping back first.
+  if (item.is_current) {
+    if (activeNumber === undefined) {
+      return (
+        <li className="flex flex-wrap items-center gap-4 border-b border-border bg-raised px-6 py-[18px] last:border-0">
+          <span className="text-[13px] font-bold text-accent">{label}</span>
+          <RowMeta item={item} />
+          {delta}
+          <span className="text-[11px] font-bold text-accent">{timelineCopy.current}</span>
+        </li>
+      );
+    }
+    return (
+      <li className="border-b border-border last:border-0">
+        <Link
+          href={`/site/${encodeURIComponent(host)}`}
+          aria-label={timelineCopy.rowLabel(item.number)}
+          className="flex w-full flex-wrap items-center gap-4 bg-raised px-6 py-[18px] text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+        >
+          <span className="text-[13px] font-bold text-accent">{label}</span>
+          <RowMeta item={item} />
+          {delta}
+          <span className="text-[11px] font-bold text-accent">{timelineCopy.current}</span>
+        </Link>
       </li>
     );
   }

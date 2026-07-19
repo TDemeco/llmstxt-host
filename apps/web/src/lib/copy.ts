@@ -430,6 +430,7 @@ export const timelineCopy = {
   error: "Could not load the version history.",
   retry: "Try again",
   current: "● current",
+  viewing: "● viewing",
   view: "view →",
   degraded: "△ generated with limitations",
   // The fuller label a screen reader reads for a row, since the visible number is
@@ -459,9 +460,10 @@ export const timelineCopy = {
 // distinct: a first version has no predecessor, while a byte identical republish
 // has one but changed no bytes.
 export const diffCopy = {
-  heading: "Changes from the previous version",
-  show: "Show changes",
-  hide: "Hide changes",
+  // The git style caption above the diff, naming the two versions it compares.
+  caption: (previous: number, current: number) => `$ diff v${previous} v${current}`,
+  show: "show changes",
+  hide: "hide changes",
   firstVersion: "This is the first version, so there is nothing to compare it against.",
   noChanges: "No textual changes in this version.",
   error: "Could not load the changes.",
@@ -472,14 +474,19 @@ export const diffCopy = {
 // and when it was made, and the fallback line answers a number that has no
 // version behind it.
 export const historicalCopy = {
-  backToCurrent: "Back to the current version",
+  backToCurrent: "back to current →",
+  // The static meta line under the historical file header. The bytes are pinned to
+  // this version and cached, so they read the same forever once published.
+  meta: "unofficial, machine generated · pinned bytes, cached forever",
+  // The command caption above a pinned version's file block.
+  fileCaption: (number: number) => `$ cat llms.txt@v${number}`,
   // States only the historical fact. It does not name the current version number:
   // the site snapshot and the version detail are separate fetches, so a publish
   // landing between them would make any such number stale. The link back to the
   // site page resolves to whatever is current at click time, so that carries the
   // pointer instead of a number that can go wrong.
   banner(number: number, createdAt: string): string {
-    return `Historical version ${number}, generated ${formatUtc(createdAt)} UTC.`;
+    return `historical version ${number} · generated ${formatUtc(createdAt)} UTC`;
   },
   versionNotFound(label: string): string {
     return `Version ${label} was not found for this site.`;

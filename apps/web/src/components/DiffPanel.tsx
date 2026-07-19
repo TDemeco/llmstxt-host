@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { api } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
 import { diffCopy } from "@/lib/copy";
+import { btnSecondary, CodeBlock, Command } from "@/lib/ui";
 
 type VersionDiff = components["schemas"]["VersionDiff"];
 
@@ -22,11 +23,11 @@ type State =
 // color alone.
 function lineClass(line: string): string {
   if (line.startsWith("--- ") || line.startsWith("+++ ") || line.startsWith("@@")) {
-    return "text-neutral-500 dark:text-neutral-400";
+    return "text-faint";
   }
-  if (line.startsWith("+")) return "text-green-700 dark:text-green-400";
-  if (line.startsWith("-")) return "text-red-700 dark:text-red-400";
-  return "";
+  if (line.startsWith("+")) return "text-accent";
+  if (line.startsWith("-")) return "text-error";
+  return "text-file";
 }
 
 // The text diff between this version and the one before it, collapsed by default.
@@ -69,12 +70,12 @@ export function DiffPanel({ host, number }: { host: string; number: number }) {
 
   if (state.status === "error") {
     return (
-      <div className="flex w-full max-w-xl flex-col gap-3">
-        <p className="text-sm text-neutral-600 dark:text-neutral-400">{diffCopy.error}</p>
+      <div className="flex w-full flex-col gap-3">
+        <p className="text-[13px] text-mute">{diffCopy.error}</p>
         <button
           type="button"
           onClick={() => setReload((n) => n + 1)}
-          className="self-start rounded-lg border border-neutral-300 px-4 py-2 text-sm font-medium text-neutral-800 transition-colors hover:bg-neutral-100 focus:outline-none focus:ring-2 focus:ring-neutral-400 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
+          className={`${btnSecondary} self-start`}
         >
           {diffCopy.retry}
         </button>
@@ -85,30 +86,32 @@ export function DiffPanel({ host, number }: { host: string; number: number }) {
   const { diff } = state;
 
   return (
-    <section className="flex w-full max-w-xl flex-col gap-3">
-      <h2 className="text-xl font-semibold">{diffCopy.heading}</h2>
+    <section className="flex w-full flex-col gap-4">
+      {diff.previous_number !== null ? (
+        <Command>{diffCopy.caption(diff.previous_number, diff.number)}</Command>
+      ) : null}
       {diff.previous_number === null ? (
-        <p className="text-sm text-neutral-600 dark:text-neutral-400">{diffCopy.firstVersion}</p>
+        <p className="text-[13px] text-mute">{diffCopy.firstVersion}</p>
       ) : diff.diff === "" ? (
-        <p className="text-sm text-neutral-600 dark:text-neutral-400">{diffCopy.noChanges}</p>
+        <p className="text-[13px] text-mute">{diffCopy.noChanges}</p>
       ) : (
         <div className="flex flex-col gap-3">
           <button
             type="button"
             onClick={() => setExpanded((open) => !open)}
             aria-expanded={expanded}
-            className="self-start rounded-lg border border-neutral-300 px-4 py-2 text-sm font-medium text-neutral-800 transition-colors hover:bg-neutral-100 focus:outline-none focus:ring-2 focus:ring-neutral-400 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
+            className={`${btnSecondary} self-start`}
           >
             {expanded ? diffCopy.hide : diffCopy.show}
           </button>
           {expanded ? (
-            <pre className="max-h-[28rem] overflow-auto rounded-lg border border-neutral-200 bg-neutral-50 p-4 font-mono text-sm leading-relaxed dark:border-neutral-800 dark:bg-neutral-900">
+            <CodeBlock className="max-h-[28rem]">
               {diff.diff.split("\n").map((line, index) => (
                 <span key={`${index}:${line}`} className={`block ${lineClass(line)}`}>
                   {line === "" ? " " : line}
                 </span>
               ))}
-            </pre>
+            </CodeBlock>
           ) : null}
         </div>
       )}
@@ -119,9 +122,9 @@ export function DiffPanel({ host, number }: { host: string; number: number }) {
 // A short placeholder while the diff loads.
 function DiffSkeleton() {
   return (
-    <div className="flex w-full max-w-xl flex-col gap-3" aria-hidden="true">
-      <div className="h-6 w-40 animate-pulse rounded bg-neutral-200 dark:bg-neutral-800" />
-      <div className="h-9 w-32 animate-pulse rounded-lg bg-neutral-200 dark:bg-neutral-800" />
+    <div className="flex w-full flex-col gap-3" aria-hidden="true">
+      <div className="h-6 w-40 animate-pulse rounded bg-raised" />
+      <div className="h-9 w-32 animate-pulse rounded-md bg-raised" />
     </div>
   );
 }
