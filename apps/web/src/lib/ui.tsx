@@ -6,10 +6,10 @@ import type { ComponentPropsWithoutRef, ReactNode } from "react";
 // color variant.
 
 export const btnPrimary =
-  "rounded bg-accent px-6 py-3.5 text-[15px] font-bold text-on-accent hover:bg-accent-hover";
+  "rounded bg-accent px-6 py-3.5 text-[15px] font-bold text-on-accent hover:bg-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent";
 
 export const btnSecondary =
-  "rounded border border-border-input px-5 py-3 text-[13px] text-fg hover:border-accent hover:text-accent";
+  "rounded border border-border-input px-5 py-3 text-[13px] text-fg hover:border-accent hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent";
 
 function join(...classes: Array<string | undefined>): string {
   return classes.filter(Boolean).join(" ");

@@ -47,6 +47,7 @@ export const submitFormCopy = {
   tagline:
     "We crawl your site, distill a spec conformant llms.txt, serve it at a stable URL you can proxy, and recrawl on a schedule so it never goes stale.",
   inputLabel: "Website address",
+  commandPrefix: "generate ",
   placeholder: "acmelabs.dev",
   button: "run →",
   submitting: "working…",
@@ -101,7 +102,7 @@ export function crawlCountText(fetched: number, discovered: number, cap: number 
   return cap !== null && discovered > cap ? `${line}, capped at ${cap}` : line;
 }
 
-// Supporting lines for the live progress log. The per-phase line text is
+// Supporting lines for the live progress log. The line text for each phase is
 // progressStepCopy above. These two are the note under a running log and the
 // caption beside the finished run link.
 export const progressLog = {
@@ -110,7 +111,7 @@ export const progressLog = {
 };
 
 // The link shown once a run finishes. It points at the published file.
-export const succeeded = "cat llms.txt →";
+export const successCtaLabel = "cat llms.txt →";
 
 type JobFailureReason =
   | "unreachable"

@@ -21,7 +21,7 @@ import {
   progressLog,
   siteCopy,
   submitErrorText,
-  succeeded,
+  successCtaLabel,
 } from "@/lib/copy";
 import { bracketHost } from "@/lib/submit";
 import { btnPrimary } from "@/lib/ui";
@@ -343,9 +343,9 @@ function LiveView({ host, initialSite, onRetried }: LiveViewProps) {
       <div className="flex w-full flex-wrap items-center gap-5">
         <Link
           href={`/site/${encodeURIComponent(host)}`}
-          className={`${btnPrimary} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent`}
+          className={btnPrimary}
         >
-          {succeeded}
+          {successCtaLabel}
         </Link>
         <span className="text-[13px] text-faint">{progressLog.publishedCaption}</span>
       </div>
@@ -392,7 +392,7 @@ function LiveView({ host, initialSite, onRetried }: LiveViewProps) {
             type="button"
             onClick={retry}
             disabled={retrying}
-            className={`${btnPrimary} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-60`}
+            className={`${btnPrimary} disabled:cursor-not-allowed disabled:opacity-60`}
           >
             {retryLabel}
           </button>

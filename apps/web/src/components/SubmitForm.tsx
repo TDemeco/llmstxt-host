@@ -52,8 +52,8 @@ export function SubmitForm({ initialUrl = "" }: { initialUrl?: string }) {
         <span aria-hidden="true" className="select-none pl-3.5 pr-2 text-[16px] text-accent">
           $
         </span>
-        <span aria-hidden="true" className="select-none text-[16px] text-dim">
-          generate&nbsp;
+        <span aria-hidden="true" className="select-none whitespace-pre text-[16px] text-dim">
+          {submitFormCopy.commandPrefix}
         </span>
         <input
           id={`${errorId}-input`}
