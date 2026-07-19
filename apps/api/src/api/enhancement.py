@@ -25,12 +25,13 @@ from api.description_cache import (
 from api.llm_runner import ModelOperation, ModelResult, ModelSuccess
 from llmstxt_core.classify import ClassifyResult
 from llmstxt_core.describe import (
+    DESCRIPTION_MAX_CHARS,
     DescribeInput,
     ParsedDescriptions,
     build_describe_request,
-    collapse_whitespace,
     parse_descriptions,
     select_describe_inputs,
+    sentence_note,
 )
 from llmstxt_core.discover import CrawlResult
 from llmstxt_core.models import RenderManifest
@@ -160,13 +161,15 @@ async def describe_pages(
     generated_count = 0
 
     # A page that never needed the model reports its own extracted description.
+    # An oversized meta always routes to the model, so a survivor that was not
+    # routed is already under the cap and sentence_note returns it whole.
     for page in survivors:
         if page.url not in input_urls:
-            descriptions[page.url] = collapse_whitespace(page.extract.meta_description)
+            descriptions[page.url] = sentence_note(page.extract.meta_description, DESCRIPTION_MAX_CHARS)
             sources[page.url] = "extracted"
 
     def fall_back(item: DescribeInput) -> None:
-        descriptions[item.url] = item.meta_description
+        descriptions[item.url] = sentence_note(item.meta_description, DESCRIPTION_MAX_CHARS)
         sources[item.url] = "extracted"
         fallback_urls.add(item.url)
 

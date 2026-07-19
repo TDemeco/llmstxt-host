@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 from llmstxt_core.assemble import render
 from llmstxt_core.classify import SECTION_BUCKETS, ClassifyResult, PageDecision, classify
+from llmstxt_core.describe import sentence_note
 from llmstxt_core.discover import CrawledPage, CrawlResult, PermanentLoss, RobotsDenyReason, crawl
 from llmstxt_core.fetch import CrawlLimits, Fetcher
 from llmstxt_core.linter import LintReport, validate_generated_output
@@ -219,9 +220,10 @@ def _ordered(pairs: list[tuple[CrawledPage, PageDecision]]) -> list[tuple[Crawle
 
 def _entry(page: CrawledPage, decision: PageDecision, *, optional: bool) -> ManifestEntry:
     # Notes get the same cap as the summary: both carry one line of meta
-    # description prose, and a huge one would drown the link list.
-    note = _clean_cut(_collapse(page.extract.meta_description), _SUMMARY_CAP) if decision.description_ok else None
-    return ManifestEntry(url=page.url, name=page.extract.title, note=note, optional=optional)
+    # description prose, and a huge one would drown the link list. A note is
+    # only ever a whole sentence, so an oversized meta ends cleanly or drops.
+    note = sentence_note(page.extract.meta_description, _SUMMARY_CAP) if decision.description_ok else None
+    return ManifestEntry(url=page.url, name=page.extract.title, note=note or None, optional=optional)
 
 
 def build_manifest(crawl_result: CrawlResult, classify_result: ClassifyResult) -> RenderManifest:
@@ -305,7 +307,7 @@ def build_synthesized_manifest(
                 ManifestEntry(
                     url=url,
                     name=survivors[url].extract.title,
-                    note=_clean_cut(descriptions[url], _SUMMARY_CAP) or None,
+                    note=sentence_note(descriptions[url], _SUMMARY_CAP) or None,
                     optional=section.optional,
                 )
                 for url in section.urls
