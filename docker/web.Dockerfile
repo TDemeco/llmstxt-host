@@ -15,6 +15,11 @@ ENV NODE_ENV=production
 # container id by default. Force it to 0.0.0.0 so the healthcheck can
 # reach the server on localhost.
 ENV HOSTNAME=0.0.0.0
+# The server side data fetch reads this at runtime to reach the API over the
+# internal network. compose overrides it per environment. The build stage arg
+# above only feeds the browser rewrite baked into the bundle.
+ARG API_ORIGIN=http://api:8000
+ENV API_ORIGIN=$API_ORIGIN
 COPY --from=build /app/.next/standalone ./
 COPY --from=build /app/.next/static ./.next/static
 EXPOSE 3000

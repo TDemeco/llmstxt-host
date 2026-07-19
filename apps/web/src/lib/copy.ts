@@ -47,6 +47,28 @@ export const submitFormCopy = {
   submitting: "Working",
 };
 
+// The step labels for the live progress view. Same home as the rest of the
+// product copy so a component never spells these out inline.
+export const progressStepCopy = {
+  submitted: "Submitted",
+  crawling: "Crawling",
+  describing: "Describing",
+  assembling: "Assembling",
+  done: "Done",
+} as const;
+
+// Shown while a run is live but the backend has not reported a phase yet.
+export const progressWorkingText = "Working";
+
+// The crawl step's live line. Before a page cap is known we just report the
+// count, otherwise we say how far the crawl will reach.
+export function crawlCountText(found: number, cap: number | null): string {
+  const pages = found === 1 ? "page" : "pages";
+  return cap === null
+    ? `found ${found} ${pages}`
+    : `found ${found} ${pages}, fetching up to ${cap}`;
+}
+
 type JobFailureReason =
   | "unreachable"
   | "robots_disallowed"
@@ -98,6 +120,35 @@ export function degradedText(reason: string): string {
     degradedCopy[reason as DegradedReason] ??
     "This file was generated with some limitations, so parts of it may be less complete."
   );
+}
+
+// The site page shows one plain state at a time before a file exists: a run in
+// progress, a run that failed, a finished file, or a site we do not track yet.
+// The words live here with the rest of the product copy.
+export const siteCopy = {
+  notFoundHeading: "We are not tracking that site yet",
+  notFoundBody: "Head back and enter its address to start generating an llms.txt for it.",
+  notFoundHomeLink: "Back to the start",
+  readyHeading: "This site's llms.txt is ready",
+  readyBody: "The generated file lives at its stable address.",
+  readyLinkLabel: "Open the raw llms.txt",
+  retryLabel: "Try again",
+  reconnectingHint: "Connection hiccup, retrying.",
+  retryHint: "You can start another run now instead of waiting for the next automatic attempt.",
+  // A robots block is the site's own choice, so retrying only helps once that
+  // choice changes. The wording says so rather than promising a fresh attempt.
+  retryHintPolicy: "If the site later allows crawlers, you can start another run here.",
+};
+
+// The banner shown when someone resubmits a site we already track. Formatted in
+// UTC so the sentence reads the same wherever the server renders it.
+export function trackedNoticeText(nextCheckAt: string): string {
+  const formatted = new Intl.DateTimeFormat("en-US", {
+    dateStyle: "medium",
+    timeStyle: "short",
+    timeZone: "UTC",
+  }).format(new Date(nextCheckAt));
+  return `We already track this site. The next check is scheduled for ${formatted} UTC.`;
 }
 
 export type EnhancementState = "none" | "partial" | "full";

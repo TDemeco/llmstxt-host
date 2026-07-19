@@ -107,6 +107,10 @@ services:
       dockerfile: docker/web.Dockerfile
       args:
         API_ORIGIN: http://api:8000
+    environment:
+      # The Next server side fetch reads this at runtime to reach the API over
+      # the compose network. The build arg above only feeds the browser rewrite.
+      API_ORIGIN: http://api:8000
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:
