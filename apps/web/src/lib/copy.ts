@@ -164,6 +164,24 @@ export const filePanelCopy = {
   downloadButton: "Download",
   rawLinkLabel: "Open the raw file",
   formatChecked: "Checked against the llms.txt format before publishing.",
+  provenance:
+    "This file was generated automatically from a public crawl and is not published or endorsed by the site owner.",
+  removalLinkLabel: "Request removal",
+};
+
+// The static removal page. No form and no button: with no accounts there is
+// nothing to authenticate a self serve delete against, so it describes a human
+// reviewed request rather than dressing up a flow that does not exist.
+export const removalCopy = {
+  heading: "Request removal of a site",
+  whatThisIs:
+    "This service generates an llms.txt from a public crawl of a site, hosts it at a stable address, and rechecks it on a schedule. A generated file is not official and carries no endorsement from the site owner.",
+  howTo:
+    "To have a site and its history removed, email removal@llmstxt.host from an address at that domain, or ask us to verify a DNS TXT record you place. Once we confirm you control the domain, the site and every version we hold are deleted.",
+  reviewed:
+    "A person reviews each request, usually within a few days. There is no account system, so there is no way to prove ownership in the browser, which is why this is handled by hand.",
+  future:
+    "DNS TXT verification is the path that would let an owner claim a site and automate this.",
 };
 
 export function generatedAtText(createdAt: string): string {

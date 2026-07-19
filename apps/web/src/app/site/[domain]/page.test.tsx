@@ -71,7 +71,7 @@ describe("SitePage", () => {
     expect(screen.getByText(degradedCopy.partial_crawl)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: filePanelCopy.rawLinkLabel })).toHaveAttribute(
       "href",
-      "/api/sites/example.com/llms.txt",
+      "/example.com/llms.txt",
     );
     // The raw text is served as text/plain, so it must be read as text or
     // openapi-fetch would try to JSON.parse the Markdown.

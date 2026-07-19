@@ -188,6 +188,74 @@ stop once it reaches a terminal `succeeded`, `degraded`, or `failed`. The `phase
 or between runs). `version_ready` is the one boolean that decides whether a
 rendered file exists to show, independent of the current run's state.
 
+Every recheck that changes the file stores a new immutable version, and four
+read endpoints project that history:
+
+    curl https://llmstxt.host/api/sites/example.com/versions
+
+- `GET /api/sites/{host}/versions` lists the versions newest first, each with its
+  number, creation time, trigger, and a coarse `change` count (pages added,
+  pages removed, and a signed `rendered_bytes_delta`) taken from the check that
+  published it. The current version is marked with `is_current`. Version one has
+  no `rendered_bytes_delta`, so that field is `null` there.
+- `GET /api/sites/{host}/versions/{number}` returns one version's curated
+  structure: the file's own name, summary, and sections, each with its
+  entries (`url`, `name`, `note`, `optional`), exactly as stored.
+- `GET /api/sites/{host}/versions/{number}/llms.txt` serves the exact bytes of a
+  pinned version.
+- `GET /api/sites/{host}/versions/{number}/diff` returns a plain unified text
+  diff of a version against the one before it. Version one, and any version that
+  republished byte identical text, returns an empty diff, with a `previous_number`
+  that is `null` for the first version and set otherwise so the two cases stay
+  distinct.
+
+The two file reads above (the current `/api/sites/{host}/llms.txt` and the file
+pinned to one version) carry an `ETag` equal to the version number and honor a
+conditional `If-None-Match` request with a `304`. A pinned version and a diff can
+never change, so they are cached for a year; the current file is cached for an
+hour, since the next recheck can move it. The timeline and the version detail set
+`Cache-Control: no-store`, because the list grows and `is_current` moves without
+any row changing.
+
+The current file is also served at a stable domain shaped address, so an owner
+can proxy it straight from their own site:
+
+    curl https://llmstxt.host/example.com/llms.txt
+
+It answers with the same bytes, `ETag`, one hour cache, and conditional `304` as
+the `/api` current route, and a plain text `404` until the first version exists.
+Every file response, on all three file routes and on both a `200` and a `304`,
+carries an `Llms-Txt-Provenance` header marking the file as unofficial and
+naming where to request removal:
+
+    Llms-Txt-Provenance: unofficial; generator="llmstxt.host"; removal="https://llmstxt.host/removal"
+
+### Removal
+
+There is no self serve delete. With no accounts there is nothing to authenticate
+a browser request against, so removal is a request a person reviews. An owner
+emails `removal@llmstxt.host` from an address at the domain, or places a DNS TXT
+record on request, and the page at `/removal` states this.
+
+The order of the operator steps matters, because `description_cache` is keyed by
+url and has no `site_id`, so deleting the `sites` row first would cascade the
+`pages` and `versions` away and destroy the only record of which urls to purge:
+
+1. Confirm the requester controls the domain out of band: a reply from an address
+   at that domain, or a DNS TXT record placed on request.
+2. Cancel or drain any queued or running `run_pipeline` job for the site. Those
+   are queue rows, not children of `sites`, so the later cascade does not touch
+   them.
+3. Delete the site's `description_cache` rows by matching the url to the host,
+   `DELETE FROM description_cache WHERE url LIKE 'https://{host}/%' OR url LIKE
+   'http://{host}/%'`, plus the apex or www sibling if the site had one. A url
+   shared with another tracked site loses its cache row here, which only forces
+   that other site to re-describe that page on its next run and never loses data.
+4. Delete the `sites` row, which cascades `pages`, `versions`, `checks`, and
+   `llm_calls`.
+5. Verify every route a visitor can reach now returns `404`: `GET /api/sites/{host}`
+   and `GET /{host}/llms.txt`.
+
 ### Rate limiting
 
 Write requests are limited for each client address: submitting a site (and, once

@@ -14,8 +14,10 @@ import { readEnhancement } from "@/lib/enhancement";
 
 type SiteInfo = components["schemas"]["SiteInfo"];
 
+// The stable domain shaped address an owner can proxy, served straight off the
+// site root rather than under /api.
 function rawFileHref(host: string): string {
-  return `/api/sites/${encodeURIComponent(host)}/llms.txt`;
+  return `/${encodeURIComponent(host)}/llms.txt`;
 }
 
 // The download uses a data URL so the browser saves the exact text on screen
@@ -127,6 +129,12 @@ export function FilePanel({ site, fileText }: { site: SiteInfo; fileText: string
 
       <div className="flex flex-col gap-1 text-xs text-neutral-500 dark:text-neutral-400">
         <p>{filePanelCopy.formatChecked}</p>
+        <p>
+          {filePanelCopy.provenance}{" "}
+          <a href="/removal" className="underline underline-offset-4 hover:no-underline">
+            {filePanelCopy.removalLinkLabel}
+          </a>
+        </p>
         <p>{nextCheckText(site.next_check_at)}</p>
       </div>
     </div>

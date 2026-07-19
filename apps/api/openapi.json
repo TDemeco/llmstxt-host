@@ -19,6 +19,50 @@
         "title": "ApiError",
         "type": "object"
       },
+      "ChangeCounts": {
+        "properties": {
+          "pages_added": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pages Added"
+          },
+          "pages_removed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pages Removed"
+          },
+          "rendered_bytes_delta": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rendered Bytes Delta"
+          }
+        },
+        "required": [
+          "pages_added",
+          "pages_removed",
+          "rendered_bytes_delta"
+        ],
+        "title": "ChangeCounts",
+        "type": "object"
+      },
       "CheckInfo": {
         "properties": {
           "detail": {
@@ -300,6 +344,62 @@
         "title": "RateLimitSkips",
         "type": "object"
       },
+      "SectionEntry": {
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "optional": {
+            "title": "Optional",
+            "type": "boolean"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "name",
+          "note",
+          "optional"
+        ],
+        "title": "SectionEntry",
+        "type": "object"
+      },
+      "SectionOut": {
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/SectionEntry"
+            },
+            "title": "Entries",
+            "type": "array"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "entries"
+        ],
+        "title": "SectionOut",
+        "type": "object"
+      },
       "SiteInfo": {
         "properties": {
           "check_interval_s": {
@@ -484,6 +584,119 @@
         "title": "ValidationError",
         "type": "object"
       },
+      "VersionDetail": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "degraded_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Degraded Reason"
+          },
+          "generator_version": {
+            "title": "Generator Version",
+            "type": "string"
+          },
+          "is_current": {
+            "title": "Is Current",
+            "type": "boolean"
+          },
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "sections": {
+            "items": {
+              "$ref": "#/components/schemas/SectionOut"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "site_name": {
+            "title": "Site Name",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "trigger": {
+            "title": "Trigger",
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "created_at",
+          "trigger",
+          "generator_version",
+          "degraded_reason",
+          "is_current",
+          "site_name",
+          "summary",
+          "sections"
+        ],
+        "title": "VersionDetail",
+        "type": "object"
+      },
+      "VersionDiff": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "diff": {
+            "title": "Diff",
+            "type": "string"
+          },
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "previous_created_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Created At"
+          },
+          "previous_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Number"
+          }
+        },
+        "required": [
+          "number",
+          "created_at",
+          "previous_number",
+          "previous_created_at",
+          "diff"
+        ],
+        "title": "VersionDiff",
+        "type": "object"
+      },
       "VersionInfo": {
         "properties": {
           "created_at": {
@@ -523,6 +736,79 @@
           "degraded_reason"
         ],
         "title": "VersionInfo",
+        "type": "object"
+      },
+      "VersionTimeline": {
+        "properties": {
+          "versions": {
+            "items": {
+              "$ref": "#/components/schemas/VersionTimelineItem"
+            },
+            "title": "Versions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "versions"
+        ],
+        "title": "VersionTimeline",
+        "type": "object"
+      },
+      "VersionTimelineItem": {
+        "properties": {
+          "change": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChangeCounts"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "degraded_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Degraded Reason"
+          },
+          "generator_version": {
+            "title": "Generator Version",
+            "type": "string"
+          },
+          "is_current": {
+            "title": "Is Current",
+            "type": "boolean"
+          },
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "trigger": {
+            "title": "Trigger",
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "created_at",
+          "trigger",
+          "generator_version",
+          "degraded_reason",
+          "is_current",
+          "change"
+        ],
+        "title": "VersionTimelineItem",
         "type": "object"
       }
     }
@@ -720,6 +1006,15 @@
               "title": "Host",
               "type": "string"
             }
+          },
+          {
+            "description": "A prior ETag. A match returns a bodyless 304.",
+            "in": "header",
+            "name": "If-None-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -731,7 +1026,50 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "Cache-Control": {
+                "description": "How long a shared cache may hold this reply.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "The version number in quotes. A matching If-None-Match returns a 304.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Llms-Txt-Provenance": {
+                "description": "The unofficial provenance claim, carried on every 200 and 304 alike.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "The client's If-None-Match matched the current ETag, so no body is sent.",
+            "headers": {
+              "Cache-Control": {
+                "description": "How long a shared cache may hold this reply.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "The version number in quotes. A matching If-None-Match returns a 304.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Llms-Txt-Provenance": {
+                "description": "The unofficial provenance claim, carried on every 200 and 304 alike.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "404": {
             "content": {
@@ -804,6 +1142,378 @@
           }
         },
         "summary": "Get Progress"
+      }
+    },
+    "/api/sites/{host}/versions": {
+      "get": {
+        "operationId": "get_versions_api_sites__host__versions_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "title": "Host",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VersionTimeline"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Versions"
+      }
+    },
+    "/api/sites/{host}/versions/{number}": {
+      "get": {
+        "operationId": "get_version_detail_api_sites__host__versions__number__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "title": "Host",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "number",
+            "required": true,
+            "schema": {
+              "title": "Number",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VersionDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Get Version Detail"
+      }
+    },
+    "/api/sites/{host}/versions/{number}/diff": {
+      "get": {
+        "operationId": "get_version_diff_api_sites__host__versions__number__diff_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "title": "Host",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "number",
+            "required": true,
+            "schema": {
+              "title": "Number",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VersionDiff"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        },
+        "summary": "Get Version Diff"
+      }
+    },
+    "/api/sites/{host}/versions/{number}/llms.txt": {
+      "get": {
+        "operationId": "get_version_llms_txt_api_sites__host__versions__number__llms_txt_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "title": "Host",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "number",
+            "required": true,
+            "schema": {
+              "title": "Number",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "A prior ETag. A match returns a bodyless 304.",
+            "in": "header",
+            "name": "If-None-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Successful Response",
+            "headers": {
+              "Cache-Control": {
+                "description": "How long a shared cache may hold this reply.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "The version number in quotes. A matching If-None-Match returns a 304.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Llms-Txt-Provenance": {
+                "description": "The unofficial provenance claim, carried on every 200 and 304 alike.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "The client's If-None-Match matched the current ETag, so no body is sent.",
+            "headers": {
+              "Cache-Control": {
+                "description": "How long a shared cache may hold this reply.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "The version number in quotes. A matching If-None-Match returns a 304.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Llms-Txt-Provenance": {
+                "description": "The unofficial provenance claim, carried on every 200 and 304 alike.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "No such version for that host."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The version number in the path was not an integer."
+          }
+        },
+        "summary": "Get Version Llms Txt"
+      }
+    },
+    "/{host}/llms.txt": {
+      "get": {
+        "operationId": "get_hosted_llms_txt__host__llms_txt_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "title": "Host",
+              "type": "string"
+            }
+          },
+          {
+            "description": "A prior ETag. A match returns a bodyless 304.",
+            "in": "header",
+            "name": "If-None-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Successful Response",
+            "headers": {
+              "Cache-Control": {
+                "description": "How long a shared cache may hold this reply.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "The version number in quotes. A matching If-None-Match returns a 304.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Llms-Txt-Provenance": {
+                "description": "The unofficial provenance claim, carried on every 200 and 304 alike.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "The client's If-None-Match matched the current ETag, so no body is sent.",
+            "headers": {
+              "Cache-Control": {
+                "description": "How long a shared cache may hold this reply.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "The version number in quotes. A matching If-None-Match returns a 304.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Llms-Txt-Provenance": {
+                "description": "The unofficial provenance claim, carried on every 200 and 304 alike.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "text/plain": {}
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Hosted Llms Txt"
       }
     }
   }

@@ -8,6 +8,7 @@ so a cap that closes the door on new sites still lets an existing one be
 inspected.
 """
 import asyncio
+import difflib
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any, Literal, cast, get_args
@@ -124,12 +125,101 @@ def _error(status: int, reason: str, message: str) -> JSONResponse:
     return JSONResponse(status_code=status, content=ApiError(reason=reason, message=message).model_dump())
 
 
+def _miss(message: str) -> JSONResponse:
+    # A 404 a shared cache must never hold, so a proxy stops serving the miss the
+    # moment the awaited row appears. Set on the JSONResponse itself: a route's
+    # injected Response headers do not ride a directly returned JSONResponse.
+    response = _error(404, "not_found", message)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 _ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     422: {"model": ApiError},
     429: {"model": ApiError},
     502: {"model": ApiError},
     503: {"model": ApiError},
     504: {"model": ApiError},
+}
+
+
+# File Response Helpers
+
+# The one label attached to every file response. Named without an X- prefix
+# (RFC 6648 deprecates that for new headers) and scoped by the product name so
+# it cannot clash with anything else on the wire. Its value never varies, so it
+# takes no part in the ETag and never changes a cached reply.
+_PROVENANCE_HEADER = "Llms-Txt-Provenance"
+_PROVENANCE_VALUE = 'unofficial; generator="llmstxt.host"; removal="https://llmstxt.host/removal"'
+
+# The current file may change on the next check, so proxies get a bounded hour.
+# A pinned past version and a diff are frozen, so they cache effectively forever.
+_MAX_AGE_CURRENT = "public, max-age=3600"
+_MAX_AGE_IMMUTABLE = "public, max-age=31536000, immutable"
+
+
+def _matches_etag(request: Request, etag: str) -> bool:
+    # A client may send several validators or a wildcard. Strip each and match
+    # our strong tag, accepting the weak form of the same number too.
+    header = request.headers.get("if-none-match")
+    if header is None:
+        return False
+    candidates = [tag.strip() for tag in header.split(",")]
+    return "*" in candidates or etag in candidates or f"W/{etag}" in candidates
+
+
+def _file_response(request: Request, text: str, number: int, cache_control: str) -> Response:
+    # One builder for the current /api route, the pinned version route, and the
+    # pretty root route. The ETag is the version number: within one site an
+    # unchanged number means unchanged bytes, so a matching If-None-Match is a
+    # safe 304 (a new number can be minted without a byte change, which only
+    # forgoes a 304, never serves stale). The provenance header rides every reply,
+    # 200 and 304 alike, so a cache holding the bytes always holds the claim.
+    etag = f'"{number}"'
+    headers = {
+        "Cache-Control": cache_control,
+        "ETag": etag,
+        _PROVENANCE_HEADER: _PROVENANCE_VALUE,
+    }
+    if _matches_etag(request, etag):
+        return Response(status_code=304, headers=headers)
+    return PlainTextResponse(text, headers=headers)
+
+
+# The documented contract for the three file routes. The runtime already sends
+# these headers on every reply, answers a matching If-None-Match with a bodyless
+# 304, and reads the optional If-None-Match request header. Declaring it here
+# completes the OpenAPI without changing a single response.
+_FILE_RESPONSE_HEADERS: dict[str, Any] = {
+    "ETag": {
+        "description": "The version number in quotes. A matching If-None-Match returns a 304.",
+        "schema": {"type": "string"},
+    },
+    "Cache-Control": {
+        "description": "How long a shared cache may hold this reply.",
+        "schema": {"type": "string"},
+    },
+    _PROVENANCE_HEADER: {
+        "description": "The unofficial provenance claim, carried on every 200 and 304 alike.",
+        "schema": {"type": "string"},
+    },
+}
+
+_NOT_MODIFIED_RESPONSE: dict[str, Any] = {
+    "description": "The client's If-None-Match matched the current ETag, so no body is sent.",
+    "headers": _FILE_RESPONSE_HEADERS,
+}
+
+_IF_NONE_MATCH_PARAM: dict[str, Any] = {
+    "parameters": [
+        {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": False,
+            "schema": {"type": "string"},
+            "description": "A prior ETag. A match returns a bodyless 304.",
+        }
+    ],
 }
 
 
@@ -474,8 +564,10 @@ async def _generation_state(
 @router.get(
     "/api/sites/{host}/llms.txt",
     response_class=PlainTextResponse,
+    openapi_extra=_IF_NONE_MATCH_PARAM,
     responses={
-        200: {"content": {"text/plain": {}}},
+        200: {"content": {"text/plain": {}}, "headers": _FILE_RESPONSE_HEADERS},
+        304: _NOT_MODIFIED_RESPONSE,
         # The route class renders text/plain, so a plain `model` here would key
         # the 404 under text/plain. The miss actually returns a JSON ApiError,
         # so declare its schema under application/json to match what runs.
@@ -487,22 +579,24 @@ async def _generation_state(
 )
 async def get_llms_txt(
     host: str,
+    request: Request,
     engine: AsyncEngine = Depends(get_engine_dep),
 ) -> Response:
     key = canonical_host(host)
     async with AsyncSession(engine, expire_on_commit=False) as session:
-        text = (
+        row = (
             await session.execute(
-                select(Version.rendered_text)
+                select(Version.number, Version.rendered_text)
                 .join(Site, Site.id == Version.site_id)
                 .where(Site.host == key)
                 .order_by(Version.number.desc())
                 .limit(1)
             )
-        ).scalar_one_or_none()
-    if text is None:
-        return _error(404, "not_found", "No version has been generated for that host yet.")
-    return PlainTextResponse(text)
+        ).first()
+    if row is None:
+        return _miss("No version has been generated for that host yet.")
+    number, text = row
+    return _file_response(request, text, number, _MAX_AGE_CURRENT)
 
 
 # Live Progress
@@ -692,3 +786,326 @@ def _derive_progress(
         state="queued", phase=None, counters=_WITHHELD_COUNTERS,
         outcome=no_outcome, version_ready=version_ready, updated_at=None,
     )
+
+
+# Version History
+# Read side of the versions and checks a run already writes: a timeline with a
+# coarse change count, the curated structure of any version, its exact bytes,
+# and a plain text diff against the version before it.
+
+
+class ChangeCounts(BaseModel):
+    pages_added: int | None
+    pages_removed: int | None
+    rendered_bytes_delta: int | None
+
+
+class VersionTimelineItem(BaseModel):
+    number: int
+    created_at: datetime
+    trigger: str
+    generator_version: str
+    degraded_reason: str | None
+    is_current: bool
+    change: ChangeCounts | None
+
+
+class VersionTimeline(BaseModel):
+    versions: list[VersionTimelineItem]
+
+
+@router.get(
+    "/api/sites/{host}/versions",
+    response_model=VersionTimeline,
+    responses={404: {"model": ApiError}},
+)
+async def get_versions(
+    host: str,
+    response: Response,
+    engine: AsyncEngine = Depends(get_engine_dep),
+) -> VersionTimeline | JSONResponse:
+    # no-store: the list grows and is_current moves without any row changing.
+    response.headers["Cache-Control"] = "no-store"
+    key = canonical_host(host)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        site_id = (
+            await session.execute(select(Site.id).where(Site.host == key))
+        ).scalar_one_or_none()
+        if site_id is None:
+            return _miss("No site is tracked under that host.")
+        # One publishing check carries each version's id, so the outer join is
+        # one row per version. detail is null only when a version has no
+        # publishing check, which a published version always has.
+        rows = (
+            await session.execute(
+                select(Version, Check.detail)
+                .outerjoin(Check, Check.version_id == Version.id)
+                .where(Version.site_id == site_id)
+                .order_by(Version.number.desc())
+            )
+        ).all()
+    if not rows:
+        return VersionTimeline(versions=[])
+    current_number = rows[0][0].number
+    items = [
+        VersionTimelineItem(
+            number=version.number,
+            created_at=version.created_at,
+            trigger=version.trigger,
+            generator_version=version.generator_version,
+            degraded_reason=version.degraded_reason,
+            is_current=version.number == current_number,
+            change=(
+                None
+                if detail is None
+                else ChangeCounts(
+                    pages_added=detail.get("pages_added"),
+                    pages_removed=detail.get("pages_removed"),
+                    rendered_bytes_delta=detail.get("rendered_bytes_delta"),
+                )
+            ),
+        )
+        for version, detail in rows
+    ]
+    return VersionTimeline(versions=items)
+
+
+class SectionEntry(BaseModel):
+    url: str
+    name: str
+    note: str | None
+    optional: bool
+
+
+class SectionOut(BaseModel):
+    name: str
+    entries: list[SectionEntry]
+
+
+class VersionDetail(BaseModel):
+    number: int
+    created_at: datetime
+    trigger: str
+    generator_version: str
+    degraded_reason: str | None
+    is_current: bool
+    site_name: str
+    summary: str
+    sections: list[SectionOut]
+
+
+@router.get(
+    "/api/sites/{host}/versions/{number}",
+    response_model=VersionDetail,
+    # A {number} that fails to parse as an int is turned into an ApiError by
+    # the global request validation handler, so document 422 with that shape
+    # rather than the default HTTPValidationError.
+    responses={404: {"model": ApiError}, 422: {"model": ApiError}},
+)
+async def get_version_detail(
+    host: str,
+    number: int,
+    response: Response,
+    engine: AsyncEngine = Depends(get_engine_dep),
+) -> VersionDetail | JSONResponse:
+    # no-store: most fields are immutable, but is_current flips to false when a
+    # newer version publishes, so the response is not safe to cache.
+    response.headers["Cache-Control"] = "no-store"
+    key = canonical_host(host)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        version = (
+            await session.execute(
+                select(Version)
+                .join(Site, Site.id == Version.site_id)
+                .where(Site.host == key, Version.number == number)
+            )
+        ).scalars().first()
+        if version is None:
+            return _miss("No such version for that host.")
+        current_number = (
+            await session.execute(
+                select(func.max(Version.number)).where(Version.site_id == version.site_id)
+            )
+        ).scalar_one()
+    manifest = version.render_manifest
+    sections = [
+        SectionOut(
+            name=section["name"],
+            entries=[
+                SectionEntry(
+                    url=entry["url"],
+                    name=entry["name"],
+                    note=entry.get("note"),
+                    optional=entry.get("optional", False),
+                )
+                for entry in section["entries"]
+            ],
+        )
+        for section in manifest["sections"]
+    ]
+    return VersionDetail(
+        number=version.number,
+        created_at=version.created_at,
+        trigger=version.trigger,
+        generator_version=version.generator_version,
+        degraded_reason=version.degraded_reason,
+        is_current=version.number == current_number,
+        site_name=manifest["site_name"],
+        summary=manifest["summary"],
+        sections=sections,
+    )
+
+
+@router.get(
+    "/api/sites/{host}/versions/{number}/llms.txt",
+    response_class=PlainTextResponse,
+    openapi_extra=_IF_NONE_MATCH_PARAM,
+    responses={
+        200: {"content": {"text/plain": {}}, "headers": _FILE_RESPONSE_HEADERS},
+        304: _NOT_MODIFIED_RESPONSE,
+        404: {
+            "description": "No such version for that host.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}},
+        },
+        # Same reason as the 404 above: the route class renders text/plain, but a
+        # {number} that isn't an integer is answered by the global handler with
+        # a JSON ApiError, so declare that shape under application/json.
+        422: {
+            "description": "The version number in the path was not an integer.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}},
+        },
+    },
+)
+async def get_version_llms_txt(
+    host: str,
+    number: int,
+    request: Request,
+    engine: AsyncEngine = Depends(get_engine_dep),
+) -> Response:
+    key = canonical_host(host)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        text = (
+            await session.execute(
+                select(Version.rendered_text)
+                .join(Site, Site.id == Version.site_id)
+                .where(Site.host == key, Version.number == number)
+            )
+        ).scalar_one_or_none()
+    if text is None:
+        return _miss("No such version for that host.")
+    return _file_response(request, text, number, _MAX_AGE_IMMUTABLE)
+
+
+class VersionDiff(BaseModel):
+    number: int
+    created_at: datetime
+    previous_number: int | None
+    previous_created_at: datetime | None
+    diff: str
+
+
+@router.get(
+    "/api/sites/{host}/versions/{number}/diff",
+    response_model=VersionDiff,
+    # Same as the detail route above: a {number} that isn't an integer is
+    # turned into an ApiError by the global request validation handler, so
+    # document 422 with that shape rather than the default HTTPValidationError.
+    responses={404: {"model": ApiError}, 422: {"model": ApiError}},
+)
+async def get_version_diff(
+    host: str,
+    number: int,
+    response: Response,
+    engine: AsyncEngine = Depends(get_engine_dep),
+) -> VersionDiff | JSONResponse:
+    key = canonical_host(host)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        current = (
+            await session.execute(
+                select(Version)
+                .join(Site, Site.id == Version.site_id)
+                .where(Site.host == key, Version.number == number)
+            )
+        ).scalars().first()
+        if current is None:
+            return _miss("No such version for that host.")
+        # The version right before this one, looked up as the highest number
+        # below N rather than computed as N - 1, so a gap in the history still
+        # resolves the real prior version. (This is correct for gaps that exist
+        # today. If retention ever prunes a predecessor, the diff at a pinned URL
+        # would change under a year long immutable cache, so any future pruning
+        # must preserve diff operands or revise this cache policy.)
+        previous = (
+            await session.execute(
+                select(Version)
+                .where(Version.site_id == current.site_id, Version.number < number)
+                .order_by(Version.number.desc())
+                .limit(1)
+            )
+        ).scalars().first()
+    # Both operands are frozen version rows, so the answer never changes.
+    response.headers["Cache-Control"] = _MAX_AGE_IMMUTABLE
+    if previous is None:
+        return VersionDiff(
+            number=current.number, created_at=current.created_at,
+            previous_number=None, previous_created_at=None, diff="",
+        )
+    diff = "\n".join(
+        difflib.unified_diff(
+            previous.rendered_text.splitlines(),
+            current.rendered_text.splitlines(),
+            fromfile=f"version {previous.number}",
+            tofile=f"version {current.number}",
+            lineterm="",
+        )
+    )
+    return VersionDiff(
+        number=current.number, created_at=current.created_at,
+        previous_number=previous.number, previous_created_at=previous.created_at, diff=diff,
+    )
+
+
+# Hosted File Route
+# The domain shaped address an owner can proxy. It sits at the app root, not
+# under /api, so the file lives at a clean /{host}/llms.txt.
+
+
+@router.get(
+    "/{host}/llms.txt",
+    response_class=PlainTextResponse,
+    openapi_extra=_IF_NONE_MATCH_PARAM,
+    responses={
+        200: {"content": {"text/plain": {}}, "headers": _FILE_RESPONSE_HEADERS},
+        304: _NOT_MODIFIED_RESPONSE,
+        404: {"content": {"text/plain": {}}},
+    },
+)
+async def get_hosted_llms_txt(
+    host: str,
+    request: Request,
+    engine: AsyncEngine = Depends(get_engine_dep),
+) -> Response:
+    # Always the current version, a plain text 404 (never a JSON blob where a
+    # file was expected), and the same provenance header and one hour cache as
+    # the /api current route.
+    key = canonical_host(host)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        row = (
+            await session.execute(
+                select(Version.number, Version.rendered_text)
+                .join(Site, Site.id == Version.site_id)
+                .where(Site.host == key)
+                .order_by(Version.number.desc())
+                .limit(1)
+            )
+        ).first()
+    if row is None:
+        # no-store so a proxy that polls before the first version never caches
+        # the miss and keeps serving it after the file appears.
+        return PlainTextResponse(
+            f"No llms.txt has been generated for {host} yet.\n",
+            status_code=404,
+            headers={"Cache-Control": "no-store"},
+        )
+    number, text = row
+    return _file_response(request, text, number, _MAX_AGE_CURRENT)
