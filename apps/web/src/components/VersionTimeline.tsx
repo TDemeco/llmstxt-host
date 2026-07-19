@@ -134,11 +134,15 @@ function TimelineRow({
   // green left bar. The bottom hairline drops on the last row, but the bar stays.
   if (isActive) {
     return (
-      <li className="flex flex-wrap items-center gap-4 border-b border-l-2 border-border border-l-accent bg-raised px-6 py-[18px] last:border-b-0">
-        <span className="text-[13px] font-bold text-accent">{label}</span>
-        <RowMeta item={item} />
-        {delta}
-        <span className="text-[11px] font-bold text-accent">{timelineCopy.viewing}</span>
+      <li className="flex flex-wrap items-baseline gap-4 border-b border-l-2 border-border border-l-accent bg-raised px-6 py-[18px] last:border-b-0">
+        <div className="flex min-w-0 flex-1 items-baseline gap-4">
+          <span className="text-[13px] font-bold text-accent">{label}</span>
+          <RowMeta item={item} />
+        </div>
+        <div className="flex items-baseline gap-4">
+          {delta}
+          <span className="text-[11px] font-bold text-accent">{timelineCopy.viewing}</span>
+        </div>
       </li>
     );
   }
@@ -149,11 +153,15 @@ function TimelineRow({
   if (item.is_current) {
     if (activeNumber === undefined) {
       return (
-        <li className="flex flex-wrap items-center gap-4 border-b border-border bg-raised px-6 py-[18px] last:border-0">
-          <span className="text-[13px] font-bold text-accent">{label}</span>
-          <RowMeta item={item} />
-          {delta}
-          <span className="text-[11px] font-bold text-accent">{timelineCopy.current}</span>
+        <li className="flex flex-wrap items-baseline gap-4 border-b border-border bg-raised px-6 py-[18px] last:border-0">
+          <div className="flex min-w-0 flex-1 items-baseline gap-4">
+            <span className="text-[13px] font-bold text-accent">{label}</span>
+            <RowMeta item={item} />
+          </div>
+          <div className="flex items-baseline gap-4">
+            {delta}
+            <span className="text-[11px] font-bold text-accent">{timelineCopy.current}</span>
+          </div>
         </li>
       );
     }
@@ -162,12 +170,16 @@ function TimelineRow({
         <Link
           href={`/site/${encodeURIComponent(host)}`}
           aria-label={timelineCopy.rowLabel(item.number)}
-          className="flex w-full flex-wrap items-center gap-4 bg-raised px-6 py-[18px] text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+          className="flex w-full flex-wrap items-baseline gap-4 bg-raised px-6 py-[18px] text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
         >
-          <span className="text-[13px] font-bold text-accent">{label}</span>
-          <RowMeta item={item} />
-          {delta}
-          <span className="text-[11px] font-bold text-accent">{timelineCopy.current}</span>
+          <div className="flex min-w-0 flex-1 items-baseline gap-4">
+            <span className="text-[13px] font-bold text-accent">{label}</span>
+            <RowMeta item={item} />
+          </div>
+          <div className="flex items-baseline gap-4">
+            {delta}
+            <span className="text-[11px] font-bold text-accent">{timelineCopy.current}</span>
+          </div>
         </Link>
       </li>
     );
@@ -181,12 +193,16 @@ function TimelineRow({
       <Link
         href={`/site/${encodeURIComponent(host)}/versions/${item.number}`}
         aria-label={timelineCopy.rowLabel(item.number)}
-        className="flex w-full flex-wrap items-center gap-4 px-6 py-[18px] text-left hover:bg-raised focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+        className="flex w-full flex-wrap items-baseline gap-4 px-6 py-[18px] text-left hover:bg-raised focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
       >
-        <span className="text-[13px] font-bold text-dim">{label}</span>
-        <RowMeta item={item} />
-        {delta}
-        <span className="text-[12px] text-faint">{timelineCopy.view}</span>
+        <div className="flex min-w-0 flex-1 items-baseline gap-4">
+          <span className="text-[13px] font-bold text-dim">{label}</span>
+          <RowMeta item={item} />
+        </div>
+        <div className="flex items-baseline gap-4">
+          {delta}
+          <span className="text-[12px] text-faint">{timelineCopy.view}</span>
+        </div>
       </Link>
     </li>
   );

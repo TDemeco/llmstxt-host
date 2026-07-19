@@ -14,9 +14,9 @@ type State =
   | { status: "error" }
   | { status: "loaded"; detail: VersionDetail };
 
-// The curated page list for one version: the file's own name and summary, then
-// its sections exactly as the generator grouped them. An optional entry is only
-// marked in place, never lifted into a section of its own.
+// The curated page list for one version: its sections exactly as the generator
+// grouped them, under the tree caption. An optional entry is only marked in
+// place, never lifted into a section of its own.
 export function CuratedSections({ host, number }: { host: string; number: number }) {
   const [state, setState] = useState<State>({ status: "loading" });
   const [reload, setReload] = useState(0);
@@ -71,11 +71,6 @@ export function CuratedSections({ host, number }: { host: string; number: number
 
   return (
     <section className="flex w-full flex-col gap-4">
-      <header className="flex flex-col gap-1">
-        <h2 className="text-[18px] font-bold break-words text-hi">{detail.site_name}</h2>
-        {detail.summary ? <p className="text-[14px] leading-relaxed text-mute">{detail.summary}</p> : null}
-      </header>
-
       <Command>{curatedCopy.tree}</Command>
 
       {!hasEntries ? (
