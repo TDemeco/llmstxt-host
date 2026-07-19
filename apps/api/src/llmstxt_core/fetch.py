@@ -68,8 +68,16 @@ _DENIED_NETWORKS = (
 )
 
 FetchKind = Literal[
-    "blocked", "disallowed", "transport", "body_cap", "encoding", "redirect", "attempt_cap", "deadline"
+    "blocked", "disallowed", "transport", "body_cap", "encoding", "redirect", "attempt_cap", "deadline", "nxdomain"
 ]
+
+# getaddrinfo signals a name that does not exist with EAI_NONAME and a name
+# that exists but has no address record with EAI_NODATA. Both are permanent, so
+# they become nxdomain rather than a retryable transport fault. EAI_NODATA is
+# missing on some platforms, so guard the lookup.
+_NXDOMAIN_ERRNOS = frozenset(
+    e for e in (getattr(socket, "EAI_NONAME", None), getattr(socket, "EAI_NODATA", None)) if e is not None
+)
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 AddressPolicy = Callable[[IPAddress], bool]
@@ -671,9 +679,21 @@ class Fetcher:
             # here means the deadline expired, not a name-server fault.
             return FetchFailure(url=str(logical), kind="deadline", detail=f"crawl deadline expired during DNS: {exc}")
         except OSError as exc:
+            # getaddrinfo raises gaierror for both permanent and transient
+            # failures. Only a name that does not exist or has no address record
+            # is permanent and becomes nxdomain. EAI_AGAIN and every other errno
+            # stay transport, so the retry and the RFC 9309 disallow of an
+            # unreachable robots are unchanged.
+            if isinstance(exc, socket.gaierror) and exc.errno in _NXDOMAIN_ERRNOS:
+                return FetchFailure(url=str(logical), kind="nxdomain", detail=f"name does not resolve: {exc}")
             return FetchFailure(url=str(logical), kind="transport", detail=f"DNS failure: {exc}")
         if not addresses:
-            return FetchFailure(url=str(logical), kind="transport", detail="DNS returned no records")
+            # An empty answer is the same fact as EAI_NODATA: the name resolved
+            # to no usable address, which is permanent, not a transport hiccup.
+            # A custom resolver must raise on a transient backend failure, never
+            # return an empty list, or that failure would be misclassified as
+            # permanent. The system resolver honors this.
+            return FetchFailure(url=str(logical), kind="nxdomain", detail="DNS returned no records")
         # The built-in resolver dedups, but a custom Resolver need not. Drop
         # duplicates in order so the walk never spends a connect timeout on the
         # same dead record twice.
