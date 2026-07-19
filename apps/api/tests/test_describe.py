@@ -28,7 +28,7 @@ def page(url, description="A clear unique description with more than enough deta
 
 def good_filler(count):
     # Pages with strong unique descriptions so they never need model work and
-    # the curation floor still has enough survivors to stay quiet.
+    # the crawl carries a healthy set of survivors around the pages under test.
     return [
         page(f"https://s.test/f/{i}", description=f"Unique filler description number {i} with real detail.")
         for i in range(count)

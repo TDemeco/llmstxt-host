@@ -116,8 +116,8 @@ def _classified_with_legal():
 
 
 def _classified_all_optional():
-    # Empty meta and text keep every score under the keep threshold, so the
-    # curation floor routes every page to optional.
+    # Empty meta and a misc bucket keep every score in the optional band, above
+    # the drop line but below keep, so every page routes to Optional.
     return _classified([
         ("https://s.test/", "Home"),
         ("https://s.test/a", "Alpha"),
@@ -235,21 +235,24 @@ def test_entries_sort_score_descending_then_url():
     ]
 
 
-def test_promoted_hard_drops_sort_after_scored_optionals_by_url():
-    manifest = build_manifest(*_classified([
-        ("https://s.test/", "Home"),
-        ("https://s.test/weak", "Weak"),
-        ("https://s.test/tag/b", "Tag B"),
-        ("https://s.test/tag/a", "Tag A"),
-    ]))
+def test_promoted_root_sorts_after_scored_optionals():
+    # The only unscored entry the Optional section can hold now is a promoted
+    # root. It sorts after the scored optionals even though its URL would sort
+    # first, and the scored ones keep their own URL order among themselves.
+    crawl, classified = _classified_pages(
+        page("https://s.test/archives", title="Home", meta="", text=""),  # hard drop, promoted root
+        page("https://s.test/weak-a", title="Weak A", meta="", text=""),
+        page("https://s.test/weak-b", title="Weak B", meta="", text=""),
+        root_url="https://s.test/archives",
+    )
+    manifest = build_manifest(crawl, classified)
     optional = manifest.sections[-1]
     assert optional.name == "Optional"
-    # The floor promotes everything here. The two hard drops carry no score,
-    # so they trail the scored entries in URL order.
     assert [e.url for e in optional.entries] == [
-        "https://s.test/", "https://s.test/weak", "https://s.test/tag/a", "https://s.test/tag/b",
+        "https://s.test/weak-a", "https://s.test/weak-b", "https://s.test/archives",
     ]
     assert all(e.optional for e in optional.entries)
+    assert classified.decisions["https://s.test/archives"].score is None  # promoted, unscored
 
 
 def test_optional_section_is_last():
@@ -259,8 +262,8 @@ def test_optional_section_is_last():
 
 
 def test_optional_only_file_passes_strict_linter():
-    # No full keeps, only optional dispositions (the curation floor when every
-    # page scores weak): the file still renders and clears the strict layer.
+    # No full keeps, only optional dispositions (every page scores in the
+    # optional band): the file still renders and clears the strict layer.
     manifest = build_manifest(*_classified_all_optional())
     report = validate_generated_output(render(manifest))
     assert report.errors == [] and report.warnings == []
@@ -295,10 +298,10 @@ def test_one_page_site_renders_clean():
 def test_all_empty_titles_fall_back_to_url_entry_names():
     out = render(build_manifest(*_classified([
         ("https://s.test/", ""),
-        ("https://s.test/a", ""),
+        ("https://s.test/docs/a", ""),
     ])))
     assert _lints_clean(out)
-    assert "[https://s.test/a]" in out
+    assert "[https://s.test/docs/a]" in out
 
 
 HOSTILE = [

@@ -2,15 +2,32 @@
 
 > Domain Names Management of the DNS Root Zone (assignments of ccTLDs and gTLDs) along with other functions such as the .int and .arpa zones.
 
-## Optional
+## Blog
 
 - [News](https://www.iana.org/news)
-- [Selection mechanism for the remaining IPv4 address space](https://www.iana.org/news/2009/selection-mechanism-for-the-remaining-ipv4-address-space)
+
+## Optional
+
 - [Internet Assigned Numbers Authority](https://www.iana.org/)
+- [Selection mechanism for the remaining IPv4 address space](https://www.iana.org/news/2009/selection-mechanism-for-the-remaining-ipv4-address-space)
 - [Forthcoming Root Zone KSK rollover](https://www.iana.org/news/2017/forthcoming-root-zone-ksk-rollover)
-- [Contingency plans for the next Root KSK ceremony](https://www.iana.org/news/2020/contingency-plans-for-the-next-root-ksk-ceremony)
 - [Updates to the Trusted Community Representative selection process](https://www.iana.org/news/2017/updates-to-the-trusted-community-representative-selection-process)
-- [Migration to XML for protocol parameter registries](https://www.iana.org/news/2008/migration-to-xml-for-protocol-parameter-registries)
-- [Root Key Signing Key ceremony postponed](https://www.iana.org/news/2020/root-key-signing-key-ceremony-postponed)
-- [Analysis of processing issue with recent IPv6 nameserver change request](https://www.iana.org/news/2008/ipv6-change-processing-issue)
 - [IPv6 addresses for the root servers](https://www.iana.org/news/2008/ipv6-addresses-for-the-root-servers)
+- [Proposal for future Root Zone KSK rollovers](https://www.iana.org/news/2019/proposal-for-future-root-zone-ksk-rollovers)
+- [Root Key Signing Key ceremony postponed](https://www.iana.org/news/2020/root-key-signing-key-ceremony-postponed)
+- [Root Zone KSK supporting documentation update](https://www.iana.org/news/2021/root-zone-ksk-supporting-documentation-update)
+- [Analysis of processing issue with recent IPv6 nameserver change request](https://www.iana.org/news/2008/ipv6-change-processing-issue)
+- [Migration to XML for protocol parameter registries](https://www.iana.org/news/2008/migration-to-xml-for-protocol-parameter-registries)
+- [Service degradation in IANA public WHOIS services for top-level domains](https://www.iana.org/news/2008/service-degradation-in-iana-public-whois-services-for-top-level-domains)
+- [Update to the IPv4 registry format and content](https://www.iana.org/news/2008/update-to-the-ipv4-registry-format-and-content)
+- [Moratorium for Root Zone Changes during DNSSEC transition](https://www.iana.org/news/2010/root-zone-change-moratorium)
+- [D-root is changing its IPv4 address on 3 January 2013](https://www.iana.org/news/2012/d-root-is-changing-its-ipv4-address-on-3-january-2013)
+- [Root Zone service during the upcoming KSK rollover](https://www.iana.org/news/2018/root-zone-service-during-the-upcoming-ksk-rollover)
+- [Contingency plans for the next Root KSK ceremony](https://www.iana.org/news/2020/contingency-plans-for-the-next-root-ksk-ceremony)
+- [Root Anchor signature update](https://www.iana.org/news/2021/root-anchor-signature-update)
+- [Study on Root Zone Management](https://www.iana.org/news/2021/study-on-root-zone-management)
+- [Holiday services](https://www.iana.org/news/2022/holiday-services)
+- [Root Zone Management System update](https://www.iana.org/news/2022/root-zone-management-system-update)
+- [Performance](https://www.iana.org/performance)
+- [About us](https://www.iana.org/about)
+- [Business Excellence and Quality Management](https://www.iana.org/about/excellence)

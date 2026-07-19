@@ -1,8 +1,9 @@
 from llmstxt_core.classify import (
-    _CURATION_MIN_PAGES,
+    _DENSITY_REF,
     _KEEP_THRESHOLD,
     _OPTIONAL_THRESHOLD,
     _disposition,
+    _value_score,
     classify,
     frontier_prior,
     hard_drop_reason,
@@ -35,9 +36,9 @@ def result_of(*pages, root_url="https://s.test/"):
 
 
 def filler():
-    # Enough surviving pages that the curation floor stays quiet, so a test
-    # can watch drop mechanics on their own.
-    return [page(f"https://s.test/docs/filler-{i}") for i in range(_CURATION_MIN_PAGES)]
+    # A handful of healthy surviving pages, so a test can watch drop mechanics
+    # on their own without the site reading as empty.
+    return [page(f"https://s.test/docs/filler-{i}") for i in range(10)]
 
 
 def test_docs_segment_boundary_not_substring():
@@ -137,6 +138,14 @@ def test_language_region_pairs_drop_even_for_collision_codes():
     assert hard_drop_reason("https://s.test/wp-js/docs") is None  # wp is no language
 
 
+def test_bare_hr_is_human_resources_content_not_a_locale():
+    # /hr/ is far more often a Human Resources section than Croatian, so bare hr
+    # reads as content. The region suffix still settles it: /hr-hr/ is Croatian.
+    assert url_locale("https://corp.test/hr/") is None
+    assert url_locale("https://corp.test/hr-hr/") == "hr-hr"
+    assert hard_drop_reason("https://corp.test/hr/openings") is None
+
+
 def test_classify_drops_locale_variants_with_reason_and_stays_deterministic():
     crawl = result_of(
         page("https://s.test/en/guide"),
@@ -205,10 +214,10 @@ def test_three_dispositions_by_threshold():
 
 def test_signals_composing_to_keep_threshold_land_keep():
     # A real page whose five signals sum to exactly 0.55: docs bucket, depth 3,
-    # density 0.25, one content link of two outbound, title but no description.
+    # density 0.02, one content link of two outbound, title but no description.
     # Naive addition lands this a hair below 0.55 and demotes it to optional, so
     # this test pins the path where fsum keeps the total exact.
-    keep = page("https://s.test/docs/a/b", title="Docs Guide", meta="short", density=0.25,
+    keep = page("https://s.test/docs/a/b", title="Docs Guide", meta="short", density=0.02,
                 links=[("https://s.test/x", "content"), ("https://s.test/y", "nav")])
     d = classify(result_of(keep)).decisions["https://s.test/docs/a/b"]
     assert d.score == _KEEP_THRESHOLD
@@ -216,12 +225,58 @@ def test_signals_composing_to_keep_threshold_land_keep():
 
 
 def test_signals_composing_to_optional_threshold_land_optional():
-    # Signals summing to exactly 0.35: api bucket, depth 4, density 0.3, no
+    # Signals summing to exactly 0.35: api bucket, depth 4, density 0.024, no
     # content links, no title or description. The boundary belongs to optional.
-    opt = page("https://s.test/api/a/b/c", title="", meta="", density=0.3, links=())
+    opt = page("https://s.test/api/a/b/c", title="", meta="", density=0.024, links=())
     d = classify(result_of(opt)).decisions["https://s.test/api/a/b/c"]
     assert d.score == _OPTIONAL_THRESHOLD
     assert d.disposition == "optional"
+
+
+def test_density_signal_saturates_at_reference():
+    # A page at the reference density contributes the full density weight, so a
+    # page a quarter as dense scores strictly lower on that term alone. Piling on
+    # more density past the reference adds nothing: the term is already maxed, so
+    # a much denser page scores exactly the same as the one right at reference.
+    dense = page("https://x.com/docs/a", density=_DENSITY_REF)
+    denser = page("https://x.com/docs/a", density=_DENSITY_REF * 3)
+    thin_real = page("https://x.com/docs/a", density=_DENSITY_REF / 4)
+    assert _value_score(dense, "docs", True) == _value_score(denser, "docs", True)
+    assert _value_score(dense, "docs", True) > _value_score(thin_real, "docs", True)
+
+
+def test_density_contribution_is_isolated():
+    # Two pages identical except density, sharing the same links so content_share
+    # cancels. The score delta is exactly the density weight (0.20) times the
+    # signal delta, proving only the density term moved and 0.08 is the divisor.
+    shared = [(f"https://x.com/l{i}", "content") for i in range(20)]
+    lo = page("https://x.com/docs/a", density=0.01, links=shared)  # signal 0.125
+    hi = page("https://x.com/docs/a", density=0.04, links=shared)  # signal 0.5
+    delta = _value_score(hi, "docs", True) - _value_score(lo, "docs", True)
+    assert abs(delta - 0.20 * (0.5 - 0.125)) < 1e-9
+
+
+def test_real_density_lifts_above_raw_ratio():
+    # 0.02 raw density used to contribute about 0.004. Rescaled it contributes
+    # about 0.05, which is enough to clear keep for a shallow docs page.
+    p = page("https://x.com/docs/a", density=0.02)
+    assert _value_score(p, "docs", True) > 0.55
+
+
+def test_depth_strips_root_locale():
+    # With en-US as the root locale the content depth of /en-US/docs/Web is 2
+    # (docs, Web), not 3, so the depth signal rises when the locale is stripped.
+    p = page("https://x.com/en-US/docs/Web", density=0.02)
+    with_locale = _value_score(p, "docs", True, root_locale="en-us")
+    without = _value_score(p, "docs", True, root_locale=None)
+    assert with_locale > without
+
+
+def test_depth_keeps_non_locale_first_segment():
+    # docs is not a locale, so the first segment is never stripped and the score
+    # is identical whether or not a root locale is in play.
+    p = page("https://x.com/docs/Web", density=0.02)
+    assert _value_score(p, "docs", True, root_locale="en-us") == _value_score(p, "docs", True, root_locale=None)
 
 
 def test_frontier_prior_ranks_docs_ahead_of_misc():
@@ -314,6 +369,51 @@ def test_thin_density_share_empty_crawl_is_zero():
     assert classify(result_of()).thin_density_share == 0.0
 
 
+def test_thin_non_root_page_drops():
+    # A thin page (near zero density, no links, tiny text) is dropped, not shipped.
+    root = page("https://x.com/")
+    thin = page("https://x.com/app/shell", title="", meta="", text="", headings=(), density=0.01)
+    decisions = classify(result_of(root, thin, root_url="https://x.com/")).decisions
+    child = decisions["https://x.com/app/shell"]
+    assert child.disposition == "drop"
+    assert child.drop_reason == "thin" and child.score is None
+
+
+def test_low_density_page_with_real_text_survives_the_thin_gate():
+    # Thin needs all three prongs at once: sparse density AND few links AND tiny
+    # text. A page below the density line but carrying a full article is no empty
+    # shell, so it scores on merit instead of dropping as thin.
+    r = classify(result_of(page(
+        "https://s.test/docs/overview",
+        density=0.049,  # just under the thin density line
+        text="word " * 80,  # 400 chars, well past the 200 char thin floor
+    )))
+    d = r.decisions["https://s.test/docs/overview"]
+    assert d.disposition != "drop"
+    assert d.drop_reason != "thin"
+
+
+def test_thin_root_is_retained():
+    # A thin homepage is still the front door, so root promotion keeps it.
+    root = page("https://x.com/", title="", meta="", text="", headings=(), density=0.01)
+    decisions = classify(result_of(root, root_url="https://x.com/")).decisions
+    assert decisions["https://x.com/"].disposition in ("keep", "optional")
+
+
+def test_no_floor_padding():
+    # Three real pages survive on merit while several weak drops sit alongside.
+    # With the floor gone nothing pads the file back up, so only the three ship.
+    strong = [
+        page("https://x.com/docs/guide", density=0.4),
+        page("https://x.com/docs/intro", density=0.4),
+        page("https://x.com/blog/post", density=0.4),
+    ]
+    weak = [page(f"https://x.com/misc/{c}", title="", meta="", density=0.0) for c in "abcdef"]
+    decisions = classify(result_of(*strong, *weak, root_url="https://x.com/docs/guide")).decisions
+    surviving = sum(d.disposition in ("keep", "optional") for d in decisions.values())
+    assert surviving == 3
+
+
 def test_legal_routed_to_optional():
     # A legal page strong enough to score into the keep band: high density plus
     # a content link and a real description. The legal override is what pulls it
@@ -328,103 +428,21 @@ def test_legal_routed_to_optional():
     assert d.disposition == "optional"  # but legal never claims a keep slot
 
 
-def test_curation_floor_tops_up_zero_survivors_to_the_minimum():
-    # Everything drops, so the floor builds the whole file: the root plus the
-    # hard drops with the lowest URLs, cut exactly at the minimum.
-    weak_root = page("https://s.test/", title="", meta="", text="", headings=(), density=0.01)
-    tags = [page(f"https://s.test/tag/{c}") for c in "abcdefghijkl"]  # all hard drops
-    r = classify(result_of(weak_root, *tags))
-    kept = [u for u, d in r.decisions.items() if d.disposition in ("keep", "optional")]
-    assert len(kept) == _CURATION_MIN_PAGES
-    assert all(r.decisions[u].disposition == "optional" for u in kept)  # floor ships as optional
-    assert set(kept) == {"https://s.test/"} | {f"https://s.test/tag/{c}" for c in "abcdefghi"}
-    promoted_tag = r.decisions["https://s.test/tag/a"]
-    assert promoted_tag.score is None and promoted_tag.drop_reason == "tag archive"
-
-
-def test_curation_floor_ranks_scored_drops_then_hard_drops_with_root():
-    # A crawl where everything scores out. The floor must rank scored drops by
-    # score, fall back to hard drops by URL, always carry the root even though
-    # it was itself a hard drop, and cut at the minimum. The higher score sits
-    # at the later URL, so URL ordering alone would get it wrong.
-    high = page("https://s.test/zzz", title="", meta="", text="", headings=(), density=1.0)  # score 0.30
-    low = page("https://s.test/aaa", title="", meta="", text="", headings=(), density=0.0)   # score 0.10
-    root = page("https://s.test/tag", title="", meta="", text="", headings=(), density=0.0)  # hard drop
-    extra = [page(f"https://s.test/tag/{c}") for c in "abcdefghij"]  # hard drops
-    crawl = result_of(high, low, root, *extra, root_url="https://s.test/tag")
-    r = classify(crawl)
-    kept = [u for u, d in r.decisions.items() if d.disposition in ("keep", "optional")]
-    assert len(kept) == _CURATION_MIN_PAGES
-    assert set(kept) == {
-        "https://s.test/tag",   # root rides along despite being a hard drop
-        "https://s.test/zzz",   # higher scored drop
-        "https://s.test/aaa",   # lower scored drop
-    } | {f"https://s.test/tag/{c}" for c in "abcdefg"}  # hard drops with the lowest URLs
-    assert all(r.decisions[u].disposition == "optional" for u in kept)
-    again = classify(crawl)
-    assert again.decisions == r.decisions  # identical on a second call
-
-
-def test_top_up_promotes_best_scored_drops_until_minimum():
-    # Three pages survive on their own, so the top up owes seven more. It must
-    # pull the seven best scored drops, judged by score and never by URL, and
-    # a hard drop never jumps ahead of a scored one.
-    root = page("https://s.test/")
-    optionals = [page(f"https://s.test/docs/{n}", title="", meta="", density=0.3)
-                 for n in ("guide", "intro")]
-    # Scores rise with the letter, 0.10 for a up to 0.26 for i, all below the
-    # optional threshold. Promotion by URL order would pick a through g, so
-    # the expected set of c through i proves the ranking runs on score.
-    drops = [page(f"https://s.test/{c}", title="", meta="", density=i / 10)
-             for i, c in enumerate("abcdefghi")]
-    hard = page("https://s.test/tag/x")
-    crawl = result_of(root, *optionals, *drops, hard)
-    r = classify(crawl)
-    kept = {u for u, d in r.decisions.items() if d.disposition in ("keep", "optional")}
-    assert len(kept) == _CURATION_MIN_PAGES
-    assert kept == {
-        "https://s.test/", "https://s.test/docs/guide", "https://s.test/docs/intro",
-    } | {f"https://s.test/{c}" for c in "cdefghi"}
-    promoted = r.decisions["https://s.test/c"]
-    assert promoted.disposition == "optional"
-    assert promoted.score is not None and promoted.drop_reason is None
-    for url in ("https://s.test/a", "https://s.test/b", "https://s.test/tag/x"):
-        assert r.decisions[url].disposition == "drop"
-    again = classify(crawl)
-    assert again.decisions == r.decisions  # identical on a second call
-
-
-def test_top_up_ships_the_root_even_when_it_scores_worst():
-    # The root scores below every other page, yet it takes the first promotion
-    # and the three weakest pages give way to it.
-    root = page("https://s.test/", title="", meta="", text="", headings=(), density=0.0)
-    others = [page(f"https://s.test/p{i:02d}", title="", meta="", density=0.6 + i / 50)
-              for i in range(12)]
-    r = classify(result_of(root, *others))
-    kept = {u for u, d in r.decisions.items() if d.disposition in ("keep", "optional")}
-    assert "https://s.test/" in kept
-    assert len(kept) == _CURATION_MIN_PAGES
-    dropped = {u for u, d in r.decisions.items() if d.disposition == "drop"}
-    assert dropped == {f"https://s.test/p{i:02d}" for i in range(3)}
-
-
-def test_soft_dropped_root_ships_optional_with_enough_survivors():
-    # Ten pages already survive, so the floor never fires, yet the root still
-    # ships. Its promotion does not depend on the survivor count.
-    root = page("https://s.test/", title="", meta="", text="", headings=(), density=0.0)
+def test_soft_dropped_root_ships_optional():
+    # A root that scores below the drop line still ships, promoted to optional,
+    # and its score and clean drop_reason survive the promotion.
+    root = page("https://s.test/", title="", meta="", density=0.0)
     r = classify(result_of(root, *filler()))
     d = r.decisions["https://s.test/"]
     assert d.disposition == "optional"
-    assert d.score is not None and d.drop_reason is None  # the soft drop record stays
-    kept = [u for u, dec in r.decisions.items() if dec.disposition in ("keep", "optional")]
-    assert len(kept) == _CURATION_MIN_PAGES + 1
+    assert d.score is not None and d.drop_reason is None
 
 
-def test_hard_dropped_root_ships_optional_with_enough_survivors():
+def test_hard_dropped_root_ships_optional():
+    # A root that hard drops (a tag archive here) also ships as optional, with
+    # the hard drop reason kept on the record.
     root = page("https://s.test/tag")
     r = classify(result_of(root, *filler(), root_url="https://s.test/tag"))
     d = r.decisions["https://s.test/tag"]
     assert d.disposition == "optional"
-    assert d.score is None and d.drop_reason == "tag archive"  # the hard drop record stays
-    kept = [u for u, dec in r.decisions.items() if dec.disposition in ("keep", "optional")]
-    assert len(kept) == _CURATION_MIN_PAGES + 1
+    assert d.score is None and d.drop_reason == "tag archive"

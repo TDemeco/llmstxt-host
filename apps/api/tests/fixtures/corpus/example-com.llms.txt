@@ -2,6 +2,6 @@
 
 > This domain is for use in documentation examples without needing permission.
 
-## Optional
+## Pages
 
 - [Example Domain](https://example.com/)
