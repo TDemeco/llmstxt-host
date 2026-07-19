@@ -10,7 +10,7 @@ inspected.
 import asyncio
 from collections.abc import Callable
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -62,6 +62,27 @@ class VersionInfo(BaseModel):
     degraded_reason: str | None
 
 
+EnhancementReason = Literal["partial_crawl", "truncated_content", "budget_hit", "llm_failed"]
+
+
+class EnhancementInfo(BaseModel):
+    state: Literal["none", "partial", "full"]
+    degraded_reasons: list[EnhancementReason]
+    pipeline_version: str
+    generated_at: datetime
+    source_crawl_started_at: datetime
+
+
+class UpdateInfo(BaseModel):
+    # Today every site serves a current file with nothing waiting. The pending
+    # form, for when a newer crawl cannot yet produce a valid enhanced update,
+    # arrives with monitored hold handling.
+    state: Literal["current"] = "current"
+    pending_since: None = None
+    next_retry_at: None = None
+    reason: None = None
+
+
 class SiteInfo(BaseModel):
     host: str
     root_url: str
@@ -71,6 +92,8 @@ class SiteInfo(BaseModel):
     generation_state: Literal["queued", "running", "ready", "failed", "pending"]
     current_version: VersionInfo | None
     last_check: CheckInfo | None
+    enhancement: EnhancementInfo | None
+    update: UpdateInfo
 
 
 # Dependency Seams
@@ -357,6 +380,14 @@ async def get_site(
                 .limit(1)
             )
         ).scalars().first()
+        publishing_check = (
+            await session.execute(
+                select(Check)
+                .where(Check.version_id == version.id)
+                .order_by(Check.id.desc())
+                .limit(1)
+            )
+        ).scalars().first() if version is not None else None
 
     state = await _generation_state(site.id, version is not None, last_check)
     return SiteInfo(
@@ -387,6 +418,31 @@ async def get_site(
             if last_check is not None
             else None
         ),
+        enhancement=_enhancement_info(version, publishing_check),
+        update=UpdateInfo(),
+    )
+
+
+def _enhancement_info(
+    version: Version | None, publishing_check: Check | None
+) -> EnhancementInfo | None:
+    # Enhancement provenance comes from the current immutable version, and its
+    # source crawl time comes from the check that published it, never inferred
+    # from the version's own creation time. A version with no publishing check
+    # cannot report that time, so it reports no provenance.
+    if version is None or publishing_check is None:
+        return None
+    reasons = version.enhancement_detail.get("reasons")
+    if reasons is None:
+        # A version migrated from before enhancement carries no reason list, so
+        # fall back to its single primary degradation reason.
+        reasons = [version.degraded_reason] if version.degraded_reason else []
+    return EnhancementInfo(
+        state=cast(Literal["none", "partial", "full"], version.enhancement_state),
+        degraded_reasons=reasons,
+        pipeline_version=version.pipeline_version,
+        generated_at=version.created_at,
+        source_crawl_started_at=publishing_check.started_at,
     )
 
 

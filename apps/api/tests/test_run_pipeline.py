@@ -1,13 +1,30 @@
+from dataclasses import asdict
+
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from support import backdate, pages, versions
+from test_classify import page as classify_page
+from test_classify import result_of
 from test_discover import routed_fetcher
 
 from api import tasks
-from api.orm import Check, Site, utcnow
+from api.config import Settings
+from api.orm import Check, LlmCall, Page, Site, Version, utcnow
+from api.store import close_run
+from llmstxt_core.assemble import render
+from llmstxt_core.classify import classify
+from llmstxt_core.linter import validate_generated_output
+from llmstxt_core.llm import DispatchFailure
+from llmstxt_core.pipeline import (
+    GENERATOR_VERSION,
+    PIPELINE_VERSION,
+    RenderInvalid,
+    build_manifest,
+)
 
 ROOT = "https://site.test/"
+SROOT = "https://s.test/"
 
 
 # --- mock site over the fetcher transport seam ------------------------------
@@ -43,8 +60,20 @@ def use_site(monkeypatch, engine, routes):
     monkeypatch.setattr(tasks, "Fetcher", lambda limits: routed_fetcher(routes, limits))
 
 
-async def run_task(site_id):
-    await tasks.run_pipeline.func(site_id)
+class _StubJob:
+    def __init__(self, job_id):
+        self.id = job_id
+
+
+class _StubContext:
+    # run_pipeline reads only context.job.id, so a duck typed stand-in stands in
+    # for the procrastinate context the worker would inject.
+    def __init__(self, job_id=1):
+        self.job = _StubJob(job_id)
+
+
+async def run_task(site_id, *, job_id=1):
+    await tasks.run_pipeline.func(_StubContext(job_id), site_id)
 
 
 # --- db helpers -------------------------------------------------------------
@@ -192,6 +221,252 @@ async def test_pre_superseded_skips_the_crawl(engine, monkeypatch):
     await run_task(site_id)
 
     assert [v.number for v in await versions(engine, site_id)] == [1]
+
+
+# --- context aware generation: the zero spend fast path ---------------------
+
+def configured_settings(**overrides):
+    base = dict(
+        llm_api_key="k",
+        llm_describe_model="d",
+        llm_synthesize_model="sy",
+        llm_describe_input_micros_per_million=1,
+        llm_describe_output_micros_per_million=1,
+        llm_synthesize_input_micros_per_million=1,
+        llm_synthesize_output_micros_per_million=1,
+        llm_daily_budget_micros=1_000_000_000,
+    )
+    base.update(overrides)
+    return Settings(**base)
+
+
+def s_crawl():
+    crawl = result_of(
+        classify_page(SROOT),
+        classify_page("https://s.test/docs"),
+        classify_page("https://s.test/guide"),
+        root_url=SROOT,
+    )
+    return crawl, classify(crawl)
+
+
+def rehash_all(crawl, gen_hash):
+    # Move every page's generation baseline without touching titles or
+    # descriptions, so the render stays byte identical while the inputs read as
+    # changed against a stored baseline.
+    for page in crawl.pages:
+        page.extract.generation_input_hash = gen_hash
+    return crawl
+
+
+def rehash(crawl, url, gen_hash):
+    for page in crawl.pages:
+        if page.url == url:
+            page.extract.generation_input_hash = gen_hash
+    return crawl
+
+
+def needy_s_crawl():
+    # Two sparse pages force describe to call the model, and good filler keeps the
+    # curation floor quiet so they survive to reach it.
+    pages = [
+        classify_page(SROOT),
+        classify_page("https://s.test/docs", meta="Too sparse."),
+        classify_page("https://s.test/guide", meta="Also sparse."),
+    ]
+    pages += [
+        classify_page(f"https://s.test/f/{i}", meta=f"Unique filler description number {i} with real detail.")
+        for i in range(8)
+    ]
+    return result_of(*pages, root_url=SROOT)
+
+
+class _AuthFailClient:
+    # A configured client that always fails authentication, so enhancement writes
+    # a failed call row without a live provider.
+    async def dispatch(self, request, *, mode, include_reasoning_effort):
+        return DispatchFailure("authentication", False, False, None, None, None, 5, mode)
+
+    async def aclose(self):
+        pass
+
+
+async def seed_full_version(engine, crawl, classified, *, manifest=None, gen=GENERATOR_VERSION, pipe=PIPELINE_VERSION, state="full"):
+    # Store a full enhanced version whose rendered text matches its manifest, so
+    # a re-render on the fast path reproduces exactly the served bytes.
+    built = build_manifest(crawl, classified) if manifest is None else manifest
+    text = render(built) if manifest is None else "stored body"
+    decisions = classified.decisions
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        async with session.begin():
+            site = Site(host="s.test", root_url=SROOT)
+            session.add(site)
+            await session.flush()
+            site_id = site.id
+            session.add(
+                Version(
+                    site_id=site_id, number=1, rendered_text=text,
+                    render_manifest=asdict(built) if manifest is None else manifest,
+                    trigger="initial", generator_version=gen, pipeline_version=pipe,
+                    enhancement_state=state, enhancement_detail={"reasons": []},
+                )
+            )
+            for page in crawl.pages:
+                decision = decisions[page.url]
+                extract = page.extract
+                session.add(
+                    Page(
+                        site_id=site_id, url=page.url, title=extract.title,
+                        meta_description=extract.meta_description, heading_outline=extract.headings,
+                        truncated_text=extract.truncated_text, content_hash=extract.content_hash,
+                        generation_input_hash=extract.generation_input_hash,
+                        description=f"Model description for {page.url}", description_source="llm",
+                        bucket=decision.bucket, curation_score=decision.score, disposition=decision.disposition,
+                    )
+                )
+    return site_id, text
+
+
+async def load_site(engine, site_id):
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        return await session.get(Site, site_id)
+
+
+async def llm_calls(engine):
+    async with AsyncSession(engine) as session:
+        return list((await session.execute(select(LlmCall))).scalars())
+
+
+async def test_unchanged_full_site_reuses_manifest_without_model_calls(engine):
+    crawl, classified = s_crawl()
+    site_id, text = await seed_full_version(engine, crawl, classified)
+    site = await load_site(engine, site_id)
+
+    run = await tasks._evaluate(engine, configured_settings(), site, crawl, job_id=99)
+
+    assert run.enhanced is not None
+    assert run.enhanced.text == text
+    assert run.enhanced.enhancement_state == "full"
+    # A reuse never touches the provider, so no call rows exist even though the
+    # provider is configured with a budget.
+    assert await llm_calls(engine) == []
+
+
+async def test_generator_bump_reuses_stored_manifest(engine):
+    crawl, classified = s_crawl()
+    site_id, text = await seed_full_version(engine, crawl, classified, gen="gen-0")
+    site = await load_site(engine, site_id)
+
+    run = await tasks._evaluate(engine, configured_settings(), site, crawl, job_id=99)
+
+    assert run.enhanced is not None
+    assert run.enhanced.text == text
+    assert await llm_calls(engine) == []
+
+
+async def test_partial_current_is_not_reused(engine):
+    crawl, classified = s_crawl()
+    site_id, _ = await seed_full_version(engine, crawl, classified, state="partial")
+    site = await load_site(engine, site_id)
+
+    # A partial current artifact must retry enhancement. With no provider
+    # configured, the retry lands on deterministic fallback rather than a reuse.
+    run = await tasks._evaluate(engine, Settings(), site, crawl, job_id=99)
+
+    assert run.enhanced is None
+
+
+async def test_pipeline_bump_is_not_reused(engine):
+    crawl, classified = s_crawl()
+    site_id, _ = await seed_full_version(engine, crawl, classified, pipe="pipe-0")
+    site = await load_site(engine, site_id)
+
+    run = await tasks._evaluate(engine, Settings(), site, crawl, job_id=99)
+
+    assert run.enhanced is None
+
+
+async def test_invalid_stored_manifest_falls_through_to_enhancement(engine):
+    crawl, classified = s_crawl()
+    site_id, _ = await seed_full_version(engine, crawl, classified, manifest={"bad": "shape"})
+    site = await load_site(engine, site_id)
+
+    run = await tasks._evaluate(engine, Settings(), site, crawl, job_id=99)
+
+    assert run.enhanced is None
+
+
+async def test_single_changed_input_hash_takes_full_path(engine):
+    crawl, classified = s_crawl()
+    site_id, _ = await seed_full_version(engine, crawl, classified)
+    site = await load_site(engine, site_id)
+
+    # One page's generation input moved, so the inputs no longer match the stored
+    # baseline. A near miss must regenerate rather than reuse the manifest. With no
+    # provider the full path yields no enhanced candidate, unlike a reuse.
+    changed, _ = s_crawl()
+    rehash(changed, "https://s.test/docs", "changed-hash")
+    run = await tasks._evaluate(engine, Settings(), site, changed, job_id=99)
+
+    assert run.enhanced is None
+    assert await llm_calls(engine) == []
+
+
+async def test_reuse_render_failure_falls_through_to_enhancement(engine, monkeypatch):
+    crawl, classified = s_crawl()
+    site_id, _ = await seed_full_version(engine, crawl, classified)
+    site = await load_site(engine, site_id)
+
+    # Simulate a renderer change that no longer validates the stored manifest. The
+    # reuse path must fall through to full regeneration rather than fail the job.
+    def invalid_render(manifest):
+        raise RenderInvalid(validate_generated_output(""))
+
+    monkeypatch.setattr(tasks, "render_validated", invalid_render)
+
+    run = await tasks._evaluate(engine, Settings(), site, crawl, job_id=99)
+
+    assert run.enhanced is None
+    assert await llm_calls(engine) == []
+
+
+async def test_held_upgrade_baseline_forces_next_run_to_regenerate(engine):
+    # Publish a full version from inputs A, hold it on inputs B with a byte
+    # identical render and no provider, then run the identical B crawl again. The
+    # preserved A baseline must make B read as changed, so the run regenerates
+    # instead of reusing the stale A version.
+    crawl_a, classified = s_crawl()
+    site_id, _ = await seed_full_version(engine, crawl_a, classified)
+
+    crawl_b, _ = s_crawl()
+    rehash_all(crawl_b, "b")
+    await backdate(engine, site_id)
+    site = await load_site(engine, site_id)
+    run_b = await tasks._evaluate(engine, Settings(), site, crawl_b, job_id=2)
+    await close_run(engine, site_id, run_b, started_at=utcnow())
+    assert [v.number for v in await versions(engine, site_id)] == [1]
+
+    site = await load_site(engine, site_id)
+    run_c = await tasks._evaluate(engine, Settings(), site, crawl_b, job_id=3)
+    # A reuse would return the stored full candidate. The preserved baseline sends
+    # the run down the full path instead, which yields nothing without a provider.
+    assert run_c.enhanced is None
+
+
+async def test_enhancement_call_rows_carry_the_queue_job_id(engine, monkeypatch):
+    # The job id the queue assigns must thread through to every model call the run
+    # records, so a run's spend stays attributable to it.
+    crawl = needy_s_crawl()
+    site_id = await new_site(engine, host="s.test", root_url=SROOT)
+    monkeypatch.setattr(tasks, "LLMClient", lambda *args, **kwargs: _AuthFailClient())
+    site = await load_site(engine, site_id)
+
+    run = await tasks._evaluate(engine, configured_settings(), site, crawl, job_id=4242)
+
+    assert run.enhanced is None
+    rows = await llm_calls(engine)
+    assert rows
+    assert {row.job_id for row in rows} == {4242}
 
 
 async def test_submit_then_run_then_recheck_end_to_end(engine, monkeypatch):

@@ -90,6 +90,7 @@ class EnhancementResult:
     candidate: RenderCandidate | None
     describe: DescriptionPass
     reasons: tuple[DegradedReason, ...]
+    synthesize_attempted: bool
 
 
 def _batches(items: Sequence[DescribeInput], size: int) -> Iterator[list[DescribeInput]]:
@@ -268,6 +269,28 @@ def _ordered_reasons(found: set[DegradedReason]) -> tuple[DegradedReason, ...]:
     return tuple(reason for reason in _REASON_ORDER if reason in found)
 
 
+def unattempted_enhancement_detail(reason: str) -> dict[str, Any]:
+    """The enhancement detail for a run that never dispatched a model call.
+
+    A partial crawl short circuits enhancement, so its version records a single
+    reason, no provider, and zero counts. Same shape as the attempted path so a
+    reader never has to branch on whether the model ran.
+    """
+    return {
+        "reasons": [reason],
+        "provider": None,
+        "describe": {
+            "model": None,
+            "attempted": False,
+            "needed": 0,
+            "cache_hits": 0,
+            "generated": 0,
+            "fallback": 0,
+        },
+        "synthesize": {"model": None, "attempted": False, "succeeded": False},
+    }
+
+
 def _synthesize_operation(
     settings: Settings,
     crawl_result: CrawlResult,
@@ -377,8 +400,16 @@ async def enhance(
     if crawl_result.truncated_pages:
         found.add("truncated_content")
 
+    decisions = classify_result.decisions
+    eligible = [
+        page.url
+        for page in crawl_result.pages
+        if decisions[page.url].disposition in ("keep", "optional")
+    ]
     describe_attempted = bool(describe.needed_urls)
-    synthesize_attempted = not describe.halted
+    # An empty eligible set can never satisfy the exact set equality synthesis
+    # enforces, so dispatching it would burn a call that always fails to parse.
+    synthesize_attempted = not describe.halted and bool(eligible)
     synthesis: SynthesisResponse | None = None
     if synthesize_attempted:
         result = await runner.run(
@@ -395,7 +426,12 @@ async def enhance(
 
     reasons = _ordered_reasons(found)
     if synthesis is None:
-        return EnhancementResult(candidate=None, describe=describe, reasons=reasons)
+        return EnhancementResult(
+            candidate=None,
+            describe=describe,
+            reasons=reasons,
+            synthesize_attempted=synthesize_attempted,
+        )
 
     manifest = build_synthesized_manifest(
         crawl_result, classify_result, describe.descriptions, synthesis
@@ -425,4 +461,9 @@ async def enhance(
         descriptions=describe.descriptions,
         description_sources=describe.sources,
     )
-    return EnhancementResult(candidate=candidate, describe=describe, reasons=reasons)
+    return EnhancementResult(
+        candidate=candidate,
+        describe=describe,
+        reasons=reasons,
+        synthesize_attempted=synthesize_attempted,
+    )

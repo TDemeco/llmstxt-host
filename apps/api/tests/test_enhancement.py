@@ -434,6 +434,25 @@ async def test_enhance_none_when_synthesis_unavailable(engine, site_id):
     assert await cached(engine, DOCS) is not None
 
 
+async def test_enhance_skips_synthesis_when_no_page_is_eligible(engine, site_id):
+    # With no eligible page, synthesis can never satisfy exact set equality, so
+    # it is never dispatched. A dispatch here would burn a call that always fails
+    # to parse.
+    crawl = result_of()
+    runner = StubRunner([])  # raises if the runner is ever called
+    result = await enhance(
+        engine=engine,
+        runner=runner,
+        settings=settings(),
+        crawl_result=crawl,
+        classify_result=classify(crawl),
+        site_id=site_id,
+        job_id=1,
+    )
+    assert result.candidate is None
+    assert runner.operations == []
+
+
 async def test_enhance_skips_synthesis_after_a_describe_budget_halt(engine, site_id):
     runner = StubRunner([unavailable("budget_hit", halt_job=True)])
     result = await _enhance(engine, runner, site_id)

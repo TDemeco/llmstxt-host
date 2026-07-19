@@ -56,6 +56,55 @@
         "title": "CheckInfo",
         "type": "object"
       },
+      "EnhancementInfo": {
+        "properties": {
+          "degraded_reasons": {
+            "items": {
+              "enum": [
+                "partial_crawl",
+                "truncated_content",
+                "budget_hit",
+                "llm_failed"
+              ],
+              "type": "string"
+            },
+            "title": "Degraded Reasons",
+            "type": "array"
+          },
+          "generated_at": {
+            "format": "date-time",
+            "title": "Generated At",
+            "type": "string"
+          },
+          "pipeline_version": {
+            "title": "Pipeline Version",
+            "type": "string"
+          },
+          "source_crawl_started_at": {
+            "format": "date-time",
+            "title": "Source Crawl Started At",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "none",
+              "partial",
+              "full"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "degraded_reasons",
+          "pipeline_version",
+          "generated_at",
+          "source_crawl_started_at"
+        ],
+        "title": "EnhancementInfo",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -113,6 +162,16 @@
               }
             ]
           },
+          "enhancement": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnhancementInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "generation_state": {
             "enum": [
               "queued",
@@ -150,6 +209,9 @@
           "status": {
             "title": "Status",
             "type": "string"
+          },
+          "update": {
+            "$ref": "#/components/schemas/UpdateInfo"
           }
         },
         "required": [
@@ -160,7 +222,9 @@
           "next_check_at",
           "generation_state",
           "current_version",
-          "last_check"
+          "last_check",
+          "enhancement",
+          "update"
         ],
         "title": "SiteInfo",
         "type": "object"
@@ -200,6 +264,30 @@
           "url"
         ],
         "title": "SubmitRequest",
+        "type": "object"
+      },
+      "UpdateInfo": {
+        "properties": {
+          "next_retry_at": {
+            "title": "Next Retry At",
+            "type": "null"
+          },
+          "pending_since": {
+            "title": "Pending Since",
+            "type": "null"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "null"
+          },
+          "state": {
+            "const": "current",
+            "default": "current",
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "title": "UpdateInfo",
         "type": "object"
       },
       "ValidationError": {
