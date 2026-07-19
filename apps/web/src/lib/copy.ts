@@ -261,14 +261,19 @@ export function trackedNoticeText(nextCheckAt: string): string {
 // free like the rest of the product surface.
 export const filePanelCopy = {
   machineGeneratedLabel: "Unofficial, machine generated",
-  copyButton: "Copy",
-  copyConfirmation: "Copied to clipboard",
-  downloadButton: "Download",
+  caption: "$ cat llms.txt",
+  copyButton: "copy",
+  copyConfirmation: "✓ copied",
+  downloadButton: "download",
+  // The visible link text is the stable address an owner can proxy. The
+  // accessible name stays the plain sentence in rawLinkLabel, so assistive tech
+  // reads the action rather than spelling out the path.
+  rawLink: (host: string) => `llmstxt.host/${host}/llms.txt ↗`,
   rawLinkLabel: "Open the raw file",
   formatChecked: "Checked against the llms.txt format before publishing.",
   provenance:
-    "This file was generated automatically from a public crawl and is not published or endorsed by the site owner.",
-  removalLinkLabel: "Request removal",
+    "generated automatically from a public crawl · not published or endorsed by the site owner",
+  removalLinkLabel: "request removal",
 };
 
 // The static removal page. No form and no button: with no accounts there is

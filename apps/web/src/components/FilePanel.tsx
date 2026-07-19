@@ -11,6 +11,8 @@ import {
   nextCheckText,
 } from "@/lib/copy";
 import { readEnhancement } from "@/lib/enhancement";
+import { LlmsTxt } from "@/lib/renderLlmsTxt";
+import { btnPrimary, btnSecondary, Command, Notice, Pill } from "@/lib/ui";
 
 type SiteInfo = components["schemas"]["SiteInfo"];
 
@@ -32,7 +34,7 @@ function downloadHref(fileText: string): string {
 export function FilePanel({ site, fileText }: { site: SiteInfo; fileText: string }) {
   const [copied, setCopied] = useState(false);
 
-  // Let the confirmation fade on its own so a stale "Copied" never lingers, and
+  // Let the confirmation fade on its own so a stale "copied" never lingers, and
   // drop the timer if the panel unmounts first.
   useEffect(() => {
     if (!copied) return;
@@ -67,75 +69,89 @@ export function FilePanel({ site, fileText }: { site: SiteInfo; fileText: string
   const warnings = [degradedNote, enhancementNote || null].filter(
     (note): note is string => Boolean(note),
   );
+  // The "enhanced" badge only shows for a fully enhanced file. Partial and none
+  // already speak through the amber warning above, so a badge there would fight it.
+  const fullyEnhanced = enhancement?.state === "full";
 
   return (
-    <div className="flex w-full max-w-xl flex-col gap-4">
-      <header className="flex flex-col gap-1">
-        <h1 className="text-2xl font-semibold break-words">{site.host}</h1>
-        <p className="text-xs font-medium uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
-          {filePanelCopy.machineGeneratedLabel}
-        </p>
-        {version ? (
-          <p className="text-sm text-neutral-600 dark:text-neutral-400">
-            {generatedAtText(version.created_at)}
-          </p>
-        ) : null}
+    <div className="flex w-full flex-col gap-4">
+      <header className="flex flex-wrap items-baseline justify-between gap-3">
+        <h1 className="text-[clamp(22px,5vw,30px)] font-bold break-words text-hi">
+          {site.host}
+          <span aria-hidden="true" className="font-normal text-faint">
+            /llms.txt
+          </span>
+        </h1>
+        <div className="flex items-center gap-2.5">
+          {version ? (
+            <Pill variant="current" className="font-bold">
+              v{version.number} · current
+            </Pill>
+          ) : null}
+          {fullyEnhanced ? <Pill variant="muted">enhanced</Pill> : null}
+        </div>
       </header>
+
+      <p className="text-[12px] text-faint">
+        <span>{filePanelCopy.machineGeneratedLabel}</span>
+        {version ? (
+          <>
+            {" · "}
+            <span>{generatedAtText(version.created_at)}</span>
+          </>
+        ) : null}
+        {" · "}
+        <span>{nextCheckText(site.next_check_at)}</span>
+      </p>
 
       {warnings.length > 0 ? (
         <div role="status" aria-live="polite" className="flex flex-col gap-2">
           {warnings.map((note) => (
-            <p
-              key={note}
-              className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200"
-            >
+            <Notice key={note} tone="warn">
               {note}
-            </p>
+            </Notice>
           ))}
         </div>
       ) : null}
 
-      <pre className="max-h-[28rem] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-neutral-200 bg-neutral-50 p-4 font-mono text-sm leading-relaxed text-neutral-800 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-200">
-        {fileText}
-      </pre>
+      <div className="flex flex-col gap-3">
+        <Command>{filePanelCopy.caption}</Command>
+        <LlmsTxt text={fileText} />
+      </div>
 
       <div className="flex flex-wrap items-center gap-3">
-        <button
-          type="button"
-          onClick={copy}
-          className="rounded-lg bg-neutral-900 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-neutral-700 focus:outline-none focus:ring-2 focus:ring-neutral-400 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
-        >
+        <button type="button" onClick={copy} className={btnPrimary}>
           {filePanelCopy.copyButton}
         </button>
-        <a
-          href={downloadHref(fileText)}
-          download="llms.txt"
-          className="rounded-lg border border-neutral-300 px-4 py-2 text-sm font-medium text-neutral-800 transition-colors hover:bg-neutral-100 focus:outline-none focus:ring-2 focus:ring-neutral-400 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
-        >
+        <a href={downloadHref(fileText)} download="llms.txt" className={btnSecondary}>
           {filePanelCopy.downloadButton}
         </a>
         <a
           href={rawFileHref(site.host)}
-          className="text-sm font-medium underline underline-offset-4 hover:no-underline"
+          aria-label={filePanelCopy.rawLinkLabel}
+          className="text-[13px] text-dim underline underline-offset-4 hover:text-accent hover:no-underline"
         >
-          {filePanelCopy.rawLinkLabel}
+          {filePanelCopy.rawLink(site.host)}
         </a>
         {copied ? (
-          <span role="status" aria-live="polite" className="text-sm text-green-700 dark:text-green-400">
+          <span role="status" aria-live="polite" className="text-[13px] text-accent">
             {filePanelCopy.copyConfirmation}
           </span>
         ) : null}
       </div>
 
-      <div className="flex flex-col gap-1 text-xs text-neutral-500 dark:text-neutral-400">
+      <div className="mt-8 flex flex-col gap-1 text-[12px] leading-[1.8] text-faint">
         <p>{filePanelCopy.formatChecked}</p>
         <p>
-          {filePanelCopy.provenance}{" "}
-          <a href="/removal" className="underline underline-offset-4 hover:no-underline">
+          <span>{filePanelCopy.provenance}</span>
+          {" · "}
+          <a
+            href="/removal"
+            className="text-dim underline underline-offset-[3px] hover:text-accent hover:no-underline"
+          >
             {filePanelCopy.removalLinkLabel}
           </a>
         </p>
-        <p>{nextCheckText(site.next_check_at)}</p>
       </div>
     </div>
   );

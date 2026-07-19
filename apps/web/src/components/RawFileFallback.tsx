@@ -6,14 +6,16 @@ import { siteCopy } from "@/lib/copy";
 // body line since the two callers word it differently.
 export function RawFileFallback({ host, body }: { host: string; body: string }) {
   return (
-    <div className="flex w-full max-w-xl flex-col gap-3">
-      <p className="text-neutral-600 dark:text-neutral-400">{body}</p>
-      <a
-        href={`/api/sites/${encodeURIComponent(host)}/llms.txt`}
-        className="text-sm font-medium underline underline-offset-4 hover:no-underline"
-      >
-        {siteCopy.readyLinkLabel}
-      </a>
+    <div className="flex w-full flex-col gap-4">
+      <p className="text-[14px] leading-[1.8] text-mute">{body}</p>
+      <div className="rounded-md border border-border bg-inset p-7">
+        <a
+          href={`/api/sites/${encodeURIComponent(host)}/llms.txt`}
+          className="font-mono text-[13.5px] text-dim underline underline-offset-4 hover:text-accent hover:no-underline"
+        >
+          {siteCopy.readyLinkLabel}
+        </a>
+      </div>
     </div>
   );
 }
