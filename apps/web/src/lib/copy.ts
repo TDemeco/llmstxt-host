@@ -1,3 +1,5 @@
+import type { components } from "@/lib/api/schema";
+
 // Human sentences for every reason the API can hand back. Each vocabulary is a
 // separate exhaustive map, so a literal added upstream fails typechecking and
 // the tests until copy exists for it. The lookup helpers take the reason as a
@@ -202,4 +204,88 @@ export const enhancementCopy: Record<EnhancementState, string> = {
   none: "This file was generated without model enhancement, so all descriptions come straight from the pages.",
   // A fully enhanced file needs no warning. The absence of a message is the signal.
   full: "",
+};
+
+// The curated page list for one version. Kept copy free like the rest of the
+// product surface so the component only arranges what these strings say.
+export const curatedCopy = {
+  empty: "This version lists no pages.",
+  error: "Could not load the page list.",
+  retry: "Try again",
+  // Some pages are marked optional by the generator. The label flags them in
+  // place rather than moving them into a section of their own.
+  optional: "Optional",
+};
+
+type ChangeCounts = components["schemas"]["ChangeCounts"];
+
+function pageWord(count: number): string {
+  return count === 1 ? "page" : "pages";
+}
+
+// The version history list. changeLine turns the coarse change counts into one
+// readable sentence, tolerating the nulls the API sends (version 1 has no byte
+// delta, and a version with no publishing check has no counts at all).
+export const timelineCopy = {
+  heading: "Version history",
+  error: "Could not load the version history.",
+  retry: "Try again",
+  current: "Current",
+  degraded: "Generated with limitations",
+  changeLine(change: ChangeCounts | null): string | null {
+    if (change === null) return null;
+    const parts: string[] = [];
+    if (change.pages_added !== null) {
+      parts.push(`${change.pages_added} ${pageWord(change.pages_added)} added`);
+    }
+    if (change.pages_removed !== null) {
+      parts.push(`${change.pages_removed} ${pageWord(change.pages_removed)} removed`);
+    }
+    const bytes = change.rendered_bytes_delta;
+    // Sign the delta by hand so a shrinking file reads "-50 bytes", never
+    // "+-50 bytes". An unchanged or unknown size drops the clause entirely.
+    if (bytes !== null && bytes !== 0) {
+      parts.push(`${bytes >= 0 ? `+${bytes}` : String(bytes)} bytes`);
+    }
+    return parts.length > 0 ? parts.join(", ") : null;
+  },
+};
+
+// The text diff between a version and the one before it. The two "nothing to
+// show" states read as plain sentences rather than an empty box, and they are
+// distinct: a first version has no predecessor, while a byte identical republish
+// has one but changed no bytes.
+export const diffCopy = {
+  heading: "Changes from the previous version",
+  show: "Show changes",
+  hide: "Hide changes",
+  firstVersion: "This is the first version, so there is nothing to compare it against.",
+  noChanges: "No textual changes in this version.",
+  error: "Could not load the changes.",
+  retry: "Try again",
+};
+
+// The read only view of a past version. The banner names which version this is
+// and when it was made, and the fallback line answers a number that has no
+// version behind it.
+export const historicalCopy = {
+  backToCurrent: "Back to the current version",
+  // States only the historical fact. It does not name the current version number:
+  // the site snapshot and the version detail are separate fetches, so a publish
+  // landing between them would make any such number stale. The link back to the
+  // site page resolves to whatever is current at click time, so that carries the
+  // pointer instead of a number that can go wrong.
+  banner(number: number, createdAt: string): string {
+    return `Historical version ${number}, generated ${formatUtc(createdAt)} UTC.`;
+  },
+  versionNotFound(label: string): string {
+    return `Version ${label} was not found for this site.`;
+  },
+};
+
+// The error boundary for the historical version route. A retry runs the
+// server fetches again rather than leaving a dead page.
+export const historicalErrorCopy = {
+  message: "Something went wrong loading this version. Please try again.",
+  retry: "Try again",
 };

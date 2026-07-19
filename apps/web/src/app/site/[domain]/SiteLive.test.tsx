@@ -27,6 +27,16 @@ vi.mock("@/lib/api/client", () => ({
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
 }));
+// The two version blocks fetch their own data in an effect. Stand them in with
+// markers so this test stays about the ready path, not their internals.
+vi.mock("@/components/CuratedSections", () => ({
+  CuratedSections: ({ number }: { number: number }) => (
+    <div data-testid="curated">curated {number}</div>
+  ),
+}));
+vi.mock("@/components/VersionTimeline", () => ({
+  VersionTimeline: ({ host }: { host: string }) => <div data-testid="timeline">timeline {host}</div>,
+}));
 
 function siteInfo(overrides: Partial<SiteInfo> = {}): SiteInfo {
   return {
@@ -184,10 +194,13 @@ describe("SiteLive", () => {
       "href",
       "/example.com/llms.txt",
     );
-    // The raw text is served as text/plain, so it must be read as text or
-    // openapi-fetch would try to JSON.parse the Markdown.
-    expect(getMock).toHaveBeenCalledWith("/api/sites/{host}/llms.txt", {
-      params: { path: { host: "example.com" } },
+    // The curated list and the timeline render below the panel.
+    expect(screen.getByTestId("curated")).toBeInTheDocument();
+    expect(screen.getByTestId("timeline")).toBeInTheDocument();
+    // The displayed bytes come from the pinned route for that version, read as
+    // text so openapi-fetch does not try to JSON.parse the Markdown.
+    expect(getMock).toHaveBeenCalledWith("/api/sites/{host}/versions/{number}/llms.txt", {
+      params: { path: { host: "example.com", number: 1 } },
       parseAs: "text",
     });
   });
