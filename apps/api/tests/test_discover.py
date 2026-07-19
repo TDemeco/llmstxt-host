@@ -1,4 +1,5 @@
 import gzip
+import socket
 import time
 from urllib.parse import urlsplit
 
@@ -420,6 +421,55 @@ async def test_connect_error_root_is_a_root_error():
     result = await run(routes)
     assert result.root_error
     assert not result.pages
+
+
+async def test_nonexistent_domain_is_unreachable_not_robots_disallowed():
+    # A name that does not resolve fails both the robots and the root fetch with
+    # nxdomain. The robots branch only disallows a resolvable host that will not
+    # answer, so a nonexistent domain falls through to the permissive robots and
+    # then to a root error, and the run reports unreachable (exit 4), never
+    # robots_disallowed (exit 3).
+    async def resolver(host: str, port: int) -> list[str]:
+        raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+    limits = CrawlLimits(politeness_delay=0)
+    fetcher = Fetcher(limits, resolver=resolver)
+    result = await crawl("https://does-not-exist.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert result.root_error
+    assert not result.robots_denied
+    assert outcome_of(result, None) == ("unreachable", None)
+
+
+async def test_empty_dns_answer_is_unreachable():
+    # An empty resolver answer is the same permanent fact as a name that does
+    # not exist, so it too lands on unreachable rather than a robots disallow.
+    async def resolver(host: str, port: int) -> list[str]:
+        return []
+
+    limits = CrawlLimits(politeness_delay=0)
+    fetcher = Fetcher(limits, resolver=resolver)
+    result = await crawl("https://no-records.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert result.root_error
+    assert not result.robots_denied
+    assert outcome_of(result, None) == ("unreachable", None)
+
+
+async def test_transient_dns_failure_still_disallows_the_whole_crawl():
+    # EAI_AGAIN is a transient resolver fault that stays transport, so a robots
+    # fetch that hits it disallows the whole site as unreachable, exactly the
+    # RFC 9309 stance a resolvable but silent host earns. The nxdomain split
+    # deliberately preserves this.
+    async def resolver(host: str, port: int) -> list[str]:
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    limits = CrawlLimits(politeness_delay=0)
+    fetcher = Fetcher(limits, resolver=resolver)
+    result = await crawl("https://flaky-dns.test/", limits, fetcher=fetcher)
+    await fetcher.aclose()
+    assert result.robots_denied
+    assert result.robots_denied_reason == "robots_unreachable"
 
 
 async def test_page_error_does_not_kill_crawl():

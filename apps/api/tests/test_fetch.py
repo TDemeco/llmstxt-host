@@ -873,6 +873,82 @@ async def test_expired_deadline_during_dns_is_deadline_not_transport():
     assert fetcher.attempts == 0
 
 
+# --- DNS classification splits by errno: a name that does not resolve is
+#     nxdomain and final, a transient resolver fault stays transport ---
+
+async def test_nonexistent_name_is_nxdomain_and_not_retried():
+    calls = 0
+
+    async def resolver(host: str, port: int) -> list[str]:
+        nonlocal calls
+        calls += 1
+        raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+    fetcher = Fetcher(CrawlLimits(politeness_delay=0), resolver=resolver)
+    outcome = await fetcher.fetch("http://does-not-exist.test/")
+    await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "nxdomain"
+    # A name that does not resolve will not resolve a second later, so the round
+    # is not retried.
+    assert calls == 1
+    assert fetcher.attempts == 0
+
+
+async def test_empty_resolver_answer_is_nxdomain():
+    async def resolver(host: str, port: int) -> list[str]:
+        return []
+
+    fetcher = Fetcher(CrawlLimits(politeness_delay=0), resolver=resolver)
+    outcome = await fetcher.fetch("http://no-records.test/")
+    await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "nxdomain"
+    assert fetcher.attempts == 0
+
+
+async def test_transient_resolver_failure_stays_transport_and_retries():
+    # EAI_AGAIN is the resolver asking us to try again, a transient fault, so it
+    # keeps the transport classification and its one retry.
+    calls = 0
+
+    async def resolver(host: str, port: int) -> list[str]:
+        nonlocal calls
+        calls += 1
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    fetcher = Fetcher(CrawlLimits(politeness_delay=0), resolver=resolver)
+    outcome = await fetcher.fetch("http://flaky-dns.test/")
+    await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "transport"
+    assert calls == 2
+
+
+@pytest.mark.skipif(
+    getattr(socket, "EAI_NODATA", None) is None, reason="platform does not define EAI_NODATA"
+)
+async def test_no_address_record_errno_is_nxdomain():
+    async def resolver(host: str, port: int) -> list[str]:
+        raise socket.gaierror(socket.EAI_NODATA, "No address associated with hostname")
+
+    fetcher = Fetcher(CrawlLimits(politeness_delay=0), resolver=resolver)
+    outcome = await fetcher.fetch("http://no-address.test/")
+    await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "nxdomain"
+
+
+async def test_unparseable_dns_record_stays_transport():
+    # The name resolved, but the answer is not an address we can parse. That is
+    # a different condition from a name that does not exist, so it stays
+    # transport rather than nxdomain.
+    async def resolver(host: str, port: int) -> list[str]:
+        return ["not-an-ip-address"]
+
+    fetcher = Fetcher(CrawlLimits(politeness_delay=0), resolver=resolver)
+    outcome = await fetcher.fetch("http://weird.test/")
+    await fetcher.aclose()
+    assert isinstance(outcome, FetchFailure) and outcome.kind == "transport"
+    assert "unparseable" in outcome.detail
+
+
 # --- a 5xx reached at the attempt cap returns the response, not a cap failure ---
 
 async def test_5xx_at_attempt_cap_returns_the_response():
