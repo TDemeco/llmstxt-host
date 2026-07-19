@@ -341,7 +341,7 @@ stack deterministic. The evaluated default for both tiers is MiniMax-M3.
 | `LLM_DESCRIBE_TEXT_CHARS` | `6000` | Page text truncation before it enters a describe prompt. |
 | `LLM_DESCRIBE_BATCH_SIZE` | `10` | Pages per describe request (10 is the ceiling). |
 | `LLM_DESCRIBE_OUTPUT_TOKENS` | `1200` | Output token ceiling for one describe request. |
-| `LLM_SYNTHESIZE_OUTPUT_TOKENS` | `4096` | Output token ceiling for the synthesis request. |
+| `LLM_SYNTHESIZE_OUTPUT_TOKENS` | `16000` | Output token ceiling for the synthesis request. It echoes every placed URL into sections, so it scales with the page count and is sized to not truncate a large site. |
 | `LLM_GENERATION_TOKEN_BUDGET` | `120000` | Hard token cap for one generation, durable across worker retries. |
 | `LLM_DAILY_BUDGET_MICROS` | `0` | Soft daily spend ceiling in micros. Zero disables all model traffic. |
 | `LLM_DESCRIBE_INPUT_MICROS_PER_MILLION` | `0` | Describe input cost rate. Must be positive to enable model calls. |
