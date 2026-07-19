@@ -19,6 +19,7 @@ from api.store import (
     canonical_host,
     close_run,
     decide_closeout,
+    episode_active,
     load_generation_baseline,
 )
 from llmstxt_core.classify import classify
@@ -1375,6 +1376,46 @@ async def latest_check(engine, site_id):
 async def load_site(engine, site_id):
     async with AsyncSession(engine) as session:
         return await session.get(Site, site_id)
+
+
+async def _add_check(engine, *, detail, outcome="update_pending"):
+    async with AsyncSession(engine) as session:
+        async with session.begin():
+            session.add(
+                Check(
+                    site_id=SITE_ID, started_at=utcnow(), finished_at=utcnow(),
+                    trigger="scheduled", outcome=outcome, reason=None, detail=detail,
+                    version_id=None,
+                )
+            )
+
+
+@pytest.mark.parametrize("bad_since", ["not-a-timestamp", 12345])
+async def test_episode_active_tolerates_a_malformed_marker(engine, bad_since):
+    # A backfilled or hand edited row can leave the newest check with a
+    # pending_since that does not parse, or is not a string at all. The reader
+    # treats the stored detail as a boundary and reports no episode rather than
+    # raising, so the pipeline probe keeps working.
+    await seed_enhanced_version_and_pages(engine, urls=[ROOT, DOCS])
+    await _add_check(engine, detail={"pending_since": bad_since, "pending_reason": "llm_failed"})
+    assert await episode_active(engine, SITE_ID) is False
+
+
+async def test_close_run_survives_a_malformed_pending_marker(engine):
+    # The closeout reads the same marker outside its own try block, so an
+    # unguarded parse would raise there, commit no check, and leave next_check_at
+    # unmoved: every later retry would crash the same way and the site could
+    # never recover. A malformed marker must read as no episode and let the run
+    # close out normally.
+    await seed_enhanced_version_and_pages(engine, urls=[ROOT, DOCS])
+    await _add_check(engine, detail={"pending_since": "not-a-timestamp", "pending_reason": "llm_failed"})
+    run = pending_run(generation_changed=True, pages=[ROOT, DOCS])
+    result = await close_run(engine, SITE_ID, run, started_at=utcnow(), settings=settings())
+    assert result.status == "committed"
+    # No prior episode carried over, so this run opens a fresh one from now.
+    check = await latest_check(engine, SITE_ID)
+    assert check.outcome == "update_pending"
+    assert datetime.fromisoformat(check.detail["pending_since"]) == check.finished_at
 
 
 async def test_update_pending_refreshes_inventory_without_a_version(engine):

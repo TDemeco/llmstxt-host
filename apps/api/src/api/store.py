@@ -567,13 +567,21 @@ def _active_episode(
 ) -> tuple[datetime | None, Literal["budget_hit", "llm_failed"] | None]:
     # A pending episode is live only while the last check still carries its
     # marker. A publication or a valid enhanced result wrote a detail without
-    # one, which ends the episode.
+    # one, which ends the episode. The stored detail is a boundary, so a marker
+    # that is missing, not a string, or unparseable reads as no episode rather
+    # than raising and stalling the closeout, and a reason outside the two known
+    # values drops to None.
     if previous is None:
         return None, None
     raw = previous.detail.get("pending_since")
-    if raw is None:
+    if not isinstance(raw, str):
         return None, None
-    return datetime.fromisoformat(raw), previous.detail.get("pending_reason")
+    try:
+        pending_since = datetime.fromisoformat(raw)
+    except ValueError:
+        return None, None
+    reason = previous.detail.get("pending_reason")
+    return pending_since, reason if reason in ("budget_hit", "llm_failed") else None
 
 
 async def episode_active(engine: AsyncEngine, site_id: int) -> bool:

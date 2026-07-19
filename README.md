@@ -512,14 +512,18 @@ force the deterministic file out even without a recovered model:
 - A confirmed permanent loss of a page the served file still links (a 404, a
   410, or a canonical tag that replaces the page) publishes the deterministic
   file immediately, because the served file is now wrong.
-- A deadline: the hold is bounded by `LLM_UPDATE_PENDING_MAX_HOURS` (default
-  72). Once the hold has run past that window, the deterministic file
-  publishes and the hold ends.
+- A deadline: while the crawl keeps succeeding, the hold is bounded by
+  `LLM_UPDATE_PENDING_MAX_HOURS` (default 72). Once such a hold has run past that
+  window, the deterministic file built from that crawl publishes and the hold
+  ends.
 
-One honest limit is worth stating plainly: a page that keeps erroring
-transiently but never returns a 404 or 410 holds its site for the full window
-and then falls back, because a failure that only looks transient never proves
-a page is gone.
+One honest limit is worth stating plainly: that deadline only bounds a hold
+whose crawl keeps succeeding while the model is the thing that keeps failing. A
+site that cannot be crawled completely, one page erroring transiently on every
+retry, holds without bound, and that is deliberate. An incomplete crawl can
+neither confirm that a linked page is gone nor produce a file safe to publish,
+so there is no deterministic fallback to force out, and the hold waits for a
+clean crawl rather than a clock.
 
 ### Budgets
 

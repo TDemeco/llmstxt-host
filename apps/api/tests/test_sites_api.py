@@ -704,6 +704,81 @@ async def test_nonstring_pending_reason_reads_as_null(engine):
     assert body["update"]["reason"] is None
 
 
+async def test_get_site_schedule_comes_from_the_post_queue_read(engine, monkeypatch):
+    # A retry can close out in the gap between the site read and the queue read:
+    # it commits a fresh pending check and a future next_check_at, then leaves the
+    # queue. Reading the queue before the Site row, and re-reading that row after,
+    # keeps every schedule field from the snapshot taken after the queue read
+    # rather than a copy frozen before the retry landed.
+    site_id = await seed_site(engine, next_check_at=utcnow() - timedelta(hours=1))
+    await add_enhanced_version(engine, site_id)
+    await add_check(engine, site_id, outcome="update_pending",
+                    detail={"pending_since": SINCE.isoformat(), "pending_reason": "llm_failed"})
+
+    new_retry = utcnow() + timedelta(hours=1)
+
+    async def finishing_retry(queried_site_id):
+        # Stand in for the retry closing out between the two reads: advance the
+        # schedule and record a fresh pending check, then report no active job.
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            async with session.begin():
+                site = (
+                    await session.execute(select(Site).where(Site.id == queried_site_id))
+                ).scalar_one()
+                site.next_check_at = new_retry
+                session.add(Check(
+                    site_id=queried_site_id, started_at=utcnow(), finished_at=utcnow(),
+                    trigger="scheduled", outcome="update_pending", reason=None,
+                    detail={"pending_since": SINCE.isoformat(), "pending_reason": "llm_failed",
+                            "next_retry_at": new_retry.isoformat()},
+                ))
+        return False, None
+
+    monkeypatch.setattr(sites, "_job_states", finishing_retry)
+    async with api_client(engine) as client:
+        body = (await client.get(f"/api/sites/{HOST}")).json()
+
+    # The future retry surfaces instead of the stale past due time, so the field
+    # is present and equals the top level schedule the post queue read produced.
+    assert body["update"]["state"] == "pending"
+    assert body["update"]["next_retry_at"] is not None
+    assert body["update"]["next_retry_at"] == body["next_check_at"]
+    assert datetime.fromisoformat(body["next_check_at"]) == new_retry
+
+
+async def test_get_site_last_check_orders_by_id_not_finished_at(engine):
+    # A backward clock step can give a newer recovery check an earlier finished_at
+    # than the pending check it supersedes. Ordering last_check by id matches the
+    # closeout's newest check read, so a cleared episode is not resurrected by a
+    # stale timestamp.
+    site_id = await seed_site(engine)
+    await add_enhanced_version(engine, site_id)
+    later = utcnow()
+    earlier = later - timedelta(minutes=1)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        async with session.begin():
+            # The pending check finished at the later wall clock time but was
+            # recorded first, so it holds the lower id.
+            session.add(Check(
+                site_id=site_id, started_at=earlier, finished_at=later,
+                trigger="scheduled", outcome="update_pending", reason=None,
+                detail={"pending_since": SINCE.isoformat(), "pending_reason": "llm_failed"},
+            ))
+            await session.flush()
+            # The recovery check was recorded after it, so it takes the higher id
+            # even though the clock stepped back and its finished_at reads earlier.
+            session.add(Check(
+                site_id=site_id, started_at=earlier, finished_at=earlier,
+                trigger="scheduled", outcome="unchanged", reason=None, detail={},
+            ))
+    async with api_client(engine) as client:
+        body = (await client.get(f"/api/sites/{HOST}")).json()
+    # The higher id recovery check is newest, so the marker is gone and the
+    # banner clears.
+    assert body["update"]["state"] == "current"
+    assert body["last_check"]["outcome"] == "unchanged"
+
+
 async def test_pending_responses_omit_operational_fields(engine):
     # Drive a real update_pending closeout so the served detail is exactly what
     # the writer records, not a hand picked safe subset. The site response echoes

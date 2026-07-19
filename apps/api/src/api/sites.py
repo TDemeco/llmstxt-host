@@ -549,31 +549,42 @@ async def get_site(
 ) -> SiteInfo | JSONResponse:
     key = canonical_host(host)
     async with AsyncSession(engine, expire_on_commit=False) as session:
-        site = (await session.execute(select(Site).where(Site.host == key))).scalar_one_or_none()
-    if site is None:
+        site_id = (
+            await session.execute(select(Site.id).where(Site.host == key))
+        ).scalar_one_or_none()
+    if site_id is None:
         return _error(404, "not_found", "No site is tracked under that host.")
 
-    # Read the queue state before the database snapshot, the same ordering the
-    # progress endpoint uses. A retry that commits its final check and leaves the
-    # queue between the two reads would otherwise let this report ready while the
-    # update still says pending with a stale retry time, and the ready page does
-    # not poll to correct it. With the queue read first, a job still todo or
-    # doing outranks the snapshot.
-    has_todo, doing_id = await _job_states(site.id)
+    # Read the queue state before the database rows, the same ordering the
+    # progress endpoint uses. A retry that commits its final check and a fresh
+    # schedule and then leaves the queue, in the gap between the two reads, would
+    # otherwise let this report ready while the update still says pending with a
+    # stale retry time, and the ready page does not poll to correct it. With the
+    # queue read first, a job still todo or doing outranks the rows. The Site row
+    # is re-read in the second session too, so its schedule and every field the
+    # response builds come from one snapshot taken after the queue read, never a
+    # copy the first read froze before a retry finished.
+    has_todo, doing_id = await _job_states(site_id)
     async with AsyncSession(engine, expire_on_commit=False) as session:
+        site = (
+            await session.execute(select(Site).where(Site.id == site_id))
+        ).scalar_one()
         version = (
             await session.execute(
                 select(Version)
-                .where(Version.site_id == site.id)
+                .where(Version.site_id == site_id)
                 .order_by(Version.number.desc())
                 .limit(1)
             )
         ).scalars().first()
+        # Ordered by id, not finished_at, so this agrees with the closeout's own
+        # newest check read: a backward clock step cannot make a superseded
+        # pending check look newer and resurrect a cleared banner.
         last_check = (
             await session.execute(
                 select(Check)
-                .where(Check.site_id == site.id)
-                .order_by(Check.finished_at.desc(), Check.id.desc())
+                .where(Check.site_id == site_id)
+                .order_by(Check.id.desc())
                 .limit(1)
             )
         ).scalars().first()
