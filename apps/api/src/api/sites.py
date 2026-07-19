@@ -25,6 +25,7 @@ from api import tasks
 from api.config import Settings
 from api.db import get_engine
 from api.orm import Check, JobProgress, Site, Version
+from api.replay import load_replay_fetcher
 from api.store import canonical_host
 from llmstxt_core.fetch import CrawlLimits, Fetcher, FetchFailure, ProbeResult
 
@@ -109,6 +110,11 @@ def get_fetcher_factory() -> Callable[[], Fetcher]:
     # A probe reads no body, so one page and the deadline are all it needs.
     settings = Settings()
     limits = CrawlLimits(page_cap=1, crawl_deadline=settings.probe_deadline_s)
+    if settings.fetcher_replay_dir:
+        # The probe answers from the recording through a mock transport, so no
+        # network path opens and the live address policy has nothing to check.
+        replay_dir = settings.fetcher_replay_dir
+        return lambda: load_replay_fetcher(replay_dir, limits)
     return lambda: Fetcher(limits)
 
 

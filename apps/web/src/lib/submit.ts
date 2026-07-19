@@ -23,6 +23,12 @@ export function normalizeUrl(raw: string): string {
   return `https://${trimmed}`;
 }
 
+// An IPv6 host is stored without brackets, but a URL needs them, so wrap a host
+// that contains a colon. A plain hostname passes through untouched.
+export function bracketHost(host: string): string {
+  return host.includes(":") ? `[${host}]` : host;
+}
+
 // Where a successful submit lands. Every outcome goes to the site's own page.
 // A 200 with action "tracked" means the site was already tracked, so we carry a
 // flag the page uses to show when the next check runs.

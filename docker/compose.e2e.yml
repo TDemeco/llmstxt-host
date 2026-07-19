@@ -1,0 +1,25 @@
+# Walkthrough overlay for the browser end to end check. Compose it on top of the
+# base file:
+#   docker compose -f docker/compose.yml -f docker/compose.e2e.yml up -d --build --wait
+# It mounts a small recorded crawl into the api and worker and points both at it,
+# so the submit probe and the crawl read their bytes from disk instead of the
+# live network. The stub site is reachable only because this overlay names the
+# recording, so no address checks change and nothing else in the stack does.
+
+services:
+  api:
+    environment:
+      # The submit probe runs here, so it must read the recording too.
+      FETCHER_REPLAY_DIR: /corpus
+    volumes:
+      - ../apps/api/tests/fixtures/e2e:/corpus:ro
+
+  worker:
+    environment:
+      FETCHER_REPLAY_DIR: /corpus
+      # The recording holds eleven pages, so the crawl never asks for more than
+      # were recorded. The sitemap already bounds the request set. This is just
+      # an extra margin.
+      PAGE_CAP: "11"
+    volumes:
+      - ../apps/api/tests/fixtures/e2e:/corpus:ro

@@ -8,10 +8,10 @@ import { api } from "@/lib/api/client";
 import { submitErrorText, submitFormCopy } from "@/lib/copy";
 import { normalizeUrl, routeForSubmit } from "@/lib/submit";
 
-export function SubmitForm() {
+export function SubmitForm({ initialUrl = "" }: { initialUrl?: string }) {
   const router = useRouter();
   const errorId = useId();
-  const [url, setUrl] = useState("");
+  const [url, setUrl] = useState(initialUrl);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 

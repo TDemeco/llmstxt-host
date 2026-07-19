@@ -23,6 +23,7 @@ from api.enhancement import (
 from api.llm_runner import LLMRunner
 from api.orm import JobProgress, Site, Version, utcnow
 from api.progress import JOB_RETENTION_HOURS, ProgressWriter
+from api.replay import load_replay_fetcher
 from api.store import (
     GenerationBaseline,
     RunResult,
@@ -105,7 +106,13 @@ async def run_pipeline(context: JobContext, site_id: int) -> None:
     writer = ProgressWriter(engine, job_id, site_id, settings.page_cap)
     await writer.begin()
     try:
-        fetcher = Fetcher(limits)
+        # A walkthrough stack replays a recorded crawl from disk instead of
+        # reaching the network. Only the fetcher changes: progress still threads
+        # through the same crawl call, so the stepper advances either way.
+        if settings.fetcher_replay_dir:
+            fetcher = load_replay_fetcher(settings.fetcher_replay_dir, limits)
+        else:
+            fetcher = Fetcher(limits)
         try:
             crawl_result = await crawl(
                 site.root_url, limits, fetcher=fetcher, on_progress=writer.on_progress

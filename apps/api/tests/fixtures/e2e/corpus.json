@@ -1,0 +1,132 @@
+[
+ {
+  "scheme": "https",
+  "host": "harborlight.test",
+  "path": "/robots.txt",
+  "status": 200,
+  "headers": {
+   "content-type": "text/plain; charset=utf-8"
+  },
+  "body": "User-agent: *\nAllow: /\nSitemap: https://harborlight.test/sitemap.xml\n"
+ },
+ {
+  "scheme": "https",
+  "host": "harborlight.test",
+  "path": "/",
+  "status": 200,
+  "headers": {
+   "content-type": "text/html; charset=utf-8"
+  },
+  "body": "<!doctype html><html lang=\"en\"><head><title>Harborlight status pages</title><meta name=\"description\" content=\"Harborlight builds fast, honest status pages so your customers always know what is happening.\"><meta charset=\"utf-8\"></head><body><header><nav><a href=\"/guide/\">Guide</a> <a href=\"/reference/\">Reference</a> <a href=\"/pricing/\">Pricing</a> <a href=\"/about/\">About</a> <a href=\"/changelog/\">Changelog</a></nav></header><main><h1>Status pages your customers trust</h1><p>Harborlight turns a single YAML file into a public status page with incident history, uptime charts, and email alerts. No account sprawl, no per-seat pricing.</p><p>Start with the <a href=\"/guide/quickstart/\">quickstart</a> or read the <a href=\"/reference/\">reference</a>.</p><h2>Why teams pick Harborlight</h2><ul><li><a href=\"/guide/\">A short setup guide</a></li><li><a href=\"/pricing/\">Flat, readable pricing</a></li><li><a href=\"/changelog/\">A public changelog</a></li></ul></main></body></html>\n"
+ },
+ {
+  "scheme": "https",
+  "host": "harborlight.test",
+  "path": "/sitemap.xml",
+  "status": 200,
+  "headers": {
+   "content-type": "application/xml"
+  },
+  "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n  <url><loc>https://harborlight.test/</loc></url>\n  <url><loc>https://harborlight.test/guide/</loc></url>\n  <url><loc>https://harborlight.test/guide/install/</loc></url>\n  <url><loc>https://harborlight.test/guide/quickstart/</loc></url>\n  <url><loc>https://harborlight.test/guide/configuration/</loc></url>\n  <url><loc>https://harborlight.test/reference/</loc></url>\n  <url><loc>https://harborlight.test/reference/cli/</loc></url>\n  <url><loc>https://harborlight.test/reference/api/</loc></url>\n  <url><loc>https://harborlight.test/pricing/</loc></url>\n  <url><loc>https://harborlight.test/about/</loc></url>\n  <url><loc>https://harborlight.test/changelog/</loc></url>\n</urlset>\n"
+ },
+ {
+  "scheme": "https",
+  "host": "harborlight.test",
+  "path": "/guide/",
+  "status": 200,
+  "headers": {
+   "content-type": "text/html; charset=utf-8"
+  },
+  "body": "<!doctype html><html lang=\"en\"><head><title>Guide overview - Harborlight</title><meta name=\"description\" content=\"The Harborlight guide walks you from a blank project to a live status page in a few short steps.\"><meta charset=\"utf-8\"></head><body><header><nav><a href=\"/guide/\">Guide</a> <a href=\"/reference/\">Reference</a> <a href=\"/pricing/\">Pricing</a> <a href=\"/about/\">About</a> <a href=\"/changelog/\">Changelog</a></nav></header><main><h1>Guide</h1><p>Everything you need to run your first status page. Each part builds on the one before it, so read them in order the first time through.</p><ol><li><a href=\"/guide/install/\">Install the CLI</a></li><li><a href=\"/guide/quickstart/\">Publish your first page</a></li><li><a href=\"/guide/configuration/\">Configure components and alerts</a></li></ol><p>When you are comfortable, the <a href=\"/reference/cli/\">CLI reference</a> lists every command.</p></main></body></html>\n"
+ },
+ {
+  "scheme": "https",
+  "host": "harborlight.test",
+  "path": "/guide/configuration/",
+  "status": 200,
+  "headers": {
+   "content-type": "text/html; charset=utf-8"
+  },
+  "body": "<!doctype html><html lang=\"en\"><head><title>Configuration - Harborlight</title><meta name=\"description\" content=\"Configure components, incident templates, and alert channels through the Harborlight status file.\"><meta charset=\"utf-8\"></head><body><header><nav><a href=\"/guide/\">Guide</a> <a href=\"/reference/\">Reference</a> <a href=\"/pricing/\">Pricing</a> <a href=\"/about/\">About</a> <a href=\"/changelog/\">Changelog</a></nav></header><main><h1>Configuration</h1><p>A Harborlight page is described entirely by status.yaml. This part covers the fields you will reach for most.</p><h2>Components</h2><p>Each component has a name and an optional group. Group related components so the page reads cleanly during an incident.</p><h2>Alerts</h2><p>Point an alert channel at email or a webhook. Subscribers choose which components they care about.</p><p>Every field is listed in the <a href=\"/reference/\">reference</a>.</p></main></body></html>\n"
+ },
+ {
+  "scheme": "https",
+  "host": "harborlight.test",
+  "path": "/guide/install/",
+  "status": 200,
+  "headers": {
+   "content-type": "text/html; charset=utf-8"
+  },
+  "body": "<!doctype html><html lang=\"en\"><head><title>Install the CLI - Harborlight</title><meta name=\"description\" content=\"Install the Harborlight command line tool on macOS, Linux, or Windows in under a minute.\"><meta charset=\"utf-8\"></head><body><header><nav><a href=\"/guide/\">Guide</a> <a href=\"/reference/\">Reference</a> <a href=\"/pricing/\">Pricing</a> <a href=\"/about/\">About</a> <a href=\"/changelog/\">Changelog</a></nav></header><main><h1>Install the CLI</h1><p>The Harborlight CLI ships as a single binary with no runtime dependencies. Pick your platform below.</p><h2>macOS and Linux</h2><p>Download the release archive, unpack it, and move the binary onto your PATH. A shell completion script sits beside it.</p><h2>Windows</h2><p>Grab the zip, extract harborlight.exe, and add its folder to PATH.</p><p>Next, publish a page in the <a href=\"/guide/quickstart/\">quickstart</a>.</p></main></body></html>\n"
+ },
+ {
+  "scheme": "https",
+  "host": "harborlight.test",
+  "path": "/guide/quickstart/",
+  "status": 200,
+  "headers": {
+   "content-type": "text/html; charset=utf-8"
+  },
+  "body": "<!doctype html><html lang=\"en\"><head><title>Quickstart - Harborlight</title><meta name=\"description\" content=\"Publish your first Harborlight status page from a single config file in about five minutes.\"><meta charset=\"utf-8\"></head><body><header><nav><a href=\"/guide/\">Guide</a> <a href=\"/reference/\">Reference</a> <a href=\"/pricing/\">Pricing</a> <a href=\"/about/\">About</a> <a href=\"/changelog/\">Changelog</a></nav></header><main><h1>Quickstart</h1><p>This walkthrough takes you from an empty folder to a live page. It assumes you have already installed the CLI.</p><h2>Create a project</h2><p>Run the init command to scaffold a status.yaml with two example components and a friendly default theme.</p><h2>Publish</h2><p>The publish command uploads your page and prints its public URL. Re-run it any time the config changes.</p><p>Ready to tune it? See <a href=\"/guide/configuration/\">configuration</a>.</p></main></body></html>\n"
+ },
+ {
+  "scheme": "https",
+  "host": "harborlight.test",
+  "path": "/reference/",
+  "status": 200,
+  "headers": {
+   "content-type": "text/html; charset=utf-8"
+  },
+  "body": "<!doctype html><html lang=\"en\"><head><title>Reference - Harborlight</title><meta name=\"description\" content=\"The Harborlight reference documents the configuration schema and the command line interface in full.\"><meta charset=\"utf-8\"></head><body><header><nav><a href=\"/guide/\">Guide</a> <a href=\"/reference/\">Reference</a> <a href=\"/pricing/\">Pricing</a> <a href=\"/about/\">About</a> <a href=\"/changelog/\">Changelog</a></nav></header><main><h1>Reference</h1><p>The complete, no-shortcuts description of how Harborlight behaves.</p><ul><li><a href=\"/reference/cli/\">CLI commands</a></li><li><a href=\"/reference/api/\">Read-only HTTP API</a></li></ul><p>New here? The <a href=\"/guide/\">guide</a> is a gentler start.</p></main></body></html>\n"
+ },
+ {
+  "scheme": "https",
+  "host": "harborlight.test",
+  "path": "/reference/api/",
+  "status": 200,
+  "headers": {
+   "content-type": "text/html; charset=utf-8"
+  },
+  "body": "<!doctype html><html lang=\"en\"><head><title>HTTP API reference - Harborlight</title><meta name=\"description\" content=\"Read the current status of any Harborlight page over a small, read-only JSON HTTP interface.\"><meta charset=\"utf-8\"></head><body><header><nav><a href=\"/guide/\">Guide</a> <a href=\"/reference/\">Reference</a> <a href=\"/pricing/\">Pricing</a> <a href=\"/about/\">About</a> <a href=\"/changelog/\">Changelog</a></nav></header><main><h1>HTTP API</h1><p>Every published page exposes a read-only JSON endpoint so you can embed its status elsewhere.</p><h2>Status endpoint</h2><p>A GET returns the overall state plus each component and any open incident. Responses are cached for thirty seconds.</p><p>The <a href=\"/reference/cli/\">CLI reference</a> covers publishing.</p></main></body></html>\n"
+ },
+ {
+  "scheme": "https",
+  "host": "harborlight.test",
+  "path": "/reference/cli/",
+  "status": 200,
+  "headers": {
+   "content-type": "text/html; charset=utf-8"
+  },
+  "body": "<!doctype html><html lang=\"en\"><head><title>CLI reference - Harborlight</title><meta name=\"description\" content=\"Every Harborlight command line subcommand, flag, and exit code, documented with examples.\"><meta charset=\"utf-8\"></head><body><header><nav><a href=\"/guide/\">Guide</a> <a href=\"/reference/\">Reference</a> <a href=\"/pricing/\">Pricing</a> <a href=\"/about/\">About</a> <a href=\"/changelog/\">Changelog</a></nav></header><main><h1>CLI reference</h1><p>The CLI groups its work into a handful of subcommands.</p><h2>init</h2><p>Scaffold a new status.yaml in the current directory.</p><h2>publish</h2><p>Validate the config and upload the rendered page.</p><h2>preview</h2><p>Serve the page locally so you can review changes before publishing.</p><p>See also the <a href=\"/reference/api/\">HTTP API</a>.</p></main></body></html>\n"
+ },
+ {
+  "scheme": "https",
+  "host": "harborlight.test",
+  "path": "/pricing/",
+  "status": 200,
+  "headers": {
+   "content-type": "text/html; charset=utf-8"
+  },
+  "body": "<!doctype html><html lang=\"en\"><head><title>Pricing - Harborlight</title><meta name=\"description\" content=\"Harborlight pricing is flat and public: one price per status page, with every feature included.\"><meta charset=\"utf-8\"></head><body><header><nav><a href=\"/guide/\">Guide</a> <a href=\"/reference/\">Reference</a> <a href=\"/pricing/\">Pricing</a> <a href=\"/about/\">About</a> <a href=\"/changelog/\">Changelog</a></nav></header><main><h1>Pricing</h1><p>One plan, one price, every feature. No seats to count and no surprise overage bills.</p><h2>What is included</h2><p>Unlimited components, incident history, email and webhook alerts, and a custom domain on every page.</p><p>Try it by following the <a href=\"/guide/quickstart/\">quickstart</a>.</p></main></body></html>\n"
+ },
+ {
+  "scheme": "https",
+  "host": "harborlight.test",
+  "path": "/about/",
+  "status": 200,
+  "headers": {
+   "content-type": "text/html; charset=utf-8"
+  },
+  "body": "<!doctype html><html lang=\"en\"><head><title>About Harborlight</title><meta name=\"description\" content=\"Harborlight is a small, independent team building calm, dependable tooling for status communication.\"><meta charset=\"utf-8\"></head><body><header><nav><a href=\"/guide/\">Guide</a> <a href=\"/reference/\">Reference</a> <a href=\"/pricing/\">Pricing</a> <a href=\"/about/\">About</a> <a href=\"/changelog/\">Changelog</a></nav></header><main><h1>About</h1><p>We are a small independent team who got tired of status pages that were harder to run than the systems they described.</p><h2>How we work</h2><p>We ship slowly, keep the product small, and answer our own support email. That is the whole plan.</p><p>Curious what changed lately? Read the <a href=\"/changelog/\">changelog</a>.</p></main></body></html>\n"
+ },
+ {
+  "scheme": "https",
+  "host": "harborlight.test",
+  "path": "/changelog/",
+  "status": 200,
+  "headers": {
+   "content-type": "text/html; charset=utf-8"
+  },
+  "body": "<!doctype html><html lang=\"en\"><head><title>Changelog - Harborlight</title><meta name=\"description\" content=\"A running log of Harborlight releases, from new alert channels to quality-of-life improvements.\"><meta charset=\"utf-8\"></head><body><header><nav><a href=\"/guide/\">Guide</a> <a href=\"/reference/\">Reference</a> <a href=\"/pricing/\">Pricing</a> <a href=\"/about/\">About</a> <a href=\"/changelog/\">Changelog</a></nav></header><main><h1>Changelog</h1><p>Every notable change, newest first.</p><h2>Webhook alerts</h2><p>Alert channels can now post to any HTTPS webhook, so you can route incidents into your own tools.</p><h2>Custom domains</h2><p>Every page can live on a domain you own, with certificates handled for you.</p><p>Full commands live in the <a href=\"/reference/cli/\">CLI reference</a>.</p></main></body></html>\n"
+ }
+]
