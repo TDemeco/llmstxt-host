@@ -272,17 +272,39 @@ export const filePanelCopy = {
 
 // The static removal page. No form and no button: with no accounts there is
 // nothing to authenticate a self serve delete against, so it describes a human
-// reviewed request rather than dressing up a flow that does not exist.
+// reviewed request rather than dressing up a flow that does not exist. The
+// steps split into segments because the design paints the contact address a
+// shade brighter than the words around it.
 export const removalCopy = {
-  heading: "Request removal of a site",
-  whatThisIs:
-    "This service generates an llms.txt from a public crawl of a site, hosts it at a stable address, and rechecks it on a schedule. A generated file is not official and carries no endorsement from the site owner.",
-  howTo:
-    "To have a site and its history removed, email removal@llmstxt.host from an address at that domain, or ask us to verify a DNS TXT record you place. Once we confirm you control the domain, the site and every version we hold are deleted.",
-  reviewed:
-    "A person reviews each request, usually within a few days. There is no account system, so there is no way to prove ownership in the browser, which is why this is handled by hand.",
-  future:
-    "DNS TXT verification is the path that would let an owner claim a site and automate this.",
+  prompt: "~/web $",
+  heading: "$ man llmstxt-removal",
+  whatThis: {
+    label: "WHAT THIS IS",
+    body: "This service generates an llms.txt from a public crawl of your site, hosts it at a stable address, and rechecks it on a schedule. Every file is unofficial and carries no endorsement from you.",
+  },
+  howTo: {
+    label: "HOW TO REMOVE YOUR SITE",
+    intro:
+      "Prove you control the domain, and we delete the site and every version we hold. Two ways:",
+    steps: [
+      {
+        marker: "1.",
+        segments: [
+          { text: "email ", hi: false },
+          { text: "removal@llmstxt.host", hi: true },
+          { text: " from an address at your domain", hi: false },
+        ],
+      },
+      {
+        marker: "2.",
+        segments: [{ text: "or place a DNS TXT record we give you", hi: false }],
+      },
+    ],
+  },
+  notes: {
+    label: "NOTES",
+    body: "A person reviews each request, usually within a few days. There are no accounts, so ownership can't be proven in the browser, which is why this is handled by hand.",
+  },
 };
 
 export function generatedAtText(createdAt: string): string {
