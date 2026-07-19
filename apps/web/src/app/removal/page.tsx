@@ -17,7 +17,7 @@ export default function RemovalPage() {
         <div>
           <div className={eyebrow}>{removalCopy.howTo.label}</div>
           <p className={`mb-4 ${body}`}>{removalCopy.howTo.intro}</p>
-          <CodeBlock>
+          <CodeBlock className="whitespace-pre-wrap break-words">
             {removalCopy.howTo.steps.map((step) => (
               <div key={step.marker}>
                 <span className="text-accent">{step.marker}</span>{" "}
