@@ -157,9 +157,16 @@ Three things worth knowing about submit:
 Read a site's state, including a coarse `generation_state` (`queued`, `running`,
 `ready`, `failed`, or `pending`), its current version metadata, its last check,
 an `enhancement` block that reports how the model pass went (see Model
-enhancement below), and an `update` block that today always reports `current`:
+enhancement below), and an `update` block reporting whether the served file is
+`current` or held as `pending` (the Model enhancement section below has the
+full shape):
 
     curl https://llmstxt.host/api/sites/example.com
+
+The `pending` in `update.state` is not the `pending` in `generation_state`:
+the latter means no version exists yet and the site is waiting on its first
+run, while `update.state` marks a hold on a version that already exists and is
+still being served.
 
 Fetch the current rendered file as `text/plain` (a `404` until the first version
 exists):
@@ -314,6 +321,7 @@ All settings are read from the environment with the defaults below:
 | `PROGRESS_STALE_AFTER_S` | `600` | How long a progress row stays fresh enough to display before a running job shows counts withheld. |
 | `PAGE_CAP` | `100` | Maximum pages a crawl keeps for one site. |
 | `WORKER_CONCURRENCY` | `5` | How many generation jobs one worker process runs at once. |
+| `LLM_UPDATE_PENDING_MAX_HOURS` | `72` | Maximum hours a changed update is held while enhancement keeps failing, before the deterministic file is forced out. Must be positive. |
 
 Model enhancement is off until these are set. It turns on only with a key, both
 model identifiers, and all four positive cost rates present; any gap keeps the
@@ -354,11 +362,16 @@ fresh full recrawl for each, most overdue first. A recheck runs the same
 pipeline the first generation did: crawl, classify, optionally enhance with a
 model, render, lint, then a publish gate that writes a new immutable version
 when the rendered file changed, the generator or pipeline version moved, or the
-enhancement improved on what is already published. When generation inputs are
-unchanged and the current version is fully enhanced, the recheck reuses the
-stored descriptions and manifest and spends nothing on the model. An unchanged
-site refreshes its stored inventory and records a check, but mints no new
-version, so version history stays honest about what changed.
+enhancement improved on what is already published. A recheck whose inputs
+changed but whose enhancement fails holds the current version instead of
+publishing a downgrade, waiting as a pending update until the model recovers
+(see Monitored updates below). A permanent 404, 410, or canonical replacement
+of a page is recorded as loss evidence and no longer degrades the crawl's own
+outcome. When generation inputs are unchanged and the current version is fully
+enhanced, the recheck reuses the stored descriptions and manifest and spends
+nothing on the model. An unchanged site refreshes its stored inventory and
+records a check, but mints no new version, so version history stays honest
+about what changed.
 
 The scheduler is also the recovery path. A site is due the moment it is created,
 so if the submit request could not queue its first run (a brief queue outage
@@ -473,9 +486,40 @@ token ceiling stopped the model), `llm_failed` (the provider could not produce
 usable output), and `truncated_content` (a page was cut before the model saw all
 of it).
 
-The `update` block always reports `state: "current"` today: the file you read is
-the latest the pipeline produced, with nothing held back. Hold and retry states
-belong to monitored update handling and are not part of this release.
+### Monitored updates
+
+On a scheduled recheck, when the crawl inputs changed but the model enhanced
+regeneration cannot produce a good file (the provider failed, or the day's
+budget is spent), the pipeline does not publish the worse deterministic file
+over a better enhanced one. The current version keeps serving instead, and the
+update is held, recorded as an `update_pending` outcome on the check.
+
+The site read endpoint's `update` block reports the hold:
+
+- `state` : `pending` for a held update, `current` for the normal case, where
+  the served file is the latest the pipeline produced.
+- `pending_since` : when the hold opened. Present only while pending.
+- `reason` : why the model could not deliver, `llm_failed` or `budget_hit`.
+  Present only while pending.
+- `next_retry_at` : when the next attempt is scheduled. It reads null while a
+  retry is already queued or running, and null when the site is overdue and no
+  retry has been scheduled yet.
+
+Each retry re-attempts the model, so a provider that recovers publishes a
+fresh enhanced file on the next recheck and clears the hold. Two conditions
+force the deterministic file out even without a recovered model:
+
+- A confirmed permanent loss of a page the served file still links (a 404, a
+  410, or a canonical tag that replaces the page) publishes the deterministic
+  file immediately, because the served file is now wrong.
+- A deadline: the hold is bounded by `LLM_UPDATE_PENDING_MAX_HOURS` (default
+  72). Once the hold has run past that window, the deterministic file
+  publishes and the hold ends.
+
+One honest limit is worth stating plainly: a page that keeps erroring
+transiently but never returns a 404 or 410 holds its site for the full window
+and then falls back, because a failure that only looks transient never proves
+a page is gone.
 
 ### Budgets
 
