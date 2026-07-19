@@ -35,6 +35,8 @@ function siteInfo(overrides: Partial<SiteInfo> = {}): SiteInfo {
     next_check_at: "2026-07-20T00:00:00Z",
     current_version: null,
     last_check: null,
+    enhancement: null,
+    update: { state: "current" },
     ...overrides,
   };
 }
