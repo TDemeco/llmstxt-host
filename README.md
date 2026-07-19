@@ -166,6 +166,28 @@ exists):
 
     curl https://llmstxt.host/api/sites/example.com/llms.txt
 
+Poll live progress while a generation runs. The `state` mirrors the queue and
+the last check (`queued`, `running`, `succeeded`, `degraded`, or `failed`), while
+`phase` and `counters` show where a running crawl is:
+
+    curl https://llmstxt.host/api/sites/example.com/progress
+
+    {
+      "state": "running",
+      "phase": "crawling",
+      "counters": {"discovered": 42, "fetched": 18, "described": 0, "page_cap": 100},
+      "outcome": {"reason": null, "degraded_reason": null},
+      "version_ready": true,
+      "updated_at": "2026-07-18T12:00:00Z"
+    }
+
+Polling contract: call once a second while `state` is `queued` or `running`, and
+stop once it reaches a terminal `succeeded`, `degraded`, or `failed`. The `phase`,
+`counters.page_cap`, and `updated_at` fields are `null` and the count fields are
+`0` whenever the run has no fresh progress to show (claimed but not yet reporting,
+or between runs). `version_ready` is the one boolean that decides whether a
+rendered file exists to show, independent of the current run's state.
+
 ### Configuration
 
 All settings are read from the environment with the defaults below:
@@ -178,6 +200,7 @@ All settings are read from the environment with the defaults below:
 | `MAX_PENDING_JOBS` | `100` | Soft cap on queued and running generation jobs. New submits over the cap get `429`. |
 | `PROBE_DEADLINE_S` | `10` | Time budget for a single probe at submit time. |
 | `PROBE_CONCURRENCY` | `10` | How many submit probes may run at once. A full slate returns `429`. |
+| `PROGRESS_STALE_AFTER_S` | `600` | How long a progress row stays fresh enough to display before a running job shows counts withheld. |
 | `PAGE_CAP` | `100` | Maximum pages a crawl keeps for one site. |
 | `WORKER_CONCURRENCY` | `5` | How many generation jobs one worker process runs at once. |
 

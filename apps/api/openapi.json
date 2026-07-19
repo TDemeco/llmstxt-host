@@ -146,6 +146,138 @@
         "title": "HealthUnavailable",
         "type": "object"
       },
+      "ProgressCounters": {
+        "properties": {
+          "described": {
+            "title": "Described",
+            "type": "integer"
+          },
+          "discovered": {
+            "title": "Discovered",
+            "type": "integer"
+          },
+          "fetched": {
+            "title": "Fetched",
+            "type": "integer"
+          },
+          "page_cap": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page Cap"
+          }
+        },
+        "required": [
+          "discovered",
+          "fetched",
+          "described",
+          "page_cap"
+        ],
+        "title": "ProgressCounters",
+        "type": "object"
+      },
+      "ProgressOutcome": {
+        "properties": {
+          "degraded_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Degraded Reason"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "reason",
+          "degraded_reason"
+        ],
+        "title": "ProgressOutcome",
+        "type": "object"
+      },
+      "ProgressResponse": {
+        "properties": {
+          "counters": {
+            "$ref": "#/components/schemas/ProgressCounters"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/ProgressOutcome"
+          },
+          "phase": {
+            "anyOf": [
+              {
+                "enum": [
+                  "queued",
+                  "crawling",
+                  "describing",
+                  "assembling",
+                  "finishing"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Phase"
+          },
+          "state": {
+            "enum": [
+              "queued",
+              "running",
+              "succeeded",
+              "degraded",
+              "failed"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          },
+          "version_ready": {
+            "title": "Version Ready",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "state",
+          "phase",
+          "counters",
+          "outcome",
+          "version_ready",
+          "updated_at"
+        ],
+        "title": "ProgressResponse",
+        "type": "object"
+      },
       "SiteInfo": {
         "properties": {
           "check_interval_s": {
@@ -601,6 +733,55 @@
           }
         },
         "summary": "Get Llms Txt"
+      }
+    },
+    "/api/sites/{host}/progress": {
+      "get": {
+        "operationId": "get_progress_api_sites__host__progress_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "title": "Host",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProgressResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Progress"
       }
     }
   }

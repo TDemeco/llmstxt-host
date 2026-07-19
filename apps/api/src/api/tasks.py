@@ -1,11 +1,12 @@
 import logging
+from datetime import timedelta
 from typing import Any, cast
 from urllib.parse import urlsplit
 
 import procrastinate
 import sqlalchemy.exc
 from procrastinate import JobContext, RetryStrategy, exceptions, jobs
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from api.config import Settings
@@ -20,7 +21,8 @@ from api.enhancement import (
     unattempted_enhancement_detail,
 )
 from api.llm_runner import LLMRunner
-from api.orm import Site, Version, utcnow
+from api.orm import JobProgress, Site, Version, utcnow
+from api.progress import JOB_RETENTION_HOURS, ProgressWriter
 from api.store import (
     GenerationBaseline,
     RunResult,
@@ -74,18 +76,19 @@ async def defer_run_pipeline(app: procrastinate.App, site_id: int) -> bool:
 
 @app.task(
     name="run_pipeline",
+    pass_context=True,
     retry=RetryStrategy(
         max_attempts=1,
         retry_exceptions=(sqlalchemy.exc.OperationalError, sqlalchemy.exc.InterfaceError),
     ),
-    pass_context=True,
 )
 async def run_pipeline(context: JobContext, site_id: int) -> None:
     """Crawl one site, render its llms.txt, enhance it when a model is
     configured, and close the run out into a version, an inventory refresh, and
     a check row. Every ending, success or failure, lands through close_run so the
     schedule always advances. The job identifier threads through so every model
-    call this run makes is attributable to it."""
+    call this run makes is attributable to it, and the progress writer mirrors
+    each phase into the job_progress row along the way."""
     engine = get_engine()
     site = await _load_site(engine, site_id)
     if site is None:
@@ -99,17 +102,24 @@ async def run_pipeline(context: JobContext, site_id: int) -> None:
     # The describe text bound is the fetch truncation ceiling too, so a page's
     # stored text and the text sent to the model come from one cut.
     limits = CrawlLimits(page_cap=settings.page_cap, truncate_chars=settings.llm_describe_text_chars)
+    writer = ProgressWriter(engine, job_id, site_id, settings.page_cap)
+    await writer.begin()
     try:
         fetcher = Fetcher(limits)
         try:
-            crawl_result = await crawl(site.root_url, limits, fetcher=fetcher)
+            crawl_result = await crawl(
+                site.root_url, limits, fetcher=fetcher, on_progress=writer.on_progress
+            )
         finally:
             await fetcher.aclose()
+        await writer.mark("assembling")
         run = await _evaluate(engine, settings, site, crawl_result, job_id)
     except Exception:
         logger.exception("run_pipeline crashed for site %s", site_id)
         run = _failed_run("failed", "internal", job_id, None)
-    await close_run(engine, site_id, run, started_at=started)
+    await writer.mark("finishing")
+    result = await close_run(engine, site_id, run, started_at=started)
+    await writer.terminal(result)
 
 
 async def _load_site(engine: AsyncEngine, site_id: int) -> Site | None:
@@ -415,16 +425,33 @@ async def retry_stalled_jobs(context: JobContext, timestamp: int) -> None:
             logger.exception("could not retry stalled job %s", job.id)
 
 
+# Finished queue jobs and the progress rows they wrote age out on the same
+# window, so both clear together. The window lives in api.progress next to the
+# writer that stamps those rows.
+
+
 @app.periodic(cron="30 3 * * *")
 @app.task(queueing_lock="remove_old_jobs", pass_context=True)
 async def remove_old_jobs(context: JobContext, timestamp: int) -> None:
-    """Finished jobs are table rows and nothing deletes them by default."""
+    """Finished jobs are table rows and nothing deletes them by default, and the
+    progress rows those jobs wrote outlive them, so sweep both."""
     await context.app.job_manager.delete_old_jobs(
-        nb_hours=72,
+        nb_hours=JOB_RETENTION_HOURS,
         include_failed=True,
         include_cancelled=True,
         include_aborted=True,
     )
+    await _sweep_progress(get_engine())
+
+
+async def _sweep_progress(engine: AsyncEngine) -> None:
+    # Its own short transaction after the queue delete, so a slow delete here
+    # never holds a lock across the queue sweep. func.now() is the database
+    # clock, matching how the rows are stamped.
+    async with AsyncSession(engine) as session:
+        async with session.begin():
+            cutoff = func.now() - timedelta(hours=JOB_RETENTION_HOURS)
+            await session.execute(delete(JobProgress).where(JobProgress.updated_at < cutoff))
 
 
 @app.periodic(cron=SCHEDULER_CRON)

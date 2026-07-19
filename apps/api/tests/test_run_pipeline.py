@@ -10,7 +10,7 @@ from test_discover import routed_fetcher
 
 from api import tasks
 from api.config import Settings
-from api.orm import Check, LlmCall, Page, Site, Version, utcnow
+from api.orm import Check, JobProgress, LlmCall, Page, Site, Version, utcnow
 from api.store import close_run
 from llmstxt_core.assemble import render
 from llmstxt_core.classify import classify
@@ -95,6 +95,15 @@ async def last_check(engine, site_id):
         ).scalar_one()
 
 
+async def progress_row(engine, site_id):
+    async with AsyncSession(engine) as session:
+        return (
+            await session.execute(
+                select(JobProgress).where(JobProgress.site_id == site_id)
+            )
+        ).scalar_one_or_none()
+
+
 # --- tests ------------------------------------------------------------------
 
 async def test_full_run_lands_version_one_with_pages(engine, monkeypatch):
@@ -164,6 +173,9 @@ async def test_identity_drift_fails_and_preserves_state(engine, monkeypatch):
     assert check.outcome == "failed"
     assert check.reason == "identity_drift"
     assert check.detail["observed_host"] == "evil.test"
+    row = await progress_row(engine, site_id)
+    assert row is not None
+    assert row.phase == "failed"
 
 
 async def test_drift_within_registrable_domain_publishes(engine, monkeypatch):
@@ -205,6 +217,9 @@ async def test_crash_records_failed_internal(engine, monkeypatch):
     async with AsyncSession(engine) as session:
         site = await session.get(Site, site_id)
     assert site.next_check_at > utcnow()
+    row = await progress_row(engine, site_id)
+    assert row is not None
+    assert row.phase == "failed"
 
 
 async def test_pre_superseded_skips_the_crawl(engine, monkeypatch):
@@ -503,3 +518,9 @@ async def test_submit_then_run_then_recheck_end_to_end(engine, monkeypatch):
     rows = await versions(engine, site_id)
     assert [v.number for v in rows] == [1, 2]
     assert rows[1].rendered_text != rows[0].rendered_text
+
+    # job_progress phase differs from check.outcome: a clean publish with no
+    # reason lands here as succeeded, not degraded.
+    row = await progress_row(engine, site_id)
+    assert row is not None
+    assert row.phase == "succeeded"

@@ -7,10 +7,11 @@ import psycopg
 import pytest
 import sqlalchemy.exc
 from procrastinate.testing import InMemoryConnector
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api import tasks
-from api.orm import Site, utcnow
+from api.orm import JobProgress, Site, utcnow
 
 
 def test_run_pipeline_only_retries_transient_db_errors():
@@ -62,19 +63,54 @@ async def test_stalled_sweep_retries_every_stalled_job():
     assert retried == stalled
 
 
-async def test_retention_deletes_terminal_states():
+async def test_retention_deletes_terminal_states(monkeypatch):
     kwargs_seen = {}
 
     class FakeManager:
         async def delete_old_jobs(self, **kwargs):
             kwargs_seen.update(kwargs)
 
+    # This test owns the queue path only. The progress sweep runs against a real
+    # database and has its own test, so stub it out here.
+    async def no_sweep(engine):
+        return None
+
+    monkeypatch.setattr(tasks, "_sweep_progress", no_sweep)
     context = SimpleNamespace(app=SimpleNamespace(job_manager=FakeManager()))
     await tasks.app.tasks["api.tasks.remove_old_jobs"].func(context, timestamp=0)
     assert kwargs_seen["nb_hours"] == 72
     assert kwargs_seen["include_failed"] is True
     assert kwargs_seen["include_cancelled"] is True
     assert kwargs_seen["include_aborted"] is True
+
+
+async def test_sweep_progress_deletes_only_rows_past_the_window(engine):
+    # One stale row and one fresh one under the same site. The stale row is
+    # stamped 100 hours back, past the 72 hour window, so the sweep takes it and
+    # leaves the fresh one.
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        async with session.begin():
+            site = Site(host="sweep.test", root_url="https://sweep.test/", next_check_at=utcnow())
+            session.add(site)
+        async with session.begin():
+            session.add_all(
+                [
+                    JobProgress(
+                        job_id=1,
+                        site_id=site.id,
+                        phase="succeeded",
+                        page_cap=25,
+                        updated_at=utcnow() - timedelta(hours=100),
+                    ),
+                    JobProgress(job_id=2, site_id=site.id, phase="crawling", page_cap=25),
+                ]
+            )
+
+    await tasks._sweep_progress(engine)
+
+    async with AsyncSession(engine) as session:
+        remaining = list((await session.execute(select(JobProgress.job_id))).scalars())
+    assert remaining == [2]
 
 
 @pytest.mark.parametrize(

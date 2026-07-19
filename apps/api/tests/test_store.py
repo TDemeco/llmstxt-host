@@ -12,6 +12,7 @@ from api import store
 from api.enhancement import RenderCandidate
 from api.orm import Check, Page, Site, Version, utcnow
 from api.store import (
+    CloseoutResult,
     RunResult,
     canonical_host,
     close_run,
@@ -856,3 +857,82 @@ def test_canonical_host_table():
     assert canonical_host("2001:db8::443") == "2001:db8::443"
     assert canonical_host("site.test.") == "site.test"
     assert canonical_host("site.test") == "site.test"
+
+
+# --- close_run return value -------------------------------------------------
+
+
+async def test_superseded_twin_returns_superseded_result(engine):
+    site_id = await new_site(engine)
+    await close_run(engine, site_id, make_run(text="one"), started_at=utcnow())
+    pages_before = await page_rows(engine, site_id)
+    checks_before = len(await checks(engine, site_id))
+
+    # next_check_at is still in the future, so the twin bails without writing.
+    result = await close_run(engine, site_id, make_run(text="two"), started_at=utcnow())
+
+    assert result == CloseoutResult("superseded")
+    assert [v.number for v in await versions(engine, site_id)] == [1]
+    assert await page_rows(engine, site_id) == pages_before
+    assert len(await checks(engine, site_id)) == checks_before
+
+
+async def test_first_run_returns_committed_changed(engine):
+    site_id = await new_site(engine)
+    result = await close_run(engine, site_id, make_run(text="one"), started_at=utcnow())
+
+    assert result == CloseoutResult("committed", "changed", None)
+    assert [v.number for v in await versions(engine, site_id)] == [1]
+
+
+async def test_identical_recheck_returns_committed_unchanged(engine):
+    site_id = await new_site(engine)
+    await close_run(engine, site_id, make_run(text="same"), started_at=utcnow())
+    await backdate(engine, site_id)
+    result = await close_run(engine, site_id, make_run(text="same"), started_at=utcnow())
+
+    assert result == CloseoutResult("committed", "unchanged", None)
+    assert [v.number for v in await versions(engine, site_id)] == [1]
+
+
+async def test_degraded_truncated_publish_then_recheck_return_reason(engine):
+    site_id = await new_site(engine)
+    first = await close_run(
+        engine, site_id,
+        make_run(outcome="succeeded_degraded", reason="truncated_content", text="big"),
+        started_at=utcnow(),
+    )
+    assert first == CloseoutResult("committed", "changed", "truncated_content")
+
+    await backdate(engine, site_id)
+    again = await close_run(
+        engine, site_id,
+        make_run(outcome="succeeded_degraded", reason="truncated_content", text="big"),
+        started_at=utcnow(),
+    )
+    assert again == CloseoutResult("committed", "unchanged", "truncated_content")
+
+
+async def test_render_invalid_returns_committed_failed(engine):
+    site_id = await new_site(engine)
+    result = await close_run(
+        engine, site_id, failed_run(outcome="render_invalid"), started_at=utcnow()
+    )
+
+    assert result == CloseoutResult("committed", "failed", "render_invalid")
+    assert await versions(engine, site_id) == []
+    assert await pages(engine, site_id) == []
+
+
+async def test_partial_crawl_over_version_returns_committed_failed(engine):
+    site_id = await new_site(engine)
+    await close_run(engine, site_id, make_run(text="one"), started_at=utcnow())
+    await backdate(engine, site_id)
+    result = await close_run(
+        engine, site_id,
+        make_run(outcome="succeeded_degraded", reason="partial_crawl", text="two"),
+        started_at=utcnow(),
+    )
+
+    assert result == CloseoutResult("committed", "failed", "partial_crawl")
+    assert [v.number for v in await versions(engine, site_id)] == [1]
