@@ -1,0 +1,165 @@
+// Human sentences for every reason the API can hand back. Each vocabulary is a
+// separate exhaustive map, so a literal added upstream fails typechecking and
+// the tests until copy exists for it. The lookup helpers take the reason as a
+// plain string (that is how it arrives in the generated schema) and fall back
+// to a safe generic sentence, so an unmapped reason never renders as undefined.
+
+type SubmitErrorReason =
+  | "invalid_url"
+  | "unsupported_scheme"
+  | "userinfo"
+  | "forbidden_port"
+  | "blocked_address"
+  | "upstream_unreachable"
+  | "root_error"
+  | "probe_timeout"
+  | "at_capacity"
+  | "queue_unavailable";
+
+export const submitErrorCopy: Record<SubmitErrorReason, string> = {
+  invalid_url: "That does not look like a valid web address. Please check it and try again.",
+  unsupported_scheme: "Only http and https addresses can be tracked. Please enter one of those.",
+  userinfo: "Please remove the username or password from the address before submitting it.",
+  forbidden_port: "That address uses a port we cannot track. Please submit the site on its standard address.",
+  blocked_address: "That address resolves to a location we cannot reach from here. Please try a public website.",
+  upstream_unreachable: "We could not reach that site just now. Please check the address or try again in a moment.",
+  root_error: "The site answered with an error, so we could not start tracking it. Please try again later.",
+  probe_timeout: "The site took too long to respond. Please try again in a little while.",
+  at_capacity: "We are handling a lot of requests right now. Please try again in a few minutes.",
+  queue_unavailable: "We could not queue the site just now, but we will keep trying. Please check back shortly.",
+};
+
+export function submitErrorText(reason: string): string {
+  return (
+    submitErrorCopy[reason as SubmitErrorReason] ??
+    "The site could not be submitted. Please try again."
+  );
+}
+
+// The visible words on the home page submit form. Kept here so the one place
+// that owns product copy stays the one place, and components never inline it.
+export const submitFormCopy = {
+  heading: "Generate an llms.txt for any website",
+  tagline: "Paste a URL. We crawl the site, build a clean llms.txt, and keep it current as the site changes.",
+  inputLabel: "Website address",
+  placeholder: "example.com",
+  button: "Generate",
+  submitting: "Working",
+};
+
+// The step labels for the live progress view. Same home as the rest of the
+// product copy so a component never spells these out inline.
+export const progressStepCopy = {
+  submitted: "Submitted",
+  crawling: "Crawling",
+  describing: "Describing",
+  assembling: "Assembling",
+  done: "Done",
+} as const;
+
+// Shown while a run is live but the backend has not reported a phase yet.
+export const progressWorkingText = "Working";
+
+// The crawl step's live line. It carries the fetched count against the number of
+// pages found so it keeps moving while pages come down, well after discovery
+// settles. The cap only earns a mention once more pages are found than the crawl
+// will fetch, since below that it never binds.
+export function crawlCountText(fetched: number, discovered: number, cap: number | null): string {
+  const pages = discovered === 1 ? "page" : "pages";
+  const line = `fetched ${fetched} of ${discovered} ${pages} found`;
+  return cap !== null && discovered > cap ? `${line}, capped at ${cap}` : line;
+}
+
+type JobFailureReason =
+  | "unreachable"
+  | "robots_disallowed"
+  | "no_html"
+  | "timeout_budget"
+  | "render_invalid"
+  | "identity_drift"
+  | "internal"
+  | "robots_server_error"
+  | "robots_unreachable"
+  | "partial_crawl";
+
+export const jobFailureCopy: Record<JobFailureReason, string> = {
+  unreachable: "We could not reach the site while checking it. We will try again automatically.",
+  // The site's own rules ask crawlers to stay out, so this is a policy denial,
+  // not an outage on their end.
+  robots_disallowed: "The site's robots rules ask crawlers not to visit it, so we cannot generate a file for it.",
+  no_html: "We reached the site but found no readable HTML pages to work from.",
+  timeout_budget: "The site took too long to crawl within our time budget. We will try again automatically.",
+  render_invalid: "We could not build a valid file from the site's pages this time.",
+  identity_drift: "The site now points somewhere different from what we first tracked, so we paused updates to be safe.",
+  internal: "Something went wrong on our side while processing the site. We will try again automatically.",
+  // The next two are the site's robots file misbehaving, which is infrastructure
+  // trouble rather than a deliberate block, so they read differently from the
+  // policy denial above.
+  robots_server_error: "The site's robots file returned a server error, so we held off crawling. We will try again automatically.",
+  robots_unreachable: "We could not load the site's robots file, so we held off crawling. We will try again automatically.",
+  partial_crawl: "We could only crawl part of the site this time, so the update did not finish. We will try again automatically.",
+};
+
+export function jobFailureText(reason: string): string {
+  return (
+    jobFailureCopy[reason as JobFailureReason] ??
+    "The site could not be processed this time. We will try again automatically."
+  );
+}
+
+type DegradedReason = "partial_crawl" | "truncated_content" | "llm_failed" | "budget_hit";
+
+export const degradedCopy: Record<DegradedReason, string> = {
+  partial_crawl: "Some of the site could not be crawled, so this file may not cover every page.",
+  truncated_content: "Some pages were long and had to be shortened, so a few descriptions may be less detailed.",
+  llm_failed: "Description enhancement was unavailable this time, so some descriptions come straight from the page text.",
+  budget_hit: "The enhancement budget was reached, so some descriptions come straight from the page text.",
+};
+
+export function degradedText(reason: string): string {
+  return (
+    degradedCopy[reason as DegradedReason] ??
+    "This file was generated with some limitations, so parts of it may be less complete."
+  );
+}
+
+// The site page shows one plain state at a time before a file exists: a run in
+// progress, a run that failed, a finished file, or a site we do not track yet.
+// The words live here with the rest of the product copy.
+export const siteCopy = {
+  notFoundHeading: "We are not tracking that site yet",
+  notFoundBody: "Head back and enter its address to start generating an llms.txt for it.",
+  notFoundHomeLink: "Back to the start",
+  readyHeading: "This site's llms.txt is ready",
+  readyBody: "The generated file lives at its stable address.",
+  readyLinkLabel: "Open the raw llms.txt",
+  retryLabel: "Try again",
+  reconnectingHint: "Connection hiccup, retrying.",
+  retryHint: "You can start another run now instead of waiting for the next automatic attempt.",
+  // A robots block is the site's own choice, so retrying only helps once that
+  // choice changes. The wording says so rather than promising a fresh attempt.
+  retryHintPolicy: "If the site later allows crawlers, you can start another run here.",
+};
+
+// The banner shown when someone resubmits a site we already track. Formatted in
+// UTC so the sentence reads the same wherever the server renders it.
+export function trackedNoticeText(nextCheckAt: string): string {
+  const formatted = new Intl.DateTimeFormat("en-US", {
+    dateStyle: "medium",
+    timeStyle: "short",
+    timeZone: "UTC",
+  }).format(new Date(nextCheckAt));
+  return `We already track this site. The next check is scheduled for ${formatted} UTC.`;
+}
+
+export type EnhancementState = "none" | "partial" | "full";
+
+// Read optionally off the site response. Absent before the enhancement feature ships.
+export type Enhancement = { state: EnhancementState };
+
+export const enhancementCopy: Record<EnhancementState, string> = {
+  partial: "Some page descriptions could not be enhanced, so they use text extracted directly from the site.",
+  none: "This file was generated without model enhancement, so all descriptions come straight from the pages.",
+  // A fully enhanced file needs no warning. The absence of a message is the signal.
+  full: "",
+};
