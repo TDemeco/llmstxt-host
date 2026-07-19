@@ -2,7 +2,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { components } from "@/lib/api/schema";
-import { checkNowCopy, degradedCopy, filePanelCopy, siteCopy } from "@/lib/copy";
+import { checkNowCopy, degradedCopy, filePanelCopy, siteCopy, thinContentCopy } from "@/lib/copy";
 
 import SitePage from "./page";
 
@@ -104,7 +104,10 @@ describe("SitePage", () => {
   it("falls back to the raw link when the file text comes back empty", async () => {
     getMock.mockImplementation((path: string) => {
       if (path === "/api/sites/{host}") {
-        return Promise.resolve({ data: siteInfo(), response: { status: 200 } });
+        return Promise.resolve({
+          data: siteInfo({ current_version: versionInfo({ thin_share: 0.8 }) }),
+          response: { status: 200 },
+        });
       }
       return Promise.resolve({ data: null, response: { status: 502 } });
     });
@@ -121,6 +124,38 @@ describe("SitePage", () => {
     );
     // No empty panel: without file text there is nothing to copy or download.
     expect(container.querySelector("pre")).toBeNull();
+    // A thin site would earn the notice, but with no visible file to caveat the
+    // fallback branch leaves it off.
+    expect(screen.queryByText(thinContentCopy.heading)).not.toBeInTheDocument();
+  });
+
+  it("flags a thin site but leaves a text rich one unmarked", async () => {
+    getMock.mockImplementation((path: string) => {
+      if (path === "/api/sites/{host}") {
+        return Promise.resolve({
+          data: siteInfo({ current_version: versionInfo({ thin_share: 0.4 }) }),
+          response: { status: 200 },
+        });
+      }
+      return Promise.resolve({ data: "# Docs\n", response: { status: 200 } });
+    });
+
+    const { unmount } = render(await SitePage(pageProps("example.com")));
+    expect(screen.queryByText(thinContentCopy.heading)).not.toBeInTheDocument();
+    unmount();
+
+    getMock.mockImplementation((path: string) => {
+      if (path === "/api/sites/{host}") {
+        return Promise.resolve({
+          data: siteInfo({ current_version: versionInfo({ thin_share: 0.8 }) }),
+          response: { status: 200 },
+        });
+      }
+      return Promise.resolve({ data: "# Docs\n", response: { status: 200 } });
+    });
+
+    render(await SitePage(pageProps("example.com")));
+    expect(screen.getByText(thinContentCopy.heading)).toBeInTheDocument();
   });
 
   it("turns a 404 into a funnel with a prefilled submit form", async () => {

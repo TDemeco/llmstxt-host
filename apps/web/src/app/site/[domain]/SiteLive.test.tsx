@@ -2,15 +2,16 @@ import { cleanup, render, screen, waitFor, within } from "@testing-library/react
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { filePanelCopy } from "@/lib/copy";
 import type { components } from "@/lib/api/schema";
 import {
   checkCooldownText,
   checkNowCopy,
+  filePanelCopy,
   jobFailureCopy,
   progressStepCopy,
   siteCopy,
   submitErrorText,
+  thinContentCopy,
 } from "@/lib/copy";
 import type { SiteProgress } from "@/lib/useSiteProgress";
 
@@ -402,5 +403,39 @@ describe("SiteLive", () => {
 
     await user.click(screen.getByRole("button", { name: checkNowCopy.button }));
     expect(await screen.findByText(checkNowCopy.generic)).toBeInTheDocument();
+  });
+
+  it("flags a thin site but leaves a text rich one unmarked", async () => {
+    const textRich: VersionInfo = {
+      number: 1,
+      created_at: "2026-07-18T12:00:00Z",
+      generator_version: "1.0.0",
+      trigger: "submit",
+      degraded_reason: null,
+      thin_share: 0.4,
+    };
+    getMock.mockImplementation((path: string) => {
+      if (path === "/api/sites/{host}") {
+        return Promise.resolve({ data: siteInfo({ current_version: textRich }) });
+      }
+      return Promise.resolve({ data: "# Docs" });
+    });
+    useSiteProgressMock.mockReturnValue(siteProgress({ versionReady: true }));
+    const { unmount } = render(<SiteLive host="example.com" initialSite={siteInfo()} />);
+
+    expect(await screen.findByText("# Docs")).toBeInTheDocument();
+    expect(screen.queryByText(thinContentCopy.heading)).not.toBeInTheDocument();
+    unmount();
+
+    const thin: VersionInfo = { ...textRich, thin_share: 0.8 };
+    getMock.mockImplementation((path: string) => {
+      if (path === "/api/sites/{host}") {
+        return Promise.resolve({ data: siteInfo({ current_version: thin }) });
+      }
+      return Promise.resolve({ data: "# Docs" });
+    });
+    render(<SiteLive host="example.com" initialSite={siteInfo()} />);
+
+    expect(await screen.findByText(thinContentCopy.heading)).toBeInTheDocument();
   });
 });

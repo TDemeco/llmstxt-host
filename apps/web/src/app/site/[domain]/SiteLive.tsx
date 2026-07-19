@@ -7,6 +7,7 @@ import { FilePanel } from "@/components/FilePanel";
 import { OutcomeNotice } from "@/components/OutcomeNotice";
 import { ProgressStepper } from "@/components/ProgressStepper";
 import { RawFileFallback } from "@/components/RawFileFallback";
+import { ThinContentNotice } from "@/components/ThinContentNotice";
 import { VersionTimeline } from "@/components/VersionTimeline";
 import { api } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
@@ -90,6 +91,7 @@ export function ReadyFileView({ host, initialSite, initialFileText }: ReadyFileV
     return (
       <div className="flex w-full flex-col gap-8">
         <FilePanel site={loaded.site} fileText={loaded.fileText} />
+        <ThinContentNotice thinShare={loaded.site.current_version?.thin_share} />
         <CheckNow host={host} onChecked={() => setRefreshKey((n) => n + 1)} />
         {number !== undefined ? <CuratedSections host={host} number={number} /> : null}
         <VersionTimeline key={refreshKey} host={host} />
