@@ -60,13 +60,14 @@ export const progressStepCopy = {
 // Shown while a run is live but the backend has not reported a phase yet.
 export const progressWorkingText = "Working";
 
-// The crawl step's live line. Before a page cap is known we just report the
-// count, otherwise we say how far the crawl will reach.
-export function crawlCountText(found: number, cap: number | null): string {
-  const pages = found === 1 ? "page" : "pages";
-  return cap === null
-    ? `found ${found} ${pages}`
-    : `found ${found} ${pages}, fetching up to ${cap}`;
+// The crawl step's live line. It carries the fetched count against the number of
+// pages found so it keeps moving while pages come down, well after discovery
+// settles. The cap only earns a mention once more pages are found than the crawl
+// will fetch, since below that it never binds.
+export function crawlCountText(fetched: number, discovered: number, cap: number | null): string {
+  const pages = discovered === 1 ? "page" : "pages";
+  const line = `fetched ${fetched} of ${discovered} ${pages} found`;
+  return cap !== null && discovered > cap ? `${line}, capped at ${cap}` : line;
 }
 
 type JobFailureReason =

@@ -122,7 +122,7 @@ export function ProgressStepper({ state, phase, counters }: ProgressStepperProps
                 </span>
                 {showCount ? (
                   <span className="text-neutral-500 dark:text-neutral-400">
-                    {crawlCountText(counters.discovered, counters.page_cap)}
+                    {crawlCountText(counters.fetched, counters.discovered, counters.page_cap)}
                   </span>
                 ) : null}
               </li>

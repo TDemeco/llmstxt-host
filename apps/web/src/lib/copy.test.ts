@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  crawlCountText,
   degradedCopy,
   degradedText,
   enhancementCopy,
@@ -9,6 +10,24 @@ import {
   submitErrorCopy,
   submitErrorText,
 } from "./copy";
+
+describe("crawl count copy", () => {
+  it("reports the fetched count against the pages found mid crawl", () => {
+    expect(crawlCountText(8, 12, 30)).toBe("fetched 8 of 12 pages found");
+  });
+  it("uses the singular page when exactly one is found", () => {
+    expect(crawlCountText(1, 1, 30)).toBe("fetched 1 of 1 page found");
+  });
+  it("mentions the cap when more pages are found than the crawl will fetch", () => {
+    expect(crawlCountText(22, 50, 30)).toBe("fetched 22 of 50 pages found, capped at 30");
+  });
+  it("drops the cap clause when the cap is not known yet", () => {
+    expect(crawlCountText(3, 5, null)).toBe("fetched 3 of 5 pages found");
+  });
+  it("renders sensibly while every counter is still zero", () => {
+    expect(crawlCountText(0, 0, 30)).toBe("fetched 0 of 0 pages found");
+  });
+});
 
 describe("submit error copy", () => {
   const reasons = [

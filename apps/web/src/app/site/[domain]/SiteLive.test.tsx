@@ -66,7 +66,7 @@ describe("SiteLive", () => {
 
     const steps = within(screen.getByRole("list"));
     expect(steps.getByText(progressStepCopy.crawling)).toBeInTheDocument();
-    expect(screen.getByText("found 3 pages, fetching up to 30")).toBeInTheDocument();
+    expect(screen.getByText("fetched 0 of 3 pages found")).toBeInTheDocument();
   });
 
   it("explains a terminal failure and offers a working retry that resubmits the root url", async () => {

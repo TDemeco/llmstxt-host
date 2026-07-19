@@ -22,12 +22,12 @@ function steps() {
 afterEach(cleanup);
 
 describe("ProgressStepper", () => {
-  it("shows the phase steps with the crawl count as pages are found", () => {
+  it("shows the phase steps with the fetched count climbing against the pages found", () => {
     render(
       <ProgressStepper
         state="running"
         phase="crawling"
-        counters={counters({ discovered: 12, page_cap: 30 })}
+        counters={counters({ fetched: 8, discovered: 12, page_cap: 30 })}
       />,
     );
 
@@ -35,7 +35,7 @@ describe("ProgressStepper", () => {
     expect(steps().getByText(progressStepCopy.crawling)).toBeInTheDocument();
     expect(steps().getByText(progressStepCopy.assembling)).toBeInTheDocument();
     expect(steps().getByText(progressStepCopy.done)).toBeInTheDocument();
-    expect(screen.getByText("found 12 pages, fetching up to 30")).toBeInTheDocument();
+    expect(screen.getByText("fetched 8 of 12 pages found")).toBeInTheDocument();
   });
 
   it("says page in the singular when exactly one is found", () => {
@@ -43,23 +43,23 @@ describe("ProgressStepper", () => {
       <ProgressStepper
         state="running"
         phase="crawling"
-        counters={counters({ discovered: 1, page_cap: 30 })}
+        counters={counters({ fetched: 1, discovered: 1, page_cap: 30 })}
       />,
     );
 
-    expect(screen.getByText("found 1 page, fetching up to 30")).toBeInTheDocument();
+    expect(screen.getByText("fetched 1 of 1 page found")).toBeInTheDocument();
   });
 
-  it("tolerates the discovered count exceeding the page cap", () => {
+  it("mentions the cap when more pages are found than the crawl will fetch", () => {
     render(
       <ProgressStepper
         state="running"
         phase="crawling"
-        counters={counters({ discovered: 50, page_cap: 30 })}
+        counters={counters({ fetched: 22, discovered: 50, page_cap: 30 })}
       />,
     );
 
-    expect(screen.getByText("found 50 pages, fetching up to 30")).toBeInTheDocument();
+    expect(screen.getByText("fetched 22 of 50 pages found, capped at 30")).toBeInTheDocument();
   });
 
   it("drops the cap clause when the page cap is not known yet", () => {
@@ -67,12 +67,12 @@ describe("ProgressStepper", () => {
       <ProgressStepper
         state="running"
         phase="crawling"
-        counters={counters({ discovered: 5, page_cap: null })}
+        counters={counters({ fetched: 3, discovered: 5, page_cap: null })}
       />,
     );
 
-    expect(screen.getByText("found 5 pages")).toBeInTheDocument();
-    expect(screen.queryByText(/fetching up to/)).not.toBeInTheDocument();
+    expect(screen.getByText("fetched 3 of 5 pages found")).toBeInTheDocument();
+    expect(screen.queryByText(/capped at/)).not.toBeInTheDocument();
   });
 
   it("omits the describe step without a describe signal", () => {
