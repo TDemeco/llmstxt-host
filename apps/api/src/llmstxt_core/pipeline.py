@@ -30,7 +30,7 @@ GENERATOR_VERSION = "gen-1"
 # prompts, input truncation, response schemas, and their bounds. A change to any
 # of those invalidates cached descriptions and marks a new provenance, so bump
 # this by hand alongside the change.
-PIPELINE_VERSION = "pipe-1"
+PIPELINE_VERSION = "pipe-2"
 
 _SECTION_NAMES = {
     "docs": "Documentation",

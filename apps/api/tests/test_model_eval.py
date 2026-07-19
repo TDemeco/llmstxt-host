@@ -502,7 +502,7 @@ async def test_same_model_across_modes_both_dispatch(engine, monkeypatch):
         def __init__(self, *args, **kwargs) -> None:
             pass
 
-        async def run(self, *, site_id, job_id, operation):
+        async def run(self, *, site_id, job_id, operation, reserve_tokens=0, reserve_micros=0):
             dispatched.append(job_id)
             value = ParsedDescriptions(
                 valid={url: "A model written description with plenty of detail here."},

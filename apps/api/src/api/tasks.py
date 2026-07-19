@@ -209,7 +209,7 @@ _EMPTY_PASS = DescriptionPass(
     generated_count=0,
     fallback_urls=frozenset(),
     reasons=(),
-    halted=False,
+    provider_halted=False,
 )
 
 

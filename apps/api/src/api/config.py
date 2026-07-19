@@ -40,7 +40,13 @@ class Settings(BaseSettings):
     llm_describe_text_chars: int = Field(default=6000, gt=0)
     llm_describe_batch_size: int = Field(default=10, gt=0, le=10)
     llm_describe_output_tokens: int = Field(default=1200, gt=0)
-    llm_synthesize_output_tokens: int = Field(default=4096, gt=0)
+    # Synthesis output has to echo every placed URL back into ordered sections
+    # and carry the model's own reasoning, so its size grows with the number of
+    # eligible pages. A large docs site needs roughly ten thousand output
+    # tokens, and 4096 truncated those runs into the deterministic fallback. The
+    # token reserve for each job scales its synthesis slice with this value on
+    # its own, and a small site leaves the extra room unused.
+    llm_synthesize_output_tokens: int = Field(default=16000, gt=0)
     llm_generation_token_budget: int = Field(default=120000, gt=0)
     llm_daily_budget_micros: int = Field(default=0, ge=0)
     llm_describe_input_micros_per_million: int = Field(default=0, ge=0)

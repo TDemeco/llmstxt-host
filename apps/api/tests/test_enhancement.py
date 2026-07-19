@@ -13,15 +13,16 @@ from api.description_cache import (
 )
 from api.enhancement import (
     DescriptionPass,
+    _synthesize_operation,
     build_enhancement_detail,
     describe_pages,
     enhance,
     enhancement_state,
 )
-from api.llm_runner import ModelSuccess, ModelUnavailable
+from api.llm_runner import ModelSuccess, ModelUnavailable, estimate_reservation
 from api.orm import DescriptionCache, Site
 from llmstxt_core.classify import classify
-from llmstxt_core.describe import ParsedDescriptions
+from llmstxt_core.describe import DESCRIPTION_MAX_CHARS, ParsedDescriptions
 from llmstxt_core.pipeline import PIPELINE_VERSION, RenderInvalid
 from llmstxt_core.synthesize import SynthesisResponse, SynthesisSection
 from test_classify import page as _classify_page
@@ -81,7 +82,7 @@ class StubRunner:
         self._results = list(results)
         self.operations: list = []
 
-    async def run(self, *, site_id, job_id, operation):
+    async def run(self, *, site_id, job_id, operation, reserve_tokens=0, reserve_micros=0):
         self.operations.append(operation)
         if not self._results:
             raise AssertionError("runner called more times than queued results")
@@ -189,7 +190,7 @@ async def test_losing_racer_adopts_the_cached_winner(engine, site_id):
         def __init__(self):
             self.operations: list = []
 
-        async def run(self, *, site_id, job_id, operation):
+        async def run(self, *, site_id, job_id, operation, reserve_tokens=0, reserve_micros=0):
             self.operations.append(operation)
             await write_description_batch(
                 engine,
@@ -361,6 +362,23 @@ def synth_success(crawl, classified):
     return ModelSuccess(cover_all(crawl, classified), uuid4(), 1)
 
 
+def synth_subset(crawl, classified, *, drop):
+    # Places a strict subset of survivors so `drop` of them are pruned. The kept
+    # ones go in one real section, so no Optional section is needed.
+    keep, optional = _survivors(crawl, classified)
+    placed = (keep + optional)[drop:]
+    sections = [SynthesisSection(name="Pages", optional=False, urls=placed)]
+    return ModelSuccess(
+        SynthesisResponse(
+            site_name="Example Site",
+            summary="A short summary of the example site.",
+            sections=sections,
+        ),
+        uuid4(),
+        1,
+    )
+
+
 async def _enhance(engine, runner, site_id, *, crawl=None, **kw):
     crawl = crawl or needy_crawl()
     return await enhance(
@@ -405,8 +423,62 @@ async def test_enhance_full_publishes_enhanced_candidate(engine, site_id):
             "generated": 2,
             "fallback": 0,
         },
-        "synthesize": {"model": "synth-m", "attempted": True, "succeeded": True},
+        "synthesize": {
+            "model": "synth-m",
+            "attempted": True,
+            "succeeded": True,
+            "pruned": 0,
+            "pruned_urls": [],
+        },
     }
+
+
+async def test_pruned_pages_recorded(engine, site_id):
+    # The model places a strict subset of the eligible pages, so the detail
+    # records the two it left out.
+    crawl = needy_crawl()
+    classified = classify(crawl)
+    runner = StubRunner(
+        [
+            success(
+                {
+                    DOCS: "Install and configure the package for a first project today.",
+                    GUIDE: "Follow the guide from install to a first working project here.",
+                }
+            ),
+            synth_subset(crawl, classified, drop=2),
+        ]
+    )
+    result = await _enhance(engine, runner, site_id, crawl=crawl)
+    assert result.candidate is not None
+    detail = result.candidate.enhancement_detail["synthesize"]
+    assert detail["pruned"] == 2
+    # The stub leaves out the first two survivors, and the detail records exactly
+    # those two, sorted.
+    assert detail["pruned_urls"] == [ROOT, DOCS]
+
+
+def test_synthesize_operation_offers_optional_tier_pages():
+    # A page the classifier tiered optional must still be offered to synthesis so
+    # the model can place it anywhere, not only in the Optional section. The parse
+    # lambda validates placements against the operation's eligible set, so putting
+    # a page from the optional tier in a real section parses only if that page is eligible.
+    crawl = needy_crawl()
+    classified = classify(crawl)
+    keep, optional = _survivors(crawl, classified)
+    assert keep and optional
+    descriptions = {
+        url: "A sufficiently detailed description for this page here." for url in keep + optional
+    }
+    operation = _synthesize_operation(settings(), crawl, classified, descriptions)
+    optional_url = optional[0]
+    text = SynthesisResponse(
+        site_name="Example Site",
+        summary="A short summary of the example site.",
+        sections=[SynthesisSection(name="Pages", optional=False, urls=[keep[0], optional_url])],
+    ).model_dump_json()
+    parsed = operation.parse(text)
+    assert optional_url in {url for section in parsed.sections for url in section.urls}
 
 
 async def test_enhance_partial_when_a_needed_page_falls_back(engine, site_id):
@@ -467,13 +539,51 @@ async def test_enhance_skips_synthesis_when_no_page_is_eligible(engine, site_id)
     assert runner.operations == []
 
 
-async def test_enhance_skips_synthesis_after_a_describe_budget_halt(engine, site_id):
-    runner = StubRunner([unavailable("budget_hit", halt_job=True)])
+async def test_synthesis_runs_after_a_describe_budget_halt(engine, site_id):
+    # A budget stop halts describe, but the reserve kept room for the single
+    # synthesis call, so it still runs and publishes a candidate.
+    crawl = needy_crawl()
+    classified = classify(crawl)
+    runner = StubRunner(
+        [
+            unavailable("budget_hit", halt_job=True),
+            synth_success(crawl, classified),
+        ]
+    )
+    result = await _enhance(engine, runner, site_id, crawl=crawl)
+    assert result.synthesize_attempted is True
+    assert result.candidate is not None
+    assert result.reasons == ("budget_hit",)
+    # The describe halt plus the synthesis call: two dispatches.
+    assert len(runner.operations) == 2
+
+
+async def test_enhance_skips_synthesis_after_a_provider_halt(engine, site_id):
+    # A provider wide failure halts describe. Dispatching synthesis again would
+    # only fail, so it is skipped and no candidate is published.
+    runner = StubRunner([unavailable("llm_failed", halt_job=True)])
     result = await _enhance(engine, runner, site_id)
     assert result.candidate is None
-    assert result.reasons == ("budget_hit",)
-    # Describe halted, so synthesis is never dispatched.
+    assert result.synthesize_attempted is False
+    assert "llm_failed" in result.reasons
+    # Provider halted, so synthesis is never dispatched.
     assert len(runner.operations) == 1
+
+
+def test_reserve_probe_overbooks_the_real_synthesis():
+    # The probe uses placeholder descriptions at the ship cap, so its reserve is
+    # never below what a real synthesis call with shorter descriptions reserves.
+    crawl = needy_crawl()
+    classified = classify(crawl)
+    survivors = [
+        p.url for p in crawl.pages if classified.decisions[p.url].disposition in ("keep", "optional")
+    ]
+    placeholder = {url: "x" * DESCRIPTION_MAX_CHARS for url in survivors}
+    real = {url: "A short real description." for url in survivors}
+    probe = _synthesize_operation(settings(), crawl, classified, placeholder)
+    real_op = _synthesize_operation(settings(), crawl, classified, real)
+    assert estimate_reservation(probe)[0] >= estimate_reservation(real_op)[0]
+    assert estimate_reservation(probe)[1] >= estimate_reservation(real_op)[1]
 
 
 async def test_enhance_orders_reasons_by_precedence(engine, site_id):
@@ -539,7 +649,7 @@ def _pass(**overrides) -> DescriptionPass:
         generated_count=0,
         fallback_urls=frozenset(),
         reasons=(),
-        halted=False,
+        provider_halted=False,
     )
     base.update(overrides)
     return DescriptionPass(**base)
@@ -570,7 +680,13 @@ def test_detail_builder_attempted_but_failed_synthesis():
             "generated": 1,
             "fallback": 1,
         },
-        "synthesize": {"model": "synth-m", "attempted": True, "succeeded": False},
+        "synthesize": {
+            "model": "synth-m",
+            "attempted": True,
+            "succeeded": False,
+            "pruned": 0,
+            "pruned_urls": [],
+        },
     }
 
 
@@ -609,5 +725,11 @@ def test_detail_builder_not_attempted_matches_partial_crawl_shape():
             "generated": 0,
             "fallback": 0,
         },
-        "synthesize": {"model": None, "attempted": False, "succeeded": False},
+        "synthesize": {
+            "model": None,
+            "attempted": False,
+            "succeeded": False,
+            "pruned": 0,
+            "pruned_urls": [],
+        },
     }

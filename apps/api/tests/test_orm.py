@@ -299,7 +299,11 @@ def test_version_columns_apply_server_defaults(engine):
             "from versions where site_id = %s",
             (site_id,),
         ).fetchone()
-    assert row == (PIPELINE_VERSION, "none", {})
+    # The migration stamps a row that predates the column with the pipeline
+    # version current when the column was added, so this default stays "pipe-1"
+    # after the live PIPELINE_VERSION moves on. Bumping the code constant does
+    # not rewrite the provenance of rows produced under an earlier one.
+    assert row == ("pipe-1", "none", {})
 
 
 def test_job_progress_rejects_unknown_phase(engine):

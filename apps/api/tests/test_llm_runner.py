@@ -405,6 +405,41 @@ async def test_daily_cost_ceiling_skips_before_dispatch(engine, site_id):
     assert result.reason == "budget_hit"
 
 
+async def test_reserve_blocks_describe_before_exhausting_budget(engine, site_id):
+    # A describe call whose own tokens fit the job budget, but not once the
+    # synthesis reserve is added, is refused before it dispatches.
+    runner = LLMRunner(engine, FailIfCalledClient(), settings(llm_generation_token_budget=10_000))
+    result = await runner.run(
+        site_id=site_id,
+        job_id=20,
+        operation=operation(max_output_tokens=8_000),
+        reserve_tokens=5_000,
+    )
+    assert isinstance(result, ModelUnavailable)
+    assert result.reason == "budget_hit"
+
+
+async def test_micros_reserve_refuses_describe_to_protect_synthesis(engine, site_id):
+    # This op's estimated cost is 1200 micros, under the 2000 daily budget on its
+    # own, but the 1000 micro synthesis reserve pushes it over, so describe is
+    # refused and the reserved micros stay available for the synthesis call.
+    runner = LLMRunner(engine, FailIfCalledClient(), settings(llm_daily_budget_micros=2000))
+    op = operation(input_rate=0, output_rate=1_000_000, max_output_tokens=1200)
+    result = await runner.run(
+        site_id=site_id, job_id=21, operation=op, reserve_micros=1000
+    )
+    assert isinstance(result, ModelUnavailable)
+    assert result.reason == "budget_hit"
+
+
+async def test_negative_reserve_is_rejected(engine, site_id):
+    runner = LLMRunner(engine, FailIfCalledClient(), settings())
+    with pytest.raises(ValueError):
+        await runner.run(site_id=site_id, job_id=22, operation=operation(), reserve_tokens=-1)
+    with pytest.raises(ValueError):
+        await runner.run(site_id=site_id, job_id=23, operation=operation(), reserve_micros=-1)
+
+
 async def test_concurrent_reservations_serialize_on_site_lock(engine, site_id):
     # Two reservations for the same job each want 80,000 of a 120,000 token
     # budget, so only one can start. The winner and loser are decided by the
