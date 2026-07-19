@@ -9,7 +9,10 @@ async def test_health_reports_ok():
     async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
         response = await client.get("/api/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    body = response.json()
+    assert body["status"] == "ok"
+    # No lifespan ran here, so the skip totals fall back to zeros.
+    assert body["rate_limit_skips"] == {"absent": 0, "malformed": 0}
 
 
 async def test_health_reports_unavailable_without_database(monkeypatch):

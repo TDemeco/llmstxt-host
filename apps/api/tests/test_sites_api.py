@@ -559,7 +559,7 @@ async def test_llms_txt_404_before_first_version(engine):
     assert response.json()["reason"] == "not_found"
 
 
-# --- lifespan builds the probe semaphore ------------------------------------
+# --- lifespan builds the probe semaphore and the limiter --------------------
 
 async def test_lifespan_builds_probe_semaphore(monkeypatch):
     monkeypatch.setenv("PROBE_CONCURRENCY", "3")
@@ -570,6 +570,61 @@ async def test_lifespan_builds_probe_semaphore(monkeypatch):
             semaphore = app.state.probe_semaphore
     assert isinstance(semaphore, asyncio.Semaphore)
     assert semaphore._value == 3
+
+
+async def test_lifespan_builds_rate_limiter(monkeypatch):
+    from api.main import app, lifespan
+    from api.ratelimit import FixedWindowCounter, MissingHeaderSignal
+
+    with tasks.app.replace_connector(InMemoryConnector()):
+        async with lifespan(app):
+            counter = app.state.rate_limit_counter
+            skips = app.state.rate_limit_skips
+    assert isinstance(counter, FixedWindowCounter)
+    assert isinstance(skips, MissingHeaderSignal)
+
+
+# --- rate limiting on the real app ------------------------------------------
+
+async def test_rate_limiter_mounted_ahead_of_the_router(engine, monkeypatch):
+    # A real counter with a limit of one, so the second submit is refused by the
+    # middleware before it can reach the endpoint, probe, or touch the database.
+    from api.main import app
+    from api.ratelimit import FixedWindowCounter, MissingHeaderSignal
+
+    counter = FixedWindowCounter(limit=1, window_s=3600, max_keys=100, clock=lambda: 0.0)
+    monkeypatch.setattr(app.state, "rate_limit_counter", counter, raising=False)
+    monkeypatch.setattr(app.state, "rate_limit_skips", MissingHeaderSignal(), raising=False)
+    async with api_client(engine) as client:
+        header = {"Llms-Txt-Client-Ip": "203.0.113.7"}
+        first = await client.post("/api/sites", json={"url": "site.test"}, headers=header)
+        second = await client.post("/api/sites", json={"url": "site.test"}, headers=header)
+    assert first.status_code == 201
+    assert second.status_code == 429
+    assert second.json()["reason"] == "rate_limited"
+    assert second.headers["retry-after"] == "3600"
+    # The refused request never reached the endpoint, so no second row appeared.
+    assert await site_count(engine) == 1
+
+
+async def test_health_exposes_rate_limit_skip_totals(monkeypatch):
+    # FastAPI strips any field the response model does not declare, so this would
+    # fail if HealthStatus did not carry the skip totals.
+    from support import ensure_test_db
+
+    from api.main import app
+    from api.ratelimit import MissingHeaderSignal
+
+    ensure_test_db()
+    signal = MissingHeaderSignal()
+    signal.absent = 3
+    signal.malformed = 1
+    monkeypatch.setattr(app.state, "rate_limit_skips", signal, raising=False)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+        body = (await client.get("/api/health")).json()
+    assert body["status"] == "ok"
+    assert body["rate_limit_skips"] == {"absent": 3, "malformed": 1}
 
 
 # ===========================================================================
