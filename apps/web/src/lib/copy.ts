@@ -217,6 +217,19 @@ export function nextCheckText(nextCheckAt: string): string {
   return `Next check scheduled for ${formatUtc(nextCheckAt)} UTC.`;
 }
 
+// The gallery of files this deployment has already generated, shown on the home
+// page below the submit form. The subheading says plainly where the list comes
+// from so it reads as our own testing, not a public directory of submissions.
+export const galleryCopy = {
+  heading: "Generated files",
+  subheading: "A few of the sites we generated while testing this across the real web.",
+};
+
+// One card's version line: which version is current and when it was made.
+export function galleryVersionText(number: number, createdAt: string): string {
+  return `Version ${number}, generated ${formatUtc(createdAt)} UTC`;
+}
+
 export type EnhancementState = "none" | "partial" | "full";
 
 // Read optionally off the site response. Absent before the enhancement feature ships.

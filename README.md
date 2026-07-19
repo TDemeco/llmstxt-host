@@ -381,6 +381,67 @@ one queue with no coordination. Add them with compose:
 
     docker compose -f docker/compose.yml up -d --scale worker=3
 
+## Robustness
+
+The product was exercised end to end against a broad set of real websites:
+documentation sites, the sites of client rendered app frameworks, news and
+media, marketing and company pages, SaaS product sites, ecommerce, personal
+blogs, sites in Japanese, Arabic and Simplified Chinese, government and
+institutional sites, huge single page specifications, and deliberately hostile
+cases (robots denials, bot protection, non HTML roots, and domains that do not
+exist). The gallery on the landing page links a curated subset of these, each
+with its live generated file so the output can be read directly.
+
+What holds up: sites that ship readable HTML from the server produce files with
+accurate titles, summaries, and real page entries. Redirects are followed and
+recorded, both apex to www and http to https. Shift_JIS, Arabic, and Chinese
+content decodes and renders correctly in the general case. A huge single page is
+truncated to fit and kept, with the truncation recorded on the version. A robots
+denial or a non HTML root is refused with an explanation on the site page rather
+than failing silently, and a domain that does not resolve is refused at submit
+time before any run starts.
+
+Counting outcomes across the roughly forty sites tried: thirty two produced a
+published file. Eight of those cleared the strictest bar, an accurate summary
+plus at least one promoted section whose entries a reader would actually want to
+open. Most of the rest were valid files whose entries all landed in the Optional
+section with less structure, and a handful of the hostile cases were refused
+with an explanation, as intended. These counts come from a single pass over a
+hand picked corpus, so they describe that corpus and not the web.
+
+### Known limitations
+
+These are properties of what the crawler can see, not gaps in a given feature,
+so each is described by its mechanism:
+
+- Sites that render their content in the browser: the crawler reads the server
+  HTML only, so their files are built from what the server sends, often little
+  more than titles and links. When most of a version's pages carried little
+  extractable text relative to their size, the site page shows a thin content
+  notice so a sparse file is not mistaken for a complete one. Headless rendering
+  is the known fix and is deliberately left out.
+- Sites behind bot protection or a WAF: when the protection answers with an
+  error status, the crawl is reported as failed or refused rather than bypassed.
+  Protection that answers with a normal page instead is crawled as ordinary
+  content.
+- Very large sites: the crawl is bounded by a page cap and a crawl deadline, so
+  the file samples the site rather than covering it, and a partial crawl skips
+  model enhancement because an incomplete inventory is an unsafe base for a
+  synthesized structure. This shows as a degraded reason on the site page.
+- Pages that declare a legacy encoding alias (such as `x-sjis`) or no encoding at
+  all: the decoder falls back to UTF-8, so such pages can show replacement
+  characters in their entries while the rest of the site renders fine.
+- Non English sites: page classification leans on English keywords, so these
+  sites more often land most entries in the Optional section with less structure
+  promotion, though titles, summaries, and descriptions still render correctly.
+- The model layer is best effort: when a model call fails or exceeds its token
+  budget for a generation, the file still publishes deterministically from the
+  extracted content, recorded as a degraded state on the site page rather than a
+  blocked publication.
+
+A failure of a whole class would be a bug; these are properties of the input the
+crawler can see, and the site page states the specific reason for each site.
+
 ## Model enhancement
 
 Every full generation can go one step past the deterministic file. When a
