@@ -11,13 +11,15 @@ import httpx
 import pytest
 
 from llmstxt_core.classify import classify
+from llmstxt_core.discover import CrawlResult, PermanentLoss
 from llmstxt_core.fetch import CrawlLimits
-from llmstxt_core.linter import validate_generated_output
+from llmstxt_core.linter import LintReport, validate_generated_output
 from llmstxt_core.pipeline import (
     build_synthesized_manifest,
     exit_code,
     generate_offline,
     manifest_from_dict,
+    outcome_of,
     render_validated,
 )
 from llmstxt_core.synthesize import SynthesisResponse, SynthesisSection, parse_synthesis
@@ -35,6 +37,91 @@ async def _run(routes, limits=None):
     # helper does not close it again.
     limits = limits or CrawlLimits(politeness_delay=0, page_cap=20)
     return await generate_offline("https://site.test/", limits, fetcher=routed_fetcher(routes, limits))
+
+
+# --- outcome boundary: permanent loss versus transient error ---
+
+ROOT = "https://site.test/"
+DEAD = "https://site.test/dead"
+BROKEN = "https://site.test/broken"
+
+
+def crawl_result(**overrides):
+    base = dict(
+        pages=[], root_url=ROOT, discovery="bfs", discovered=1, attempted=1,
+        fetched=1, kept=1, non_html=[], errors=[], diagnostics=[],
+        root_error=False, robots_denied=False, limit_hit=None,
+    )
+    base.update(overrides)
+    return CrawlResult(**base)
+
+
+def clean_report():
+    return LintReport()
+
+
+def loss(url):
+    return PermanentLoss(url=url, kind="http_404")
+
+
+def test_permanent_loss_alone_keeps_the_crawl_complete():
+    result = crawl_result(errors=[], permanent_losses=[loss(DEAD)], limit_hit=None)
+    assert outcome_of(result, clean_report()) == ("succeeded", None)
+
+
+def test_permanent_loss_beside_transient_error_is_still_partial():
+    result = crawl_result(errors=[(BROKEN, "HTTP 500")], permanent_losses=[loss(DEAD)])
+    assert outcome_of(result, clean_report()) == ("succeeded_degraded", "partial_crawl")
+
+
+def test_policy_diagnostics_never_degrade_the_run():
+    result = crawl_result(diagnostics=[(ROOT, "robots declared 12 sitemaps, only first 10 tried")])
+    assert outcome_of(result, clean_report()) == ("succeeded", None)
+
+
+_ROOT_LINKING_DEAD = httpx.Response(
+    200,
+    text=(
+        '<html><head><title>Acme Docs</title></head><body>'
+        '<p>hello world content here</p><a href="/dead">d</a></body></html>'
+    ),
+    headers={"content-type": "text/html"},
+)
+
+
+async def test_offline_result_serializes_permanent_losses():
+    # A dead linked page shows up as evidence in the JSON, and the run still
+    # reads as a plain success because the loss never entered errors.
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(404),
+        "site.test/": _ROOT_LINKING_DEAD,
+        "site.test/dead": httpx.Response(404),
+    }
+    result = await _run(routes)
+    assert result.outcome == "succeeded"
+    decoded = json.loads(result.to_json())
+    assert decoded["permanent_losses"] == [
+        {"url": DEAD, "kind": "http_404", "final_url": None, "replacement": None}
+    ]
+
+
+async def test_run_that_fails_before_a_file_reports_no_loss_evidence():
+    # The crawl learns /dead is gone via the sitemap, but the root itself is an
+    # empty shell with nothing to render, so the run keeps zero pages and ends
+    # in no_html before any file is built.
+    routes = {
+        "site.test/robots.txt": httpx.Response(404),
+        "site.test/sitemap.xml": httpx.Response(200, text=sitemap("https://site.test/dead")),
+        "site.test/dead": httpx.Response(404),
+        "site.test/": httpx.Response(
+            200, text="<html><head></head><body></body></html>", headers={"content-type": "text/html"}
+        ),
+    }
+    result = await _run(routes)
+    assert result.outcome == "no_html"
+    decoded = json.loads(result.to_json())
+    assert decoded["permanent_losses"] == []
 
 
 async def test_outcome_robots_disallowed():
