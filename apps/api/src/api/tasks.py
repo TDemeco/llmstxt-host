@@ -29,6 +29,7 @@ from api.store import (
     RunResult,
     canonical_host,
     close_run,
+    episode_active,
     load_generation_baseline,
 )
 from llmstxt_core.assemble import render
@@ -125,7 +126,7 @@ async def run_pipeline(context: JobContext, site_id: int) -> None:
         logger.exception("run_pipeline crashed for site %s", site_id)
         run = _failed_run("failed", "internal", job_id, None)
     await writer.mark("finishing")
-    result = await close_run(engine, site_id, run, started_at=started)
+    result = await close_run(engine, site_id, run, started_at=started, settings=settings)
     await writer.terminal(result)
 
 
@@ -153,15 +154,26 @@ async def _pre_superseded(engine: AsyncEngine, site: Site) -> bool:
     return version is not None
 
 
-def _failed_run(outcome: str, reason: str | None, job_id: int, observed_host: str | None) -> RunResult:
+def _failed_run(
+    outcome: str,
+    reason: str | None,
+    job_id: int,
+    observed_host: str | None,
+    crawl_result: CrawlResult | None = None,
+) -> RunResult:
     """A run that carries no candidate: a crash, drift, or a crawl that never
-    produced a publishable file."""
+    produced a publishable file.
+
+    A failure that happened after a complete crawl carries that crawl, so any
+    permanent losses it observed still reach the check detail. Crash paths, which
+    hold no trustworthy crawl, keep None.
+    """
     return RunResult(
         outcome=outcome,
         reason=reason,
         deterministic=None,
         enhanced=None,
-        crawl_result=None,
+        crawl_result=crawl_result,
         classify_result=None,
         observed_host=observed_host,
         job_id=job_id,
@@ -207,16 +219,20 @@ def _primary(detail: dict[str, Any]) -> DegradedReason | None:
     return reasons[0] if reasons else None
 
 
-def _can_reuse(baseline: GenerationBaseline, generation_changed: bool) -> bool:
+def _can_reuse(baseline: GenerationBaseline, generation_changed: bool, holding: bool) -> bool:
     # A fully enhanced current version whose generation inputs and pipeline
     # version are unchanged needs no model work: only the renderer can differ,
-    # and re-rendering the stored manifest covers a generator bump.
+    # and re-rendering the stored manifest covers a generator bump. A held site
+    # is the exception: it must keep calling the model every cycle so a recovered
+    # provider ends the hold, rather than reusing the version it is holding as
+    # maybe stale.
     current = baseline.current_version
     return (
         current is not None
         and current.enhancement_state == "full"
         and current.pipeline_version == PIPELINE_VERSION
         and not generation_changed
+        and not holding
     )
 
 
@@ -251,17 +267,22 @@ async def _run_enhancement(
     job_id: int,
     baseline: GenerationBaseline,
     generation_changed: bool,
+    holding: bool,
     truncated: bool,
-) -> tuple[RenderCandidate | None, dict[str, Any]]:
+) -> tuple[RenderCandidate | None, dict[str, Any], bool]:
     """Produce the enhanced candidate for a complete crawl, or None with the
     deterministic fallback's enhancement detail.
 
-    Three paths: reuse a stored full manifest with no model call, skip straight
-    to fallback when no provider is configured, or run describe and synthesize
+    Three paths: reuse a stored full manifest with no model call (never while a
+    hold is active, so a recovered provider can end it), skip straight to
+    fallback when no provider is configured, or run describe and synthesize
     through the runner. Only internal faults escape. Expected provider and
     budget outcomes come back as a None candidate.
+
+    The third return value is True only on the reuse path, so the closeout can
+    tell a re-rendered stored manifest from a fresh synthesis.
     """
-    reuse = _reuse_candidate(baseline) if _can_reuse(baseline, generation_changed) else None
+    reuse = _reuse_candidate(baseline) if _can_reuse(baseline, generation_changed, holding) else None
     if reuse is not None:
         return reuse, build_enhancement_detail(
             settings=settings,
@@ -270,7 +291,7 @@ async def _run_enhancement(
             describe_attempted=False,
             synthesize_attempted=False,
             synthesize_succeeded=False,
-        )
+        ), True
 
     if not settings.llm_configured:
         # No key, models, or rates means no safe spend estimate, so enhancement
@@ -284,7 +305,7 @@ async def _run_enhancement(
             describe_attempted=False,
             synthesize_attempted=False,
             synthesize_succeeded=False,
-        )
+        ), False
 
     client = LLMClient(settings.llm_base_url, settings.llm_api_key)
     try:
@@ -310,7 +331,7 @@ async def _run_enhancement(
         synthesize_attempted=result.synthesize_attempted,
         synthesize_succeeded=result.candidate is not None,
     )
-    return result.candidate, detail
+    return result.candidate, detail, False
 
 
 async def _evaluate(
@@ -336,7 +357,7 @@ async def _evaluate(
     # content under the old key. A move within the same registrable domain, an
     # owner restructuring example.com onto app.example.com, stays trusted.
     if not same_registrable_domain(observed, site_host):
-        return _failed_run("failed", "identity_drift", job_id, observed)
+        return _failed_run("failed", "identity_drift", job_id, observed, crawl_result=crawl_result)
 
     crawl_ending = outcome_of(crawl_result, None)
     if crawl_ending is not None:
@@ -353,7 +374,7 @@ async def _evaluate(
     assert ending is not None  # a real report always maps to a terminal outcome
     outcome, reason = ending
     if outcome == "render_invalid":
-        return _failed_run("render_invalid", None, job_id, drift)
+        return _failed_run("render_invalid", None, job_id, drift, crawl_result=crawl_result)
 
     baseline = await load_generation_baseline(engine, site.id)
     fresh_hashes = {page.url: page.extract.generation_input_hash for page in crawl_result.pages}
@@ -379,9 +400,10 @@ async def _evaluate(
         )
 
     truncated = bool(crawl_result.truncated_pages)
-    enhanced, det_detail = await _run_enhancement(
+    holding = await episode_active(engine, site.id)
+    enhanced, det_detail, from_reuse = await _run_enhancement(
         engine, settings, crawl_result, classify_result, site.id, job_id,
-        baseline, generation_changed, truncated,
+        baseline, generation_changed, holding, truncated,
     )
     deterministic = RenderCandidate(
         text=text,
@@ -401,6 +423,7 @@ async def _evaluate(
     return RunResult(
         outcome, reason, deterministic, enhanced, crawl_result, classify_result, drift,
         job_id, generation_changed, inventory_descriptions, inventory_sources,
+        enhanced_from_reuse=from_reuse,
     )
 
 

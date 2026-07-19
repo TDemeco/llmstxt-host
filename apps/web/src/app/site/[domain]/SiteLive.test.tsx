@@ -8,6 +8,7 @@ import {
   checkNowCopy,
   filePanelCopy,
   jobFailureCopy,
+  pendingUpdateCopy,
   progressStepCopy,
   siteCopy,
   submitErrorText,
@@ -363,6 +364,49 @@ describe("SiteLive", () => {
     // A failed recheck shows its own reason text and skips the up to date
     // confirmation, since the file was not re-verified.
     expect(await screen.findByText(jobFailureCopy.unreachable)).toBeInTheDocument();
+    expect(screen.queryByText(checkNowCopy.upToDate)).not.toBeInTheDocument();
+  });
+
+  it("shows the pending banner and drops the up to date line when a recheck opens a hold", async () => {
+    const version: VersionInfo = {
+      number: 1,
+      created_at: "2026-07-18T12:00:00Z",
+      generator_version: "1.0.0",
+      trigger: "submit",
+      degraded_reason: null,
+      thin_share: null,
+    };
+    // The site reads current at first, then pending once the recheck lands,
+    // standing in for a recheck that opens a hold.
+    let update: SiteInfo["update"] = { state: "current" };
+    getMock.mockImplementation((path: string) => {
+      if (path === "/api/sites/{host}") {
+        return Promise.resolve({ data: siteInfo({ current_version: version, update }) });
+      }
+      return Promise.resolve({ data: "# Example llms" });
+    });
+    useSiteProgressMock.mockReturnValue(siteProgress({ versionReady: true, state: "running" }));
+    const view = render(<SiteLive host="example.com" initialSite={siteInfo()} />);
+    expect(await screen.findByText("# Example llms")).toBeInTheDocument();
+
+    postMock.mockResolvedValue({
+      data: { host: "example.com", action: "requeued" },
+      response: { status: 202 },
+    });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: checkNowCopy.button }));
+
+    // The recheck settles succeeded at the queue level, but the refetched site
+    // now reports a held update. The banner reads that refreshed state, and the
+    // completion line steps aside rather than claiming the file is up to date.
+    update = {
+      state: "pending",
+      pending_since: "2026-07-19T10:00:00Z",
+      next_retry_at: "2026-07-19T18:00:00Z",
+    };
+    landProgress(view, { state: "succeeded" });
+
+    expect(await screen.findByText(pendingUpdateCopy.heading)).toBeInTheDocument();
     expect(screen.queryByText(checkNowCopy.upToDate)).not.toBeInTheDocument();
   });
 

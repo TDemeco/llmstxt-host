@@ -230,6 +230,48 @@ export function galleryVersionText(number: number, createdAt: string): string {
   return `Version ${number}, generated ${formatUtc(createdAt)} UTC`;
 }
 
+export type UpdateState = "current" | "pending";
+
+// Read optionally off the site response. Absent on snapshots from before the
+// monitored hold feature shipped.
+export type Update = {
+  state: UpdateState;
+  pending_since?: string | null;
+  next_retry_at?: string | null;
+  reason?: string | null;
+};
+
+// A short human phrase like "2 hours ago" or "in 5 minutes" for a timestamp,
+// measured against now. The pending banner reads its schedule in plain words
+// rather than a raw UTC stamp. Rendered on the server at page load, so the phrase
+// is fixed against the moment the page was built.
+const relativeUnits: [Intl.RelativeTimeFormatUnit, number][] = [
+  ["year", 60 * 60 * 24 * 365],
+  ["month", 60 * 60 * 24 * 30],
+  ["day", 60 * 60 * 24],
+  ["hour", 60 * 60],
+  ["minute", 60],
+  ["second", 1],
+];
+
+export function relativeTime(iso: string, now: Date = new Date()): string {
+  const deltaSeconds = (new Date(iso).getTime() - now.getTime()) / 1000;
+  const formatter = new Intl.RelativeTimeFormat("en-US", { numeric: "auto" });
+  const [unit, size]: [Intl.RelativeTimeFormatUnit, number] =
+    relativeUnits.find(([, seconds]) => Math.abs(deltaSeconds) >= seconds) ?? ["second", 1];
+  return formatter.format(Math.round(deltaSeconds / size), unit);
+}
+
+// The banner shown above the served file when a newer update is waiting. No
+// reason specific wording: budget_hit and llm_failed read the same, since the
+// public surface never explains provider internals.
+export const pendingUpdateCopy = {
+  heading: "A newer update is waiting",
+  body: "The site changed, but the improved version of this file is not ready yet. The current file below stays available while we retry.",
+  waitingSince: (when: string) => `Waiting since ${when}.`,
+  nextAttempt: (when: string) => `Next attempt ${when}.`,
+};
+
 export type EnhancementState = "none" | "partial" | "full";
 
 // Read optionally off the site response. Absent before the enhancement feature ships.

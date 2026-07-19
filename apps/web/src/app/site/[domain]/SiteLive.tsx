@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { CuratedSections } from "@/components/CuratedSections";
 import { FilePanel } from "@/components/FilePanel";
 import { OutcomeNotice } from "@/components/OutcomeNotice";
+import { PendingUpdateBanner } from "@/components/PendingUpdateBanner";
 import { ProgressStepper } from "@/components/ProgressStepper";
 import { RawFileFallback } from "@/components/RawFileFallback";
 import { ThinContentNotice } from "@/components/ThinContentNotice";
@@ -86,20 +87,35 @@ export function ReadyFileView({ host, initialSite, initialFileText }: ReadyFileV
     };
   }, [host, refreshKey]);
 
+  // The banner reads the client owned site state, so a recheck that opens or
+  // clears a hold moves it without a manual reload. Before the first load it
+  // falls back to the server snapshot, which keeps a page that arrived already
+  // pending showing the banner on the first paint.
+  const update = loaded?.site.update ?? initialSite?.update;
   if (loaded) {
     const number = loaded.site.current_version?.number;
     return (
       <div className="flex w-full flex-col gap-8">
+        <PendingUpdateBanner update={update} />
         <FilePanel site={loaded.site} fileText={loaded.fileText} />
         <ThinContentNotice thinShare={loaded.site.current_version?.thin_share} />
-        <CheckNow host={host} onChecked={() => setRefreshKey((n) => n + 1)} />
+        <CheckNow
+          host={host}
+          update={loaded.site.update}
+          onChecked={() => setRefreshKey((n) => n + 1)}
+        />
         {number !== undefined ? <CuratedSections host={host} number={number} /> : null}
         <VersionTimeline key={refreshKey} host={host} />
       </div>
     );
   }
 
-  return <RawFileFallback host={host} body={failed ? siteCopy.readyBody : siteCopy.preparingFile} />;
+  return (
+    <>
+      <PendingUpdateBanner update={update} />
+      <RawFileFallback host={host} body={failed ? siteCopy.readyBody : siteCopy.preparingFile} />
+    </>
+  );
 }
 
 // Turn the API's refusal into one plain sentence. The cooldown reply is the only
@@ -161,7 +177,17 @@ type CheckPhase = "idle" | "submitting" | "checking" | "done";
 // run, then watches it with the same poller the first run used, so the visitor
 // sees the recheck happen without the file ever leaving the page. A throttled or
 // refused request turns into one plain line and leaves the button ready to retry.
-function CheckNow({ host, onChecked }: { host: string; onChecked: () => void }) {
+// The refreshed update state decides the confirmation: a recheck that opened a
+// hold lets the pending banner speak instead of claiming the file is up to date.
+function CheckNow({
+  host,
+  update,
+  onChecked,
+}: {
+  host: string;
+  update: SiteInfo["update"];
+  onChecked: () => void;
+}) {
   const [phase, setPhase] = useState<CheckPhase>("idle");
   const [notice, setNotice] = useState<string | null>(null);
   const [run, setRun] = useState(0);
@@ -222,7 +248,7 @@ function CheckNow({ host, onChecked }: { host: string; onChecked: () => void }) 
         {checkNowCopy.button}
       </button>
       {phase === "checking" ? <CheckWatch key={run} host={host} onDone={settle} /> : null}
-      {phase === "done" ? (
+      {phase === "done" && update.state !== "pending" ? (
         <p role="status" aria-live="polite" className="text-sm text-neutral-600 dark:text-neutral-400">
           {checkNowCopy.upToDate}
         </p>
