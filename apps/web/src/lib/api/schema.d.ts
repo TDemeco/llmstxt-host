@@ -116,6 +116,28 @@ export interface components {
             /** Reason */
             reason: string | null;
         };
+        /** EnhancementInfo */
+        EnhancementInfo: {
+            /** Degraded Reasons */
+            degraded_reasons: ("partial_crawl" | "truncated_content" | "budget_hit" | "llm_failed")[];
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /** Pipeline Version */
+            pipeline_version: string;
+            /**
+             * Source Crawl Started At
+             * Format: date-time
+             */
+            source_crawl_started_at: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "none" | "partial" | "full";
+        };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -176,6 +198,7 @@ export interface components {
             /** Check Interval S */
             check_interval_s: number;
             current_version: components["schemas"]["VersionInfo"] | null;
+            enhancement: components["schemas"]["EnhancementInfo"] | null;
             /**
              * Generation State
              * @enum {string}
@@ -193,6 +216,7 @@ export interface components {
             root_url: string;
             /** Status */
             status: string;
+            update: components["schemas"]["UpdateInfo"];
         };
         /** SubmitAccepted */
         SubmitAccepted: {
@@ -208,6 +232,21 @@ export interface components {
         SubmitRequest: {
             /** Url */
             url: string;
+        };
+        /** UpdateInfo */
+        UpdateInfo: {
+            /** Next Retry At */
+            next_retry_at?: null;
+            /** Pending Since */
+            pending_since?: null;
+            /** Reason */
+            reason?: null;
+            /**
+             * State
+             * @default current
+             * @constant
+             */
+            state: "current";
         };
         /** ValidationError */
         ValidationError: {

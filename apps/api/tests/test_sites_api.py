@@ -98,6 +98,30 @@ async def add_check(engine, site_id, *, outcome="failed", reason="internal"):
             )
 
 
+async def add_enhanced_version(
+    engine, site_id, *, number=1, state="full", reasons=None, degraded=None,
+    pipeline_version="pipe-1",
+):
+    # A published version plus the check that published it, linked by version_id,
+    # so the API can read enhancement provenance and its source crawl time.
+    detail = {} if reasons is None else {"reasons": reasons, "provider": "openrouter"}
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        async with session.begin():
+            version = Version(
+                site_id=site_id, number=number, rendered_text="body", render_manifest={},
+                trigger="initial", generator_version="g1", pipeline_version=pipeline_version,
+                enhancement_state=state, enhancement_detail=detail, degraded_reason=degraded,
+            )
+            session.add(version)
+            await session.flush()
+            check = Check(
+                site_id=site_id, started_at=utcnow(), finished_at=utcnow(), trigger="initial",
+                outcome="changed", reason=None, detail={}, version_id=version.id,
+            )
+            session.add(check)
+        return version.created_at, check.started_at
+
+
 async def site_by_host(engine, host):
     async with AsyncSession(engine) as session:
         return (await session.execute(select(Site).where(Site.host == host))).scalar_one_or_none()
@@ -454,6 +478,58 @@ async def test_get_site_shape_with_version_and_check(engine):
     assert body["current_version"]["degraded_reason"] == "truncated_content"
     assert body["last_check"]["outcome"] == "changed"
     assert body["last_check"]["reason"] == "truncated_content"
+
+
+# --- GET site: enhancement and update provenance ----------------------------
+
+async def test_site_reports_enhancement_and_current_update(engine):
+    site_id = await seed_site(engine)
+    created_at, crawl_started = await add_enhanced_version(
+        engine, site_id, state="full", reasons=["truncated_content"], pipeline_version="pipe-1",
+    )
+    async with api_client(engine) as client:
+        body = (await client.get("/api/sites/site.test")).json()
+
+    enh = body["enhancement"]
+    assert enh["state"] == "full"
+    assert enh["degraded_reasons"] == ["truncated_content"]
+    assert enh["pipeline_version"] == "pipe-1"
+    assert datetime.fromisoformat(enh["generated_at"]) == created_at
+    # Source crawl time is the publishing check's start, never the version's own
+    # creation time.
+    assert datetime.fromisoformat(enh["source_crawl_started_at"]) == crawl_started
+    # The endpoint always serves a current file with nothing pending.
+    assert body["update"] == {
+        "state": "current", "pending_since": None, "next_retry_at": None, "reason": None,
+    }
+
+
+async def test_migrated_version_falls_back_to_primary_reason(engine):
+    site_id = await seed_site(engine)
+    # A version from before enhancement carries an empty detail and only its
+    # single primary degradation reason.
+    await add_enhanced_version(engine, site_id, state="none", reasons=None, degraded="truncated_content")
+    async with api_client(engine) as client:
+        enh = (await client.get("/api/sites/site.test")).json()["enhancement"]
+    assert enh["state"] == "none"
+    assert enh["degraded_reasons"] == ["truncated_content"]
+
+
+async def test_site_without_version_has_null_enhancement(engine):
+    await seed_site(engine)
+    async with api_client(engine) as client:
+        body = (await client.get("/api/sites/site.test")).json()
+    assert body["enhancement"] is None
+    assert body["update"]["state"] == "current"
+
+
+async def test_enhancement_response_omits_operational_fields(engine):
+    site_id = await seed_site(engine)
+    await add_enhanced_version(engine, site_id, state="partial", reasons=["budget_hit", "llm_failed"])
+    async with api_client(engine) as client:
+        raw = (await client.get("/api/sites/site.test")).text
+    for banned in ("provider", "openrouter", "input_tokens", "reserved_tokens", "cost_micros", "prompt"):
+        assert banned not in raw
 
 
 async def test_get_site_unknown_host_404(engine):
