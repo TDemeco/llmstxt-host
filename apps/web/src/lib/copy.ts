@@ -142,6 +142,29 @@ export const siteCopy = {
   retryHintPolicy: "If the site later allows crawlers, you can start another run here.",
 };
 
+// The recheck control on a published site. A visitor can ask for a fresh check
+// instead of waiting for the scheduled one. These strings cover the button, the
+// live line while it runs, the confirmation once it settles, the plain line for
+// a recheck that could not complete, and the throttle reply the API sends when
+// checks come too fast.
+export const checkNowCopy = {
+  button: "Check now",
+  checking: "Checking for updates.",
+  upToDate: "Up to date.",
+  // Shown when a recheck ends in failure but the API gave no specific reason.
+  // The last good file is still on the page, so this points back to it.
+  recheckFailed: "We could not finish the recheck this time. The file above is the last version we generated.",
+  rateLimited: "You have made a lot of requests. Please try again later.",
+  generic: "We could not start a check just now. Please try again in a moment.",
+};
+
+// The cooldown reply carries a Retry-After in seconds. Round up to whole minutes
+// so the wait reads as a plain "about N minutes" instead of an exact count.
+export function checkCooldownText(minutes: number): string {
+  const unit = minutes === 1 ? "minute" : "minutes";
+  return `This site was checked recently. You can check again in about ${minutes} ${unit}.`;
+}
+
 // One UTC formatter for every server rendered timestamp, so the same instant
 // reads identically wherever the page renders.
 function formatUtc(iso: string): string {
