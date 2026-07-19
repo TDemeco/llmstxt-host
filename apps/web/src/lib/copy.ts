@@ -229,6 +229,13 @@ export const enhancementCopy: Record<EnhancementState, string> = {
   full: "",
 };
 
+// Shown when most crawled pages held little extractable text relative to their
+// markup size. It states only what the crawl measured, never why.
+export const thinContentCopy = {
+  heading: "Pages had little text for their size",
+  body: "When we crawled this site, most pages carried very little extractable text relative to their size, so the generated file reflects what the server sent.",
+};
+
 // The curated page list for one version. Kept copy free like the rest of the
 // product surface so the component only arranges what these strings say.
 export const curatedCopy = {
