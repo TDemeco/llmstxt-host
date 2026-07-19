@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { CuratedSections } from "@/components/CuratedSections";
 import { FilePanel } from "@/components/FilePanel";
@@ -10,24 +10,50 @@ import { RawFileFallback } from "@/components/RawFileFallback";
 import { VersionTimeline } from "@/components/VersionTimeline";
 import { api } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
-import { siteCopy, submitErrorText } from "@/lib/copy";
+import { checkCooldownText, checkNowCopy, jobFailureText, siteCopy, submitErrorText } from "@/lib/copy";
 import { bracketHost } from "@/lib/submit";
 import { useSiteProgress, type SiteProgress } from "@/lib/useSiteProgress";
 
 type SiteInfo = components["schemas"]["SiteInfo"];
 
-// A run that finished while the visitor watched has a file now but no server
-// snapshot of it, so fetch the fresh metadata first, then the pinned bytes for
-// that exact version, and hand both to the same panel the server renders.
-// Pinning the bytes to the version number keeps the panel, the curated list, and
-// the metadata on one version even if a newer one publishes mid load. A degraded
-// run still published a file, so this path covers it too. While the fetch is in
-// flight, or if it stumbles, the raw address is always there to fall back on.
-function ReadyFile({ host }: { host: string }) {
-  const [loaded, setLoaded] = useState<{ site: SiteInfo; fileText: string } | null>(null);
+type ReadyFileViewProps = {
+  host: string;
+  initialSite: SiteInfo | null;
+  initialFileText: string | null;
+};
+
+// The published file view, shared by the server rendered page and the live
+// completion path: the panel, the recheck button, the curated page list, and the
+// version history, all sitting on one version.
+//
+// The server hands over the site snapshot and the pinned bytes when it has them,
+// so the file paints on the first render with no client fetch. A run that
+// finished while the visitor watched arrives with nothing, so it fetches the
+// fresh metadata first, then the pinned bytes for that exact version. Pinning the
+// bytes to the version number keeps the panel, the curated list, and the metadata
+// on one version even if a newer one publishes mid load. A degraded run still
+// published a file, so that path is covered too. While the fetch is in flight, or
+// if it stumbles, the raw address is always there to fall back on.
+// A finished recheck bumps a refresh key to re-run this load and remount the
+// history, so a newly published version replaces what is shown without the file
+// blinking out. A failed refetch leaves the old bytes in place instead of the
+// fallback, since loaded only clears on the very first load.
+export function ReadyFileView({ host, initialSite, initialFileText }: ReadyFileViewProps) {
+  const hasInitial = initialSite !== null && initialFileText !== null;
+  const [loaded, setLoaded] = useState<{ site: SiteInfo; fileText: string } | null>(
+    hasInitial ? { site: initialSite, fileText: initialFileText } : null,
+  );
   const [failed, setFailed] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
+  // The server already rendered these bytes, so the first load has nothing to do.
+  // Consume the flag on mount and let a recheck be what fetches next.
+  const skipInitialFetch = useRef(hasInitial);
 
   useEffect(() => {
+    if (skipInitialFetch.current) {
+      skipInitialFetch.current = false;
+      return;
+    }
     let cancelled = false;
     async function load() {
       try {
@@ -57,20 +83,155 @@ function ReadyFile({ host }: { host: string }) {
     return () => {
       cancelled = true;
     };
-  }, [host]);
+  }, [host, refreshKey]);
 
   if (loaded) {
     const number = loaded.site.current_version?.number;
     return (
       <div className="flex w-full flex-col gap-8">
         <FilePanel site={loaded.site} fileText={loaded.fileText} />
+        <CheckNow host={host} onChecked={() => setRefreshKey((n) => n + 1)} />
         {number !== undefined ? <CuratedSections host={host} number={number} /> : null}
-        <VersionTimeline host={host} />
+        <VersionTimeline key={refreshKey} host={host} />
       </div>
     );
   }
 
   return <RawFileFallback host={host} body={failed ? siteCopy.readyBody : siteCopy.preparingFile} />;
+}
+
+// Turn the API's refusal into one plain sentence. The cooldown reply is the only
+// one that carries a Retry-After, read here in seconds and shown as whole
+// minutes. Everything past the two named reasons falls to a safe generic line.
+function checkNoticeText(reason: string, retryAfter: string | null): string {
+  if (reason === "check_cooldown") {
+    const seconds = Number(retryAfter);
+    const minutes = Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds / 60) : 1;
+    return checkCooldownText(minutes);
+  }
+  if (reason === "rate_limited") return checkNowCopy.rateLimited;
+  return checkNowCopy.generic;
+}
+
+type TerminalState = "succeeded" | "degraded" | "failed";
+
+// Watches one recheck to its end with a fresh poller and shows a quiet live line
+// while it runs. The file above it stays put the whole time, so this only reports
+// motion. onDone fires once, when the run parks on a terminal state, and carries
+// that state plus any failure reason so the caller can tell a finish from a
+// recheck that could not complete.
+function CheckWatch({
+  host,
+  onDone,
+}: {
+  host: string;
+  onDone: (state: TerminalState, reason: string | null) => void;
+}) {
+  const progress = useSiteProgress(host);
+  const terminal: TerminalState | null =
+    progress.state === "succeeded" || progress.state === "degraded" || progress.state === "failed"
+      ? progress.state
+      : null;
+  const fired = useRef(false);
+
+  useEffect(() => {
+    if (terminal && !fired.current) {
+      fired.current = true;
+      onDone(terminal, progress.outcome?.reason ?? null);
+    }
+  }, [terminal, onDone, progress.outcome]);
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="flex items-center gap-2 text-sm text-neutral-600 dark:text-neutral-400"
+    >
+      <span aria-hidden="true" className="h-3 w-3 animate-pulse rounded-full bg-neutral-400" />
+      {checkNowCopy.checking}
+    </div>
+  );
+}
+
+type CheckPhase = "idle" | "submitting" | "checking" | "done";
+
+// The recheck control under a published file. A click asks the API for a fresh
+// run, then watches it with the same poller the first run used, so the visitor
+// sees the recheck happen without the file ever leaving the page. A throttled or
+// refused request turns into one plain line and leaves the button ready to retry.
+function CheckNow({ host, onChecked }: { host: string; onChecked: () => void }) {
+  const [phase, setPhase] = useState<CheckPhase>("idle");
+  const [notice, setNotice] = useState<string | null>(null);
+  const [run, setRun] = useState(0);
+
+  async function start() {
+    if (phase === "submitting" || phase === "checking") return;
+    setNotice(null);
+    setPhase("submitting");
+    try {
+      const { data, error, response } = await api.POST("/api/sites/{host}/check", {
+        params: { path: { host } },
+      });
+      if (data) {
+        // A 202 means the run is queued or already going, so watch it from a
+        // fresh poller. The remount key restarts that poller for a second check.
+        setRun((n) => n + 1);
+        setPhase("checking");
+        return;
+      }
+      // The error body is a union: the throttle replies carry a reason, the
+      // validation shape does not, so narrow before reading it.
+      const reason = error && "reason" in error ? error.reason : "";
+      setNotice(checkNoticeText(reason, response.headers.get("retry-after")));
+      setPhase("idle");
+    } catch {
+      // A transport failure rejects with no body, so fall back to the plain line.
+      setNotice(checkNowCopy.generic);
+      setPhase("idle");
+    }
+  }
+
+  // The watched run reached a terminal state. A succeeded or degraded run
+  // republished or held the file, so it is the latest version. Pull in the
+  // newest file and history, then show a short confirmation. A failed recheck
+  // could not finish, so it says so plainly and leaves the last good file in
+  // place with the button ready to try again. It never claims the file is up
+  // to date.
+  function settle(state: TerminalState, reason: string | null) {
+    if (state === "failed") {
+      setNotice(reason ? jobFailureText(reason) : checkNowCopy.recheckFailed);
+      setPhase("idle");
+      return;
+    }
+    onChecked();
+    setPhase("done");
+  }
+
+  const busy = phase === "submitting" || phase === "checking";
+
+  return (
+    <div className="flex w-full max-w-xl flex-col gap-3">
+      <button
+        type="button"
+        onClick={start}
+        disabled={busy}
+        className="self-start rounded-lg bg-neutral-900 px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-neutral-700 focus:outline-none focus:ring-2 focus:ring-neutral-400 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-white dark:text-neutral-900 dark:hover:bg-neutral-200"
+      >
+        {checkNowCopy.button}
+      </button>
+      {phase === "checking" ? <CheckWatch key={run} host={host} onDone={settle} /> : null}
+      {phase === "done" ? (
+        <p role="status" aria-live="polite" className="text-sm text-neutral-600 dark:text-neutral-400">
+          {checkNowCopy.upToDate}
+        </p>
+      ) : null}
+      {notice ? (
+        <p role="status" aria-live="polite" className="text-sm text-neutral-600 dark:text-neutral-400">
+          {notice}
+        </p>
+      ) : null}
+    </div>
+  );
 }
 
 type SiteLiveProps = {
@@ -136,7 +297,8 @@ function LiveView({ host, initialSite, onRetried }: LiveViewProps) {
   const view = viewFor(progress, initialSite);
 
   if (view === "ready") {
-    return <ReadyFile host={host} />;
+    // The live path has no server data at mount, so fetch it.
+    return <ReadyFileView host={host} initialSite={null} initialFileText={null} />;
   }
 
   if (view === "failed") {

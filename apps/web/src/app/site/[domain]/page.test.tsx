@@ -2,18 +2,21 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { components } from "@/lib/api/schema";
-import { degradedCopy, filePanelCopy, siteCopy } from "@/lib/copy";
+import { checkNowCopy, degradedCopy, filePanelCopy, siteCopy } from "@/lib/copy";
 
 import SitePage from "./page";
 
 type SiteInfo = components["schemas"]["SiteInfo"];
 type VersionInfo = components["schemas"]["VersionInfo"];
 
-const { getMock } = vi.hoisted(() => ({ getMock: vi.fn() }));
+const { getMock, clientGetMock } = vi.hoisted(() => ({
+  getMock: vi.fn(),
+  clientGetMock: vi.fn(),
+}));
 
 vi.mock("@/lib/api/server", () => ({ serverApi: { GET: getMock } }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
-vi.mock("@/lib/api/client", () => ({ api: { GET: vi.fn(), POST: vi.fn() } }));
+vi.mock("@/lib/api/client", () => ({ api: { GET: clientGetMock, POST: vi.fn() } }));
 // The two version blocks fetch their own data in an effect. Stand them in with
 // markers so these tests stay about the page composition, not their internals.
 vi.mock("@/components/CuratedSections", () => ({
@@ -80,6 +83,9 @@ describe("SitePage", () => {
     render(await SitePage(pageProps("example.com")));
 
     expect(screen.getByText(degradedCopy.partial_crawl)).toBeInTheDocument();
+    // The shared ready view carries the recheck control for an already published
+    // site, not just for a run that completes live.
+    expect(screen.getByRole("button", { name: checkNowCopy.button })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: filePanelCopy.rawLinkLabel })).toHaveAttribute(
       "href",
       "/example.com/llms.txt",
@@ -102,20 +108,19 @@ describe("SitePage", () => {
       }
       return Promise.resolve({ data: null, response: { status: 502 } });
     });
+    // The server had no bytes, so the shared view tries its own fetch. Make that
+    // come back empty too, so it settles on the raw link fallback.
+    clientGetMock.mockResolvedValue({ data: null });
 
     const { container } = render(await SitePage(pageProps("example.com")));
 
-    expect(screen.getByText(siteCopy.readyBody)).toBeInTheDocument();
+    expect(await screen.findByText(siteCopy.readyBody)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: siteCopy.readyLinkLabel })).toHaveAttribute(
       "href",
       "/api/sites/example.com/llms.txt",
     );
     // No empty panel: without file text there is nothing to copy or download.
     expect(container.querySelector("pre")).toBeNull();
-    // The curated list and timeline still render: they fetch their own data and
-    // do not depend on the file text being present.
-    expect(screen.getByTestId("curated")).toBeInTheDocument();
-    expect(screen.getByTestId("timeline")).toBeInTheDocument();
   });
 
   it("turns a 404 into a funnel with a prefilled submit form", async () => {

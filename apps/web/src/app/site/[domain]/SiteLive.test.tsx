@@ -1,13 +1,20 @@
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { filePanelCopy } from "@/lib/copy";
 import type { components } from "@/lib/api/schema";
-import { jobFailureCopy, progressStepCopy, siteCopy, submitErrorText } from "@/lib/copy";
+import {
+  checkCooldownText,
+  checkNowCopy,
+  jobFailureCopy,
+  progressStepCopy,
+  siteCopy,
+  submitErrorText,
+} from "@/lib/copy";
 import type { SiteProgress } from "@/lib/useSiteProgress";
 
-import { SiteLive } from "./SiteLive";
+import { ReadyFileView, SiteLive } from "./SiteLive";
 
 type SiteInfo = components["schemas"]["SiteInfo"];
 type VersionInfo = components["schemas"]["VersionInfo"];
@@ -65,6 +72,38 @@ function siteProgress(overrides: Partial<SiteProgress> = {}): SiteProgress {
     reconnecting: false,
     ...overrides,
   };
+}
+
+// Renders the ready view for a site with a current version and its bytes on
+// hand, so the check now control shows. Progress state is overridable so a test
+// can hold the recheck mid run or land it on a terminal state.
+async function renderReady(progress: Partial<SiteProgress> = {}) {
+  const version: VersionInfo = {
+    number: 1,
+    created_at: "2026-07-18T12:00:00Z",
+    generator_version: "1.0.0",
+    trigger: "submit",
+    degraded_reason: null,
+    thin_share: null,
+  };
+  getMock.mockImplementation((path: string) => {
+    if (path === "/api/sites/{host}") {
+      return Promise.resolve({ data: siteInfo({ current_version: version }) });
+    }
+    return Promise.resolve({ data: "# Example llms" });
+  });
+  useSiteProgressMock.mockReturnValue(siteProgress({ versionReady: true, ...progress }));
+  const view = render(<SiteLive host="example.com" initialSite={siteInfo()} />);
+  expect(await screen.findByText("# Example llms")).toBeInTheDocument();
+  return view;
+}
+
+// Repoints the progress mock at a new snapshot and re-renders, standing in for a
+// live poll that lands a new state. The static mock never updates on its own, so
+// a rerender is how the watcher sees a running to terminal transition.
+function landProgress(view: ReturnType<typeof render>, progress: Partial<SiteProgress>) {
+  useSiteProgressMock.mockReturnValue(siteProgress({ versionReady: true, ...progress }));
+  view.rerender(<SiteLive host="example.com" initialSite={siteInfo()} />);
 }
 
 afterEach(() => {
@@ -204,5 +243,164 @@ describe("SiteLive", () => {
       params: { path: { host: "example.com", number: 1 } },
       parseAs: "text",
     });
+  });
+
+  it("offers a check now button on the ready view", async () => {
+    await renderReady();
+    expect(screen.getByRole("button", { name: checkNowCopy.button })).toBeInTheDocument();
+  });
+
+  it("renders the file and the check now button from server data without a fetch", () => {
+    const version: VersionInfo = {
+      number: 1,
+      created_at: "2026-07-18T12:00:00Z",
+      generator_version: "1.0.0",
+      trigger: "submit",
+      degraded_reason: null,
+      thin_share: null,
+    };
+    render(
+      <ReadyFileView
+        host="example.com"
+        initialSite={siteInfo({ current_version: version })}
+        initialFileText="# Example llms"
+      />,
+    );
+
+    // Seeded from the server props, so the file and its recheck button paint on
+    // the first render and the load effect skips its fetch.
+    expect(screen.getByText("# Example llms")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: checkNowCopy.button })).toBeInTheDocument();
+    expect(getMock).not.toHaveBeenCalled();
+  });
+
+  it("posts to the check endpoint when the button is clicked", async () => {
+    await renderReady();
+    postMock.mockResolvedValue({
+      data: { host: "example.com", action: "requeued" },
+      response: { status: 202 },
+    });
+    const user = userEvent.setup();
+
+    await user.click(screen.getByRole("button", { name: checkNowCopy.button }));
+    expect(postMock).toHaveBeenCalledWith("/api/sites/{host}/check", {
+      params: { path: { host: "example.com" } },
+    });
+  });
+
+  it("shows a live checking line after a 202 without removing the file", async () => {
+    await renderReady({ state: "running" });
+    postMock.mockResolvedValue({
+      data: { host: "example.com", action: "requeued" },
+      response: { status: 202 },
+    });
+    const user = userEvent.setup();
+
+    await user.click(screen.getByRole("button", { name: checkNowCopy.button }));
+    expect(await screen.findByText(checkNowCopy.checking)).toBeInTheDocument();
+    // The published file stays put while the recheck runs.
+    expect(screen.getByText("# Example llms")).toBeInTheDocument();
+  });
+
+  it("confirms the check and refreshes the view once the run reaches a terminal state", async () => {
+    await renderReady({ state: "succeeded" });
+    postMock.mockResolvedValue({
+      data: { host: "example.com", action: "requeued" },
+      response: { status: 202 },
+    });
+    const callsBeforeCheck = getMock.mock.calls.length;
+    const user = userEvent.setup();
+
+    await user.click(screen.getByRole("button", { name: checkNowCopy.button }));
+    expect(await screen.findByText(checkNowCopy.upToDate)).toBeInTheDocument();
+    // A finished run re-runs the ready view's own fetches so a new version shows.
+    await waitFor(() =>
+      expect(getMock.mock.calls.length).toBeGreaterThan(callsBeforeCheck),
+    );
+  });
+
+  it("holds the checking line while running, then confirms and refetches on success", async () => {
+    const view = await renderReady({ state: "running" });
+    postMock.mockResolvedValue({
+      data: { host: "example.com", action: "requeued" },
+      response: { status: 202 },
+    });
+    const callsBeforeCheck = getMock.mock.calls.length;
+    const user = userEvent.setup();
+
+    await user.click(screen.getByRole("button", { name: checkNowCopy.button }));
+
+    // While the run is still going the live line shows, the file stays, and
+    // nothing has confirmed or refetched yet.
+    expect(await screen.findByText(checkNowCopy.checking)).toBeInTheDocument();
+    expect(screen.getByText("# Example llms")).toBeInTheDocument();
+    expect(screen.queryByText(checkNowCopy.upToDate)).not.toBeInTheDocument();
+    expect(getMock.mock.calls.length).toBe(callsBeforeCheck);
+
+    // The poller now lands on a terminal success. The watcher reads that as the
+    // run finishing, so the confirmation shows and the ready view refetches.
+    landProgress(view, { state: "succeeded" });
+    expect(await screen.findByText(checkNowCopy.upToDate)).toBeInTheDocument();
+    await waitFor(() =>
+      expect(getMock.mock.calls.length).toBeGreaterThan(callsBeforeCheck),
+    );
+  });
+
+  it("reports a failed recheck with its reason and never claims the file is up to date", async () => {
+    await renderReady({
+      state: "failed",
+      outcome: { reason: "unreachable", degraded_reason: null },
+    });
+    postMock.mockResolvedValue({
+      data: { host: "example.com", action: "requeued" },
+      response: { status: 202 },
+    });
+    const user = userEvent.setup();
+
+    await user.click(screen.getByRole("button", { name: checkNowCopy.button }));
+
+    // A failed recheck shows its own reason text and skips the up to date
+    // confirmation, since the file was not re-verified.
+    expect(await screen.findByText(jobFailureCopy.unreachable)).toBeInTheDocument();
+    expect(screen.queryByText(checkNowCopy.upToDate)).not.toBeInTheDocument();
+  });
+
+  it("reports the cooldown in minutes read from the Retry-After header", async () => {
+    await renderReady();
+    postMock.mockResolvedValue({
+      error: { reason: "check_cooldown", message: "too soon" },
+      response: { status: 429, headers: new Headers({ "Retry-After": "120" }) },
+    });
+    const user = userEvent.setup();
+
+    await user.click(screen.getByRole("button", { name: checkNowCopy.button }));
+    // 120 seconds rounds up to two whole minutes.
+    expect(await screen.findByText(checkCooldownText(2))).toBeInTheDocument();
+    // A cooldown does not start the checking state.
+    expect(screen.queryByText(checkNowCopy.checking)).not.toBeInTheDocument();
+  });
+
+  it("shows the rate limited message on a 429 rate_limited", async () => {
+    await renderReady();
+    postMock.mockResolvedValue({
+      error: { reason: "rate_limited", message: "slow down" },
+      response: { status: 429, headers: new Headers() },
+    });
+    const user = userEvent.setup();
+
+    await user.click(screen.getByRole("button", { name: checkNowCopy.button }));
+    expect(await screen.findByText(checkNowCopy.rateLimited)).toBeInTheDocument();
+  });
+
+  it("falls back to a generic message on any other refusal", async () => {
+    await renderReady();
+    postMock.mockResolvedValue({
+      error: { reason: "queue_unavailable", message: "no queue" },
+      response: { status: 503, headers: new Headers() },
+    });
+    const user = userEvent.setup();
+
+    await user.click(screen.getByRole("button", { name: checkNowCopy.button }));
+    expect(await screen.findByText(checkNowCopy.generic)).toBeInTheDocument();
   });
 });
