@@ -2,10 +2,12 @@
 
 import { useEffect, useState } from "react";
 
+import { CuratedSections } from "@/components/CuratedSections";
 import { FilePanel } from "@/components/FilePanel";
 import { OutcomeNotice } from "@/components/OutcomeNotice";
 import { ProgressStepper } from "@/components/ProgressStepper";
 import { RawFileFallback } from "@/components/RawFileFallback";
+import { VersionTimeline } from "@/components/VersionTimeline";
 import { api } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
 import { siteCopy, submitErrorText } from "@/lib/copy";
@@ -15,10 +17,12 @@ import { useSiteProgress, type SiteProgress } from "@/lib/useSiteProgress";
 type SiteInfo = components["schemas"]["SiteInfo"];
 
 // A run that finished while the visitor watched has a file now but no server
-// snapshot of it, so fetch both the fresh metadata and the raw text and hand
-// them to the same panel the server renders. A degraded run still published a
-// file, so this path covers it too. While the fetch is in flight, or if it
-// stumbles, the raw address is always there to fall back on.
+// snapshot of it, so fetch the fresh metadata first, then the pinned bytes for
+// that exact version, and hand both to the same panel the server renders.
+// Pinning the bytes to the version number keeps the panel, the curated list, and
+// the metadata on one version even if a newer one publishes mid load. A degraded
+// run still published a file, so this path covers it too. While the fetch is in
+// flight, or if it stumbles, the raw address is always there to fall back on.
 function ReadyFile({ host }: { host: string }) {
   const [loaded, setLoaded] = useState<{ site: SiteInfo; fileText: string } | null>(null);
   const [failed, setFailed] = useState(false);
@@ -27,16 +31,21 @@ function ReadyFile({ host }: { host: string }) {
     let cancelled = false;
     async function load() {
       try {
-        const [siteRes, textRes] = await Promise.all([
-          api.GET("/api/sites/{host}", { params: { path: { host } } }),
-          api.GET("/api/sites/{host}/llms.txt", {
-            params: { path: { host } },
-            parseAs: "text",
-          }),
-        ]);
+        const siteRes = await api.GET("/api/sites/{host}", { params: { path: { host } } });
         if (cancelled) return;
-        if (siteRes.data && typeof textRes.data === "string") {
-          setLoaded({ site: siteRes.data, fileText: textRes.data });
+        const site = siteRes.data;
+        const number = site?.current_version?.number;
+        if (!site || number === undefined) {
+          setFailed(true);
+          return;
+        }
+        const textRes = await api.GET("/api/sites/{host}/versions/{number}/llms.txt", {
+          params: { path: { host, number } },
+          parseAs: "text",
+        });
+        if (cancelled) return;
+        if (typeof textRes.data === "string") {
+          setLoaded({ site, fileText: textRes.data });
         } else {
           setFailed(true);
         }
@@ -51,7 +60,14 @@ function ReadyFile({ host }: { host: string }) {
   }, [host]);
 
   if (loaded) {
-    return <FilePanel site={loaded.site} fileText={loaded.fileText} />;
+    const number = loaded.site.current_version?.number;
+    return (
+      <div className="flex w-full flex-col gap-8">
+        <FilePanel site={loaded.site} fileText={loaded.fileText} />
+        {number !== undefined ? <CuratedSections host={host} number={number} /> : null}
+        <VersionTimeline host={host} />
+      </div>
+    );
   }
 
   return <RawFileFallback host={host} body={failed ? siteCopy.readyBody : siteCopy.preparingFile} />;

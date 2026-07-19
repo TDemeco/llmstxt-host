@@ -14,6 +14,16 @@ const { getMock } = vi.hoisted(() => ({ getMock: vi.fn() }));
 vi.mock("@/lib/api/server", () => ({ serverApi: { GET: getMock } }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
 vi.mock("@/lib/api/client", () => ({ api: { GET: vi.fn(), POST: vi.fn() } }));
+// The two version blocks fetch their own data in an effect. Stand them in with
+// markers so these tests stay about the page composition, not their internals.
+vi.mock("@/components/CuratedSections", () => ({
+  CuratedSections: ({ number }: { number: number }) => (
+    <div data-testid="curated">curated {number}</div>
+  ),
+}));
+vi.mock("@/components/VersionTimeline", () => ({
+  VersionTimeline: ({ host }: { host: string }) => <div data-testid="timeline">timeline {host}</div>,
+}));
 
 function versionInfo(overrides: Partial<VersionInfo> = {}): VersionInfo {
   return {
@@ -73,10 +83,13 @@ describe("SitePage", () => {
       "href",
       "/example.com/llms.txt",
     );
-    // The raw text is served as text/plain, so it must be read as text or
-    // openapi-fetch would try to JSON.parse the Markdown.
-    expect(getMock).toHaveBeenCalledWith("/api/sites/{host}/llms.txt", {
-      params: { path: { host: "example.com" } },
+    // The curated list and the timeline render alongside the file panel.
+    expect(screen.getByTestId("curated")).toBeInTheDocument();
+    expect(screen.getByTestId("timeline")).toBeInTheDocument();
+    // The displayed bytes come from the pinned route for that version, read as
+    // text so openapi-fetch does not try to JSON.parse the Markdown.
+    expect(getMock).toHaveBeenCalledWith("/api/sites/{host}/versions/{number}/llms.txt", {
+      params: { path: { host: "example.com", number: 1 } },
       parseAs: "text",
     });
   });
@@ -98,6 +111,10 @@ describe("SitePage", () => {
     );
     // No empty panel: without file text there is nothing to copy or download.
     expect(container.querySelector("pre")).toBeNull();
+    // The curated list and timeline still render: they fetch their own data and
+    // do not depend on the file text being present.
+    expect(screen.getByTestId("curated")).toBeInTheDocument();
+    expect(screen.getByTestId("timeline")).toBeInTheDocument();
   });
 
   it("turns a 404 into a funnel with a prefilled submit form", async () => {
