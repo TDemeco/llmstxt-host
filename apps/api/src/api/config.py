@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     probe_deadline_s: float = Field(default=10.0, gt=0)
     probe_concurrency: int = Field(default=10, gt=0)
     page_cap: int = Field(default=100, gt=0)
+    progress_stale_after_s: int = Field(default=600, gt=0)
 
     # Model enhancement. Every secret and rate defaults to empty or zero, so a
     # stack with no configuration runs the deterministic pipeline and never

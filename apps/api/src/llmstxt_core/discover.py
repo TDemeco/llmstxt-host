@@ -33,6 +33,7 @@ from llmstxt_core.fetch import (
     Fetcher,
     bounded_inflate,
 )
+from llmstxt_core.progress import OnProgress, ProgressSnapshot
 
 # Why a robots fetch forced a whole site disallow, when it was our policy and
 # not the site's own rules. Threaded out so diagnostics can tell an unreachable
@@ -318,11 +319,18 @@ class _Crawl:
     """Holds the mutable state for one crawl and drives the fetcher over the
     frontier. One instance per call to `crawl`."""
 
-    def __init__(self, root_url: str, limits: CrawlLimits, fetcher: Fetcher) -> None:
+    def __init__(
+        self,
+        root_url: str,
+        limits: CrawlLimits,
+        fetcher: Fetcher,
+        on_progress: OnProgress | None = None,
+    ) -> None:
         if "://" not in root_url:
             root_url = "https://" + root_url
         self.limits = limits
         self.fetcher = fetcher
+        self._on_progress = on_progress
         normalized_root = _safe_normalize(root_url)
         self.root_invalid = normalized_root is None
         self.root_input = normalized_root if normalized_root is not None else root_url
@@ -371,11 +379,32 @@ class _Crawl:
         self.sibling_confirmed = False
         self.sibling_dropped = False
 
+    async def _emit(self) -> None:
+        # Report the current crawl counters. Does nothing without a callback, so
+        # the CLI and tests are unaffected. The callback contract requires it not
+        # to raise, and the worker's writer guarantees that by swallowing its own
+        # write failures, so this awaits it directly rather than guarding a case
+        # the one real caller cannot hit.
+        if self._on_progress is None:
+            return
+        await self._on_progress(
+            ProgressSnapshot(
+                phase="crawling",
+                discovered=self.discovered,
+                fetched=self.fetched,
+                described=0,
+            )
+        )
+
     async def run(self) -> CrawlResult:
         if self.root_invalid:
             self.root_error = True
             self.errors.append((self.root_input, "invalid root URL"))
             return self._result()
+        # Move the reader to crawling with zero counters before the opening
+        # robots and root fetch, so a site with slow robots or a slow root does
+        # not sit at queued for seconds.
+        await self._emit()
         root_outcome = await self.fetcher.fetch(self.root_input, allow_url=self._allow_robots)
         if isinstance(root_outcome, FetchFailure):
             if root_outcome.kind == "disallowed":
@@ -399,6 +428,7 @@ class _Crawl:
         self.root_locale = url_locale(final)
         if 200 <= root_outcome.status < 300:
             self.fetched += 1
+            await self._emit()
         if root_outcome.status >= 400:
             self.root_error = True
             self.errors.append((final, f"HTTP {root_outcome.status}"))
@@ -808,6 +838,7 @@ class _Crawl:
             return None
         if 200 <= outcome.status < 300:
             self.fetched += 1
+            await self._emit()
         return outcome
 
     async def _keep(self, response: FetchedResponse) -> CrawledPage | None:
@@ -913,7 +944,13 @@ def _loc_lastmod_entries(tree: ElementTree.Element, parent_tag: str) -> list[tup
     return entries
 
 
-async def crawl(root_url: str, limits: CrawlLimits, *, fetcher: Fetcher | None = None) -> CrawlResult:
+async def crawl(
+    root_url: str,
+    limits: CrawlLimits,
+    *,
+    fetcher: Fetcher | None = None,
+    on_progress: OnProgress | None = None,
+) -> CrawlResult:
     """Discover and fetch a site into a `CrawlResult`. Robots first, sitemap
     if it yields in-scope URLs, BFS otherwise, all over one deterministic
     frontier under the caps in `limits`.
@@ -921,12 +958,15 @@ async def crawl(root_url: str, limits: CrawlLimits, *, fetcher: Fetcher | None =
     One fetcher drives the whole crawl. Sitemap fetches pass a larger body cap
     scoped to that one request, so a big sitemap is never truncated, while
     sharing the deadline, attempt budget, and politeness with every other fetch.
+
+    `on_progress`, when given, is awaited with a `ProgressSnapshot` as the crawl
+    opens and on every fetched page, so a caller can watch the count climb.
     """
     owns_fetcher = fetcher is None
     if fetcher is None:
         fetcher = Fetcher(limits)
     try:
-        return await _Crawl(root_url, limits, fetcher).run()
+        return await _Crawl(root_url, limits, fetcher, on_progress).run()
     finally:
         if owns_fetcher:
             await fetcher.aclose()

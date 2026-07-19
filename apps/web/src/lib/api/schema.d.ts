@@ -72,6 +72,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/sites/{host}/progress": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Progress */
+        get: operations["get_progress_api_sites__host__progress_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -119,6 +136,40 @@ export interface components {
              * @constant
              */
             status: "unavailable";
+        };
+        /** ProgressCounters */
+        ProgressCounters: {
+            /** Described */
+            described: number;
+            /** Discovered */
+            discovered: number;
+            /** Fetched */
+            fetched: number;
+            /** Page Cap */
+            page_cap: number | null;
+        };
+        /** ProgressOutcome */
+        ProgressOutcome: {
+            /** Degraded Reason */
+            degraded_reason: string | null;
+            /** Reason */
+            reason: string | null;
+        };
+        /** ProgressResponse */
+        ProgressResponse: {
+            counters: components["schemas"]["ProgressCounters"];
+            outcome: components["schemas"]["ProgressOutcome"];
+            /** Phase */
+            phase: ("queued" | "crawling" | "describing" | "assembling" | "finishing") | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "queued" | "running" | "succeeded" | "degraded" | "failed";
+            /** Updated At */
+            updated_at: string | null;
+            /** Version Ready */
+            version_ready: boolean;
         };
         /** SiteInfo */
         SiteInfo: {
@@ -373,6 +424,46 @@ export interface operations {
                 };
             };
             /** @description No version has been generated for that host yet. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_progress_api_sites__host__progress_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                host: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProgressResponse"];
+                };
+            };
+            /** @description Not Found */
             404: {
                 headers: {
                     [name: string]: unknown;
