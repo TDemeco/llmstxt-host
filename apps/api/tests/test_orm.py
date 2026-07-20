@@ -265,6 +265,47 @@ def test_new_version_defaults_to_no_enhancement(engine):
         assert version.enhancement_detail == {}
 
 
+def test_version_change_summary_round_trips(engine):
+    summary = {
+        "schema": 1,
+        "entries_added": {"count": 1, "urls": ["https://h.example/new"]},
+    }
+    with Session(engine) as session:
+        site = Site(host="summary.example", root_url="https://summary.example/")
+        session.add(site)
+        session.flush()
+        version = make_version(site.id)
+        version.change_summary = summary
+        session.add(version)
+        session.commit()
+        version_id = version.id
+
+    with Session(engine) as session:
+        stored = session.get(Version, version_id)
+        assert stored is not None
+        assert stored.change_summary == summary
+
+
+def test_version_change_summary_none_persists_as_sql_null(engine):
+    with Session(engine) as session:
+        site = Site(host="null-summary.example", root_url="https://null-summary.example/")
+        session.add(site)
+        session.flush()
+        version = make_version(site.id)
+        version.change_summary = None
+        session.add(version)
+        session.commit()
+        version_id = version.id
+
+    with psycopg.connect(TEST_DB_URL) as conn:
+        row = conn.execute(
+            "select change_summary is null, change_summary::text "
+            "from versions where id = %s",
+            (version_id,),
+        ).fetchone()
+    assert row == (True, None)
+
+
 def test_version_rejects_bad_enhancement_state(engine):
     with Session(engine) as session:
         site = Site(host="i.example", root_url="https://i.example/")
