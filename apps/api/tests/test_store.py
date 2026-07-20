@@ -1,5 +1,5 @@
 import asyncio
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 
 import psycopg
@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from support import TEST_DB_URL, backdate, pages, versions
+from test_change_summary_migration import _load_migration
 from test_classify import page, result_of
 
 from api import store
@@ -24,7 +25,8 @@ from api.store import (
 )
 from llmstxt_core.classify import classify
 from llmstxt_core.discover import CrawlResult, PermanentLoss
-from llmstxt_core.models import RenderManifest
+from llmstxt_core.manifest_diff import diff_manifests
+from llmstxt_core.models import ManifestEntry, RenderManifest, Section
 from llmstxt_core.pipeline import GENERATOR_VERSION, PIPELINE_VERSION, build_manifest
 
 ROOT = "https://s.test/"
@@ -202,6 +204,36 @@ async def version_rows(engine, site_id):
             )
         ).scalars().all()
         return _row_dicts(Version, rows)
+
+
+async def update_current_version(engine, site_id, **values):
+    async with AsyncSession(engine) as session:
+        async with session.begin():
+            current = (
+                await session.execute(
+                    select(Version)
+                    .where(Version.site_id == site_id)
+                    .order_by(Version.number.desc())
+                    .limit(1)
+                )
+            ).scalar_one()
+            for key, value in values.items():
+                setattr(current, key, value)
+
+
+def with_manifest(run, manifest):
+    if run.enhanced is not None:
+        return replace(run, enhanced=replace(run.enhanced, manifest=manifest))
+    assert run.deterministic is not None
+    return replace(run, deterministic=replace(run.deterministic, manifest=manifest))
+
+
+def summary_manifest(*entries, summary="Summary"):
+    return RenderManifest(
+        site_name="Example",
+        summary=summary,
+        sections=[Section(name="Docs", entries=list(entries))],
+    )
 
 
 # --- closeout decision tests (pure logic, no database) ----------------------
@@ -549,6 +581,7 @@ async def test_initial_run_publishes_version_one(engine):
     assert rows[0].rendered_text == "one"
     assert rows[0].trigger == "initial"
     assert rows[0].generator_version == GENERATOR_VERSION
+    assert rows[0].change_summary is None
     check = (await checks(engine, site_id))[-1]
     assert check.outcome == "changed"
     assert check.detail["publish_reason"] == "initial"
@@ -567,10 +600,15 @@ async def test_closeout_writes_thin_share_on_published_version(engine):
     assert rows[0].thin_share == 1.0
 
 
-async def test_identical_render_does_not_publish(engine):
+async def test_identical_render_does_not_publish_or_compute_summary(engine, monkeypatch):
     site_id = await new_site(engine)
     await close_run(engine, site_id, make_run(text="same"), started_at=utcnow())
     await backdate(engine, site_id)
+
+    def fail_diff(old, new):
+        raise AssertionError("nonpublishing closeout computed a summary")
+
+    monkeypatch.setattr(store, "diff_manifests", fail_diff)
     await close_run(engine, site_id, make_run(text="same"), started_at=utcnow())
 
     assert [v.number for v in await versions(engine, site_id)] == [1]
@@ -593,6 +631,299 @@ async def test_changed_render_publishes_version_two(engine):
     assert (await checks(engine, site_id))[-1].detail["publish_reason"] == "rendered_text"
 
 
+async def test_semantic_publication_stores_the_manifest_diff(engine):
+    site_id = await new_site(engine)
+    old_manifest = summary_manifest(
+        ManifestEntry(url="https://s.test/a", name="A"),
+        summary="Old summary",
+    )
+    new_manifest = summary_manifest(
+        ManifestEntry(url="https://s.test/a", name="A"),
+        ManifestEntry(url="https://s.test/b", name="B"),
+        summary="New summary",
+    )
+    await close_run(
+        engine,
+        site_id,
+        with_manifest(make_run(text="one"), old_manifest),
+        started_at=utcnow(),
+    )
+    await backdate(engine, site_id)
+    await close_run(
+        engine,
+        site_id,
+        with_manifest(make_run(text="two"), new_manifest),
+        started_at=utcnow(),
+    )
+
+    rows = await versions(engine, site_id)
+    assert rows[1].change_summary == {
+        "schema": 1,
+        "entries_added": {"count": 1, "urls": ["https://s.test/b"]},
+        "summary_reworded": True,
+    }
+
+
+async def test_cleared_degradation_with_identical_manifest_stores_bare_summary(engine):
+    site_id = await new_site(engine)
+    crawl = result_of(*site_pages(), root_url=ROOT)
+    classified = classify(crawl)
+    degraded = enhanced_candidate(
+        crawl,
+        classified,
+        text="body",
+        state="full",
+        degraded="truncated_content",
+    )
+    await close_run(
+        engine,
+        site_id,
+        make_run(text="body", enhanced=degraded),
+        started_at=utcnow(),
+    )
+    await backdate(engine, site_id)
+    improved = enhanced_candidate(crawl, classified, text="body", state="full")
+    await close_run(
+        engine,
+        site_id,
+        make_run(text="body", enhanced=improved, generation_changed=False),
+        started_at=utcnow(),
+    )
+
+    rows = await versions(engine, site_id)
+    assert rows[1].change_summary == {"schema": 1}
+
+
+@pytest.mark.parametrize(
+    ("field", "old_value"),
+    [("generator_version", "gen-0"), ("pipeline_version", "pipe-0")],
+)
+async def test_version_constant_only_publication_marks_deployment_change(
+    engine, field, old_value
+):
+    site_id = await new_site(engine)
+    await close_run(engine, site_id, make_run(text="same"), started_at=utcnow())
+    await backdate(engine, site_id)
+    await update_current_version(engine, site_id, **{field: old_value})
+
+    await close_run(engine, site_id, make_run(text="same"), started_at=utcnow())
+
+    rows = await versions(engine, site_id)
+    assert rows[1].change_summary == {"schema": 1, "deployment_change": True}
+
+
+async def test_version_constant_and_enhancement_change_store_both_flags(engine):
+    site_id = await new_site(engine)
+    await close_run(engine, site_id, make_run(text="same", state="none"), started_at=utcnow())
+    await backdate(engine, site_id)
+    await update_current_version(engine, site_id, generator_version="gen-0")
+    crawl = result_of(*site_pages(), root_url=ROOT)
+    classified = classify(crawl)
+    enhanced = enhanced_candidate(crawl, classified, text="same", state="full")
+
+    await close_run(
+        engine,
+        site_id,
+        make_run(text="same", enhanced=enhanced, generation_changed=False),
+        started_at=utcnow(),
+    )
+
+    rows = await versions(engine, site_id)
+    assert rows[1].change_summary == {
+        "schema": 1,
+        "deployment_change": True,
+        "enhancement": "improved",
+    }
+
+
+async def test_semantic_change_omits_deployment_flag_for_version_constant_change(engine):
+    site_id = await new_site(engine)
+    old_manifest = summary_manifest(ManifestEntry(url="https://s.test/a", name="A"))
+    new_manifest = summary_manifest(
+        ManifestEntry(url="https://s.test/a", name="A"),
+        ManifestEntry(url="https://s.test/b", name="B"),
+    )
+    await close_run(
+        engine,
+        site_id,
+        with_manifest(make_run(text="one"), old_manifest),
+        started_at=utcnow(),
+    )
+    await backdate(engine, site_id)
+    await update_current_version(engine, site_id, pipeline_version="pipe-0")
+
+    await close_run(
+        engine,
+        site_id,
+        with_manifest(make_run(text="two"), new_manifest),
+        started_at=utcnow(),
+    )
+
+    summary = (await versions(engine, site_id))[1].change_summary
+    assert summary["entries_added"] == {
+        "count": 1,
+        "urls": ["https://s.test/b"],
+    }
+    assert "deployment_change" not in summary
+
+
+async def test_byte_identical_enhancement_rise_stores_improved_flag(engine):
+    site_id = await new_site(engine)
+    await close_run(engine, site_id, make_run(text="body", state="none"), started_at=utcnow())
+    await backdate(engine, site_id)
+    crawl = result_of(*site_pages(), root_url=ROOT)
+    classified = classify(crawl)
+    enhanced = enhanced_candidate(crawl, classified, text="body", state="full")
+
+    await close_run(
+        engine,
+        site_id,
+        make_run(text="body", enhanced=enhanced, generation_changed=False),
+        started_at=utcnow(),
+    )
+
+    rows = await versions(engine, site_id)
+    assert rows[1].change_summary == {"schema": 1, "enhancement": "improved"}
+
+
+async def test_enhancement_fall_stores_reverted_flag(engine):
+    site_id = await new_site(engine)
+    crawl, classified = await _seed_full_version(engine, site_id, text="full body")
+    await backdate(engine, site_id)
+    partial = enhanced_candidate(crawl, classified, text="partial body", state="partial")
+
+    await close_run(
+        engine,
+        site_id,
+        make_run(text="partial body", enhanced=partial, generation_changed=False),
+        started_at=utcnow(),
+    )
+
+    rows = await versions(engine, site_id)
+    assert rows[1].change_summary == {"schema": 1, "enhancement": "reverted"}
+
+
+@pytest.mark.parametrize(
+    ("case", "candidate_state"),
+    [
+        ("deployment", "none"),
+        ("enhancement_rise", "full"),
+        ("enhancement_fall", "partial"),
+        ("forced_fallback", "none"),
+    ],
+)
+async def test_frozen_migration_summary_matches_live_publication(
+    engine, case, candidate_state
+):
+    if case == "forced_fallback":
+        await seed_enhanced_version_and_pages(engine, urls=[ROOT, DOCS])
+        site_id = SITE_ID
+        run = pending_run(
+            generation_changed=True,
+            pages=[ROOT],
+            permanent_losses=[PermanentLoss(url=DOCS, kind="http_404")],
+        )
+        await close_run(engine, site_id, run, started_at=utcnow(), settings=settings())
+    else:
+        site_id = await new_site(engine)
+        if case == "deployment":
+            await close_run(engine, site_id, make_run(text="same"), started_at=utcnow())
+            await backdate(engine, site_id)
+            await update_current_version(engine, site_id, generator_version="gen-0")
+            run = make_run(text="same")
+        elif case == "enhancement_rise":
+            await close_run(
+                engine,
+                site_id,
+                make_run(text="same", state="none"),
+                started_at=utcnow(),
+            )
+            await backdate(engine, site_id)
+            crawl = result_of(*site_pages(), root_url=ROOT)
+            classified = classify(crawl)
+            run = make_run(
+                text="same",
+                enhanced=enhanced_candidate(crawl, classified, text="same", state="full"),
+                generation_changed=False,
+            )
+        else:
+            crawl, classified = await _seed_full_version(engine, site_id, text="full")
+            await backdate(engine, site_id)
+            run = make_run(
+                text="partial",
+                enhanced=enhanced_candidate(
+                    crawl,
+                    classified,
+                    text="partial",
+                    state="partial",
+                ),
+                generation_changed=False,
+            )
+        await close_run(engine, site_id, run, started_at=utcnow())
+
+    previous, current = await versions(engine, site_id)
+    assert current.generator_version == GENERATOR_VERSION
+    assert current.pipeline_version == PIPELINE_VERSION
+    assert current.enhancement_state == candidate_state
+    migration = _load_migration()
+    frozen = migration._frozen_diff_manifests(
+        previous.render_manifest,
+        current.render_manifest,
+    )
+    migration._apply_frozen_flags(
+        frozen,
+        {
+            "generator_version": previous.generator_version,
+            "pipeline_version": previous.pipeline_version,
+            "enhancement_state": previous.enhancement_state,
+        },
+        {
+            "generator_version": current.generator_version,
+            "pipeline_version": current.pipeline_version,
+            "enhancement_state": current.enhancement_state,
+        },
+    )
+    assert current.change_summary == frozen
+
+
+def test_frozen_migration_uses_stored_constants_for_historical_rows():
+    migration = _load_migration()
+    manifest = asdict(summary_manifest(ManifestEntry(url="https://s.test/a", name="A")))
+    frozen = migration._frozen_diff_manifests(manifest, manifest)
+
+    migration._apply_frozen_flags(
+        frozen,
+        {
+            "generator_version": "gen-0",
+            "pipeline_version": "pipe-0",
+            "enhancement_state": "none",
+        },
+        {
+            "generator_version": "gen-0",
+            "pipeline_version": "pipe-0",
+            "enhancement_state": "none",
+        },
+    )
+
+    assert frozen == {"schema": 1}
+
+
+async def test_manifest_diff_error_rolls_back_and_propagates(engine, monkeypatch):
+    site_id = await new_site(engine)
+    await close_run(engine, site_id, make_run(text="one"), started_at=utcnow())
+    await backdate(engine, site_id)
+    before = await version_rows(engine, site_id)
+
+    def fail_diff(old, new):
+        raise RuntimeError("manifest diff failed")
+
+    monkeypatch.setattr(store, "diff_manifests", fail_diff)
+    with pytest.raises(RuntimeError, match="manifest diff failed"):
+        await close_run(engine, site_id, make_run(text="two"), started_at=utcnow())
+
+    assert await version_rows(engine, site_id) == before
+
+
 async def test_changed_render_records_rendered_bytes_delta(engine):
     site_id = await new_site(engine)
     await close_run(engine, site_id, make_run(text="one"), started_at=utcnow())
@@ -611,10 +942,7 @@ async def test_generator_bump_publishes_over_identical_text(engine):
     await close_run(engine, site_id, make_run(text="frozen"), started_at=utcnow())
     await backdate(engine, site_id)
     # Pretend the live version came from an older renderer.
-    async with AsyncSession(engine) as session:
-        async with session.begin():
-            v1 = (await session.execute(select(Version).where(Version.site_id == site_id))).scalar_one()
-            v1.generator_version = "gen-0"
+    await update_current_version(engine, site_id, generator_version="gen-0")
 
     await close_run(engine, site_id, make_run(text="frozen"), started_at=utcnow())
 
@@ -1065,11 +1393,15 @@ async def test_failed_upgrade_holds_current_and_preserves_llm_inventory(engine):
     assert "llm" in sources
 
 
-async def test_changed_input_model_failure_starts_pending_episode(engine):
+async def test_changed_input_model_failure_starts_pending_episode(engine, monkeypatch):
     site_id = await new_site(engine)
     await _seed_full_version(engine, site_id)
     await backdate(engine, site_id)
 
+    def fail_diff(old, new):
+        raise AssertionError("pending closeout computed a summary")
+
+    monkeypatch.setattr(store, "diff_manifests", fail_diff)
     # Inputs changed and the model failed. The full artifact holds and a pending
     # episode opens rather than downgrading straight to deterministic output.
     await close_run(
@@ -1111,10 +1443,7 @@ async def test_pipeline_bump_publishes_over_identical_text(engine):
     crawl, classified = await _seed_full_version(engine, site_id, text="frozen")
     await backdate(engine, site_id)
     # Pretend the live version came from an older pipeline.
-    async with AsyncSession(engine) as session:
-        async with session.begin():
-            v1 = (await session.execute(select(Version).where(Version.site_id == site_id))).scalar_one()
-            v1.pipeline_version = "pipe-0"
+    await update_current_version(engine, site_id, pipeline_version="pipe-0")
 
     enhanced = enhanced_candidate(crawl, classified, text="frozen")
     await close_run(
@@ -1523,11 +1852,17 @@ async def test_publication_clears_the_pending_marker(engine):
     await seed_pending_episode(engine, pending_since=since)
     # A confirmed loss of a published page forces the swap and ends the episode.
     run = pending_run(
-        generation_changed=True, pages=[ROOT, DOCS],
-        permanent_losses=[PermanentLoss(url=ROOT, kind="http_404")],
+        generation_changed=True, pages=[ROOT],
+        permanent_losses=[PermanentLoss(url=DOCS, kind="http_404")],
     )
+    previous = (await versions(engine, SITE_ID))[0]
+    expected = diff_manifests(previous.render_manifest, asdict(run.deterministic.manifest))
+    expected["enhancement"] = "reverted"
     await close_run(engine, SITE_ID, run, started_at=utcnow(), settings=settings())
-    assert [v.number for v in await versions(engine, SITE_ID)] == [1, 2]
+    published = await versions(engine, SITE_ID)
+    assert [v.number for v in published] == [1, 2]
+    assert published[1].change_summary == expected
+    assert "entries_removed" in published[1].change_summary
     check = await latest_check(engine, SITE_ID)
     assert check.outcome == "changed"
     assert "pending_since" not in check.detail

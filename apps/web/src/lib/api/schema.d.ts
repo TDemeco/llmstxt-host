@@ -219,6 +219,34 @@ export interface components {
             /** Rendered Bytes Delta */
             rendered_bytes_delta: number | null;
         };
+        /** ChangeSummary */
+        ChangeSummary: {
+            /** Deployment Change */
+            deployment_change?: boolean | null;
+            /** Enhancement */
+            enhancement?: ("improved" | "reverted") | null;
+            entries_added?: components["schemas"]["CountedUrls"] | null;
+            entries_moved?: components["schemas"]["CountedUrls"] | null;
+            entries_removed?: components["schemas"]["CountedUrls"] | null;
+            entries_renamed?: components["schemas"]["CountedUrls"] | null;
+            notes_changed?: components["schemas"]["CountedUrls"] | null;
+            optional_flips?: components["schemas"]["CountedUrls"] | null;
+            /** Schema */
+            schema: number;
+            /** Sections Added */
+            sections_added?: string[] | null;
+            /** Sections Removed */
+            sections_removed?: string[] | null;
+            /** Sections Renamed */
+            sections_renamed?: [
+                string,
+                string
+            ][] | null;
+            /** Site Name Changed */
+            site_name_changed?: boolean | null;
+            /** Summary Reworded */
+            summary_reworded?: boolean | null;
+        };
         /** CheckInfo */
         CheckInfo: {
             /** Detail */
@@ -234,6 +262,13 @@ export interface components {
             outcome: string;
             /** Reason */
             reason: string | null;
+        };
+        /** CountedUrls */
+        CountedUrls: {
+            /** Count */
+            count: number;
+            /** Urls */
+            urls: string[];
         };
         /** EnhancementInfo */
         EnhancementInfo: {
@@ -408,6 +443,7 @@ export interface components {
         };
         /** VersionDetail */
         VersionDetail: {
+            change_summary: components["schemas"]["ChangeSummary"] | null;
             /**
              * Created At
              * Format: date-time
@@ -472,6 +508,7 @@ export interface components {
         /** VersionTimelineItem */
         VersionTimelineItem: {
             change: components["schemas"]["ChangeCounts"] | null;
+            change_summary: components["schemas"]["ChangeSummary"] | null;
             /**
              * Created At
              * Format: date-time

@@ -89,6 +89,9 @@ class Version(Base):
     # Share of the pages this crawl kept whose extracted text is sparse
     # relative to markup. Null on versions published before the column existed.
     thin_share: Mapped[float | None] = mapped_column(Float, nullable=True)
+    change_summary: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     __table_args__ = (

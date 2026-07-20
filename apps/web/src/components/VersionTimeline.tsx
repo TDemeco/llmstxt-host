@@ -3,12 +3,11 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 
-import { api } from "@/lib/api/client";
+import { api, type VersionTimelineItem } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
 import { degradedText, generatedAtText, timelineCopy } from "@/lib/copy";
 import { btnSecondary, Command } from "@/lib/ui";
 
-type VersionTimelineItem = components["schemas"]["VersionTimelineItem"];
 type ChangeCounts = components["schemas"]["ChangeCounts"];
 
 type State =
