@@ -14,32 +14,14 @@ type VersionInfo = components["schemas"]["VersionInfo"];
 // privacy call the product cannot make without an ownership signal. These are
 // the sites we ran ourselves while testing across the real web.
 const GALLERY_HOSTS = [
-  "react.dev",
-  "nextjs.org",
-  "angular.dev",
-  "vuejs.org",
-  "docs.python.org",
   "developer.mozilla.org",
   "kubernetes.io",
-  "en.wikipedia.org",
-  "simonwillison.net",
-  "jvns.ca",
-  "danluu.com",
-  "stripe.com",
-  "basecamp.com",
-  "linear.app",
-  "plausible.io",
-  "www.ycombinator.com",
-  "www.bbc.com",
-  "www.theguardian.com",
-  "www.aljazeera.net",
-  "www.aozora.gr.jp",
-  "www.hel.fi",
-  "www.dishoom.com",
-  "bruno-simon.com",
-  "books.toscrape.com",
+  "nextjs.org",
+  "angular.dev",
   "tc39.es",
-  "example.com",
+  "www.mkdocs.org",
+  "www.wikipedia.org",
+  "virtis.app",
 ];
 
 // Fetch one site snapshot. A miss, an error, a network fault, or a slow API all
