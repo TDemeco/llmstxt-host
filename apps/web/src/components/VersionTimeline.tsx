@@ -159,7 +159,6 @@ function TimelineRow({
       <li className="border-b border-border last:border-0">
         <Link
           href={`/site/${encodeURIComponent(host)}`}
-          aria-label={timelineCopy.rowLabel(item.number)}
           className="flex w-full flex-wrap items-baseline gap-4 bg-raised px-6 py-[18px] text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
         >
           <div className="flex min-w-0 flex-1 items-baseline gap-4">
@@ -175,14 +174,10 @@ function TimelineRow({
     );
   }
 
-  // The whole row is the link into that version. The label carries a terse `v3`,
-  // so an aria-label gives assistive tech the fuller "Version 3" instead of the
-  // concatenated row text.
   return (
     <li className="border-b border-border last:border-0">
       <Link
         href={`/site/${encodeURIComponent(host)}/versions/${item.number}`}
-        aria-label={timelineCopy.rowLabel(item.number)}
         className="flex w-full flex-wrap items-baseline gap-4 px-6 py-[18px] text-left hover:bg-raised focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
       >
         <div className="flex min-w-0 flex-1 items-baseline gap-4">

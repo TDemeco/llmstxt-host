@@ -96,14 +96,34 @@ describe("VersionTimeline", () => {
     expect(within(rows[0]).queryByRole("link")).toBeNull();
 
     // Past rows link into the historical view.
-    expect(within(rows[1]).getByRole("link", { name: "Version 2" })).toHaveAttribute(
+    expect(within(rows[1]).getByRole("link")).toHaveAttribute(
       "href",
       "/site/example.com/versions/2",
     );
-    expect(within(rows[2]).getByRole("link", { name: "Version 1" })).toHaveAttribute(
+    expect(within(rows[2]).getByRole("link")).toHaveAttribute(
       "href",
       "/site/example.com/versions/1",
     );
+  });
+
+  it("includes the trigger and summary in a historical link's accessible name", async () => {
+    getMock.mockResolvedValue({
+      data: {
+        versions: [
+          item({
+            number: 2,
+            trigger: "manual",
+            change_summary: {
+              schema: 1,
+              entries_added: { count: 2, urls: [] },
+            },
+          }),
+        ],
+      },
+    });
+    render(<VersionTimeline host="example.com" />);
+
+    expect(await screen.findByRole("link")).toHaveAccessibleName(/manual.*2 pages added/);
   });
 
   it("highlights the viewed version and links the current row back to the site page", async () => {
@@ -127,14 +147,15 @@ describe("VersionTimeline", () => {
 
     // The current row links back to the site page so a reader can jump to current
     // without going back first, keeping its current tag.
-    expect(within(rows[0]).getByRole("link", { name: "Version 4" })).toHaveAttribute(
-      "href",
-      "/site/example.com",
-    );
+    expect(
+      within(rows[0]).getByRole("link", {
+        name: /v4.*scheduled.*initial version.*current/,
+      }),
+    ).toHaveAttribute("href", "/site/example.com");
     expect(within(rows[0]).getByText(timelineCopy.current)).toBeInTheDocument();
 
     // The third row, neither viewed nor current, still links to its own version.
-    expect(within(rows[2]).getByRole("link", { name: "Version 2" })).toHaveAttribute(
+    expect(within(rows[2]).getByRole("link")).toHaveAttribute(
       "href",
       "/site/example.com/versions/2",
     );

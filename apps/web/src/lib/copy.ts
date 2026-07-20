@@ -560,9 +560,6 @@ export const timelineCopy = {
   viewing: "● viewing",
   view: "view →",
   degraded: "△ generated with limitations",
-  // The fuller label a screen reader reads for a row, since the visible number is
-  // a terse "v3".
-  rowLabel: (number: number) => `Version ${number}`,
   changeLine(change: ChangeCounts | null): string | null {
     if (change === null) return null;
     const parts: string[] = [];
