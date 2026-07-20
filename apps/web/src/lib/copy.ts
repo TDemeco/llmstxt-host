@@ -474,7 +474,7 @@ export function changeSummaryClauses(summary: ChangeSummary | null): ChangeClaus
       text:
         summary.enhancement === "improved"
           ? "enhancement restored"
-          : "enhancement unavailable",
+          : "enhancement reduced",
       entityCount: 1,
     });
   }
