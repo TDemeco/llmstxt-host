@@ -223,13 +223,15 @@ read endpoints project that history:
     curl https://llmstxt.host/api/sites/example.com/versions
 
 - `GET /api/sites/{host}/versions` lists the versions newest first, each with its
-  number, creation time, trigger, and a coarse `change` count (pages added,
-  pages removed, and a signed `rendered_bytes_delta`) taken from the check that
-  published it. The current version is marked with `is_current`. Version one has
-  no `rendered_bytes_delta`, so that field is `null` there.
-- `GET /api/sites/{host}/versions/{number}` returns one version's curated
-  structure: the file's own name, summary, and sections, each with its
-  entries (`url`, `name`, `note`, `optional`), exactly as stored.
+  number, creation time, trigger, a typed `change_summary`, and a coarse `change`
+  count (pages added, pages removed, and a signed `rendered_bytes_delta`) taken
+  from the check that published it. The current version is marked with
+  `is_current`. Version one has no `change_summary` or `rendered_bytes_delta`, so
+  those fields are `null` there.
+- `GET /api/sites/{host}/versions/{number}` returns one version's typed
+  `change_summary` and curated structure: the file's own name, summary, and
+  sections, each with its entries (`url`, `name`, `note`, `optional`), exactly as
+  stored.
 - `GET /api/sites/{host}/versions/{number}/llms.txt` serves the exact bytes of a
   pinned version.
 - `GET /api/sites/{host}/versions/{number}/diff` returns a plain unified text
@@ -371,7 +373,9 @@ outcome. When generation inputs are unchanged and the current version is fully
 enhanced, the recheck reuses the stored descriptions and manifest and spends
 nothing on the model. An unchanged site refreshes its stored inventory and
 records a check, but mints no new version, so version history stays honest
-about what changed.
+about what changed. Each version after the first stores a semantic summary
+of the changes between its rendered manifest and the previous version's
+manifest. Versions published by manual checks are labeled in history.
 
 The scheduler is also the recovery path. A site is due the moment it is created,
 so if the submit request could not queue its first run (a brief queue outage
