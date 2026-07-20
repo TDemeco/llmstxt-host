@@ -13,7 +13,7 @@ from test_discover import routed_fetcher
 from api import tasks
 from api.config import Settings
 from api.orm import Check, JobProgress, LlmCall, Page, Site, Version, utcnow
-from api.store import close_run
+from api.store import CloseoutResult, close_run
 from llmstxt_core.assemble import render
 from llmstxt_core.classify import classify
 from llmstxt_core.linter import validate_generated_output
@@ -74,8 +74,8 @@ class _StubContext:
         self.job = _StubJob(job_id)
 
 
-async def run_task(site_id, *, job_id=1):
-    await tasks.run_pipeline.func(_StubContext(job_id), site_id)
+async def run_task(site_id, *, job_id=1, trigger=None):
+    await tasks.run_pipeline.func(_StubContext(job_id), site_id, trigger)
 
 
 # --- db helpers -------------------------------------------------------------
@@ -121,6 +121,29 @@ async def test_full_run_lands_version_one_with_pages(engine, monkeypatch):
     urls = {p.url for p in await pages(engine, site_id)}
     assert urls == {ROOT, "https://site.test/docs/intro"}
     assert (await last_check(engine, site_id)).outcome == "changed"
+
+
+async def test_manual_worker_passes_trigger_to_closeout(engine, monkeypatch):
+    use_site(monkeypatch, engine, two_page_site())
+    site_id = await new_site(engine)
+    seen = []
+
+    async def capture_closeout(
+        closeout_engine,
+        closeout_site_id,
+        run,
+        *,
+        started_at,
+        settings,
+        trigger_override=None,
+    ):
+        seen.append((closeout_engine, closeout_site_id, trigger_override))
+        return CloseoutResult("committed", "changed", run.reason)
+
+    monkeypatch.setattr(tasks, "close_run", capture_closeout)
+    await run_task(site_id, trigger="manual")
+
+    assert seen == [(engine, site_id, "manual")]
 
 
 async def test_identical_recheck_publishes_nothing_but_refreshes_inventory(engine, monkeypatch):

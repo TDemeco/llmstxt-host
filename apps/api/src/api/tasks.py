@@ -1,6 +1,6 @@
 import logging
 from datetime import timedelta
-from typing import Any, cast
+from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 
 import procrastinate
@@ -59,7 +59,11 @@ app = procrastinate.App(
 )
 
 
-async def defer_run_pipeline(app: procrastinate.App, site_id: int) -> bool:
+async def defer_run_pipeline(
+    app: procrastinate.App,
+    site_id: int,
+    trigger: Literal["manual"] | None = None,
+) -> bool:
     """One queued and one running job per site, at most. The queueing lock
     rejects queued twins (AlreadyEnqueued), the execution lock serializes
     running ones, and the doing check keeps redundant followers rare while
@@ -70,7 +74,11 @@ async def defer_run_pipeline(app: procrastinate.App, site_id: int) -> bool:
     if list(await app.job_manager.list_jobs_async(task="run_pipeline", lock=lock, status="doing")):
         return False
     try:
-        await run_pipeline.configure(lock=lock, queueing_lock=lock).defer_async(site_id=site_id)
+        configured = run_pipeline.configure(lock=lock, queueing_lock=lock)
+        if trigger is None:
+            await configured.defer_async(site_id=site_id)
+        else:
+            await configured.defer_async(site_id=site_id, trigger=trigger)
     except exceptions.AlreadyEnqueued:
         return False
     return True
@@ -84,7 +92,11 @@ async def defer_run_pipeline(app: procrastinate.App, site_id: int) -> bool:
         retry_exceptions=(sqlalchemy.exc.OperationalError, sqlalchemy.exc.InterfaceError),
     ),
 )
-async def run_pipeline(context: JobContext, site_id: int) -> None:
+async def run_pipeline(
+    context: JobContext,
+    site_id: int,
+    trigger: Literal["manual"] | None = None,
+) -> None:
     """Crawl one site, render its llms.txt, enhance it when a model is
     configured, and close the run out into a version, an inventory refresh, and
     a check row. Every ending, success or failure, lands through close_run so the
@@ -126,7 +138,14 @@ async def run_pipeline(context: JobContext, site_id: int) -> None:
         logger.exception("run_pipeline crashed for site %s", site_id)
         run = _failed_run("failed", "internal", job_id, None)
     await writer.mark("finishing")
-    result = await close_run(engine, site_id, run, started_at=started, settings=settings)
+    result = await close_run(
+        engine,
+        site_id,
+        run,
+        started_at=started,
+        settings=settings,
+        trigger_override=trigger,
+    )
     await writer.terminal(result)
 
 

@@ -181,6 +181,7 @@ async def close_run(
     *,
     started_at: datetime,
     settings: Settings | None = None,
+    trigger_override: Literal["manual"] | None = None,
 ) -> CloseoutResult:
     settings = settings or Settings()
     window = timedelta(hours=settings.llm_update_pending_max_hours)
@@ -199,7 +200,11 @@ async def close_run(
                     .limit(1)
                 )
             ).scalars().first()
-            trigger = "initial" if current is None else "scheduled"
+            trigger = (
+                trigger_override
+                if trigger_override is not None
+                else ("initial" if current is None else "scheduled")
+            )
 
             # Another job already completed this cycle: the version is present
             # and the schedule has moved on, so this claim is a redundant twin.

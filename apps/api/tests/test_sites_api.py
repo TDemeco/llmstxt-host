@@ -905,6 +905,18 @@ async def test_current_file_404_is_still_json(engine):
 
 # --- check now: force a recheck ---------------------------------------------
 
+async def test_defer_passes_manual_trigger(monkeypatch):
+    seen = []
+
+    async def fake_defer(app, site_id, *, trigger=None):
+        seen.append((app, site_id, trigger))
+        return True
+
+    monkeypatch.setattr(tasks, "defer_run_pipeline", fake_defer)
+    assert await sites._defer(7, trigger="manual") is True
+    assert seen == [(tasks.app, 7, "manual")]
+
+
 async def test_check_now_unknown_host_404(engine):
     async with api_client(engine) as client:
         response = await client.post("/api/sites/nope.test/check")
@@ -923,8 +935,26 @@ async def test_check_now_backdates_and_requeues(engine):
         jobs = list(await tasks.app.job_manager.list_jobs_async(lock=f"site:{site_id}"))
     assert len(jobs) == 1
     assert jobs[0].task_name == "run_pipeline"
+    assert jobs[0].task_kwargs == {"site_id": site_id, "trigger": "manual"}
     site = await site_by_host(engine, "site.test")
     assert site.next_check_at <= utcnow()
+
+
+async def test_check_now_commits_the_backdate_before_deferring(engine, monkeypatch):
+    site_id = await seed_site(engine, next_check_at=utcnow() + timedelta(hours=1))
+    seen = []
+
+    async def observe_defer(deferred_site_id, trigger=None):
+        site = await site_by_host(engine, "site.test")
+        seen.append((deferred_site_id, trigger, site.next_check_at <= utcnow()))
+        return True
+
+    monkeypatch.setattr(sites, "_defer", observe_defer)
+    async with api_client(engine) as client:
+        response = await client.post("/api/sites/site.test/check")
+
+    assert response.status_code == 202
+    assert seen == [(site_id, "manual", True)]
 
 
 async def test_check_now_doing_job_is_in_progress_without_backdate(engine):
@@ -1093,7 +1123,8 @@ async def test_check_now_defer_race_lost_reports_in_progress(engine, monkeypatch
     # False. The call is in_progress, and the backdate still committed first.
     await seed_site(engine, next_check_at=utcnow() + timedelta(hours=1))
 
-    async def lost_race(app, site_id):
+    async def lost_race(app, site_id, *, trigger=None):
+        assert trigger == "manual"
         return False
 
     monkeypatch.setattr(tasks, "defer_run_pipeline", lost_race)
@@ -1108,7 +1139,8 @@ async def test_check_now_defer_race_lost_reports_in_progress(engine, monkeypatch
 async def test_check_now_defer_failure_returns_503_and_leaves_due_row(engine, monkeypatch):
     await seed_site(engine, next_check_at=utcnow() + timedelta(hours=1))
 
-    async def boom(app, site_id):
+    async def boom(app, site_id, *, trigger=None):
+        assert trigger == "manual"
         raise RuntimeError("queue down")
 
     monkeypatch.setattr(tasks, "defer_run_pipeline", boom)
