@@ -1,6 +1,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { VersionDetailResponse } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
 import { filePanelCopy, historicalCopy, siteCopy } from "@/lib/copy";
 
@@ -8,7 +9,6 @@ import VersionPage from "./page";
 
 type SiteInfo = components["schemas"]["SiteInfo"];
 type VersionInfo = components["schemas"]["VersionInfo"];
-type VersionDetail = components["schemas"]["VersionDetail"];
 
 const { getMock, redirectMock } = vi.hoisted(() => ({
   getMock: vi.fn(),
@@ -63,7 +63,9 @@ function siteInfo(overrides: Partial<SiteInfo> = {}): SiteInfo {
   };
 }
 
-function versionDetail(overrides: Partial<VersionDetail> = {}): VersionDetail {
+function versionDetail(
+  overrides: Partial<VersionDetailResponse> = {},
+): VersionDetailResponse {
   return {
     number: 2,
     created_at: "2026-07-17T12:00:00Z",
@@ -71,6 +73,7 @@ function versionDetail(overrides: Partial<VersionDetail> = {}): VersionDetail {
     generator_version: "1.0.0",
     degraded_reason: null,
     is_current: false,
+    change_summary: null,
     site_name: "Example Docs",
     summary: "A short summary.",
     sections: [],

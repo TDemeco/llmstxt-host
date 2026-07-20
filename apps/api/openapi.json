@@ -63,6 +63,179 @@
         "title": "ChangeCounts",
         "type": "object"
       },
+      "ChangeSummary": {
+        "properties": {
+          "deployment_change": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deployment Change"
+          },
+          "enhancement": {
+            "anyOf": [
+              {
+                "enum": [
+                  "improved",
+                  "reverted"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enhancement"
+          },
+          "entries_added": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CountedUrls"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "entries_moved": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CountedUrls"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "entries_removed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CountedUrls"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "entries_renamed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CountedUrls"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "notes_changed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CountedUrls"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "optional_flips": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CountedUrls"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "schema": {
+            "title": "Schema",
+            "type": "integer"
+          },
+          "sections_added": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sections Added"
+          },
+          "sections_removed": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sections Removed"
+          },
+          "sections_renamed": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sections Renamed"
+          },
+          "site_name_changed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Site Name Changed"
+          },
+          "summary_reworded": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Summary Reworded"
+          }
+        },
+        "required": [
+          "schema"
+        ],
+        "title": "ChangeSummary",
+        "type": "object"
+      },
       "CheckInfo": {
         "properties": {
           "detail": {
@@ -98,6 +271,30 @@
           "detail"
         ],
         "title": "CheckInfo",
+        "type": "object"
+      },
+      "CountedUrls": {
+        "properties": {
+          "count": {
+            "exclusiveMinimum": 0.0,
+            "title": "Count",
+            "type": "integer"
+          },
+          "urls": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "title": "Urls",
+            "type": "array"
+          }
+        },
+        "required": [
+          "count",
+          "urls"
+        ],
+        "title": "CountedUrls",
         "type": "object"
       },
       "EnhancementInfo": {
@@ -612,6 +809,16 @@
       },
       "VersionDetail": {
         "properties": {
+          "change_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChangeSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "created_at": {
             "format": "date-time",
             "title": "Created At",
@@ -669,7 +876,8 @@
           "is_current",
           "site_name",
           "summary",
-          "sections"
+          "sections",
+          "change_summary"
         ],
         "title": "VersionDetail",
         "type": "object"
@@ -804,6 +1012,16 @@
               }
             ]
           },
+          "change_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChangeSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "created_at": {
             "format": "date-time",
             "title": "Created At",
@@ -844,7 +1062,8 @@
           "generator_version",
           "degraded_reason",
           "is_current",
-          "change"
+          "change",
+          "change_summary"
         ],
         "title": "VersionTimelineItem",
         "type": "object"

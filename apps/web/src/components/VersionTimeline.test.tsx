@@ -2,12 +2,10 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { components } from "@/lib/api/schema";
+import type { VersionTimelineItem } from "@/lib/api/client";
 import { timelineCopy } from "@/lib/copy";
 
 import { VersionTimeline } from "./VersionTimeline";
-
-type VersionTimelineItem = components["schemas"]["VersionTimelineItem"];
 
 const { getMock } = vi.hoisted(() => ({ getMock: vi.fn() }));
 vi.mock("@/lib/api/client", () => ({ api: { GET: getMock } }));
@@ -21,6 +19,7 @@ function item(overrides: Partial<VersionTimelineItem> = {}): VersionTimelineItem
     degraded_reason: null,
     is_current: false,
     change: null,
+    change_summary: null,
     ...overrides,
   };
 }

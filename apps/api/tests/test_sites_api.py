@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import pytest
 from procrastinate.testing import InMemoryConnector
+from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from support import backdate
@@ -116,7 +117,7 @@ def _min_manifest() -> dict:
 
 
 async def seed_version(engine, host, *, number, text, trigger="scheduled",
-                       degraded_reason=None, manifest=None) -> int:
+                       degraded_reason=None, manifest=None, change_summary=None) -> int:
     # Insert one version for an existing site, keyed by host so the tests read
     # the way the endpoints do, and return its id so a publishing check can point
     # at it. Stores a full manifest, since the detail endpoint reads site_name
@@ -130,6 +131,7 @@ async def seed_version(engine, host, *, number, text, trigger="scheduled",
                 site_id=site_id, number=number, rendered_text=text,
                 render_manifest=manifest if manifest is not None else _min_manifest(),
                 trigger=trigger, generator_version="g1", degraded_reason=degraded_reason,
+                change_summary=change_summary,
             )
             session.add(version)
             await session.flush()
@@ -1533,6 +1535,147 @@ async def test_progress_route_withheld_fields_serialize_as_null(engine):
 # Version timeline
 # ===========================================================================
 
+FULL_CHANGE_SUMMARY = {
+    "schema": 1,
+    "entries_added": {
+        "count": 2,
+        "urls": ["https://example.com/a", "https://example.com/b"],
+    },
+    "entries_removed": {"count": 1, "urls": ["https://example.com/c"]},
+    "entries_renamed": {"count": 1, "urls": ["https://example.com/d"]},
+    "notes_changed": {"count": 1, "urls": ["https://example.com/e"]},
+    "optional_flips": {"count": 1, "urls": ["https://example.com/f"]},
+    "entries_moved": {"count": 1, "urls": ["https://example.com/g"]},
+    "sections_added": ["Guides"],
+    "sections_removed": ["Legacy"],
+    "sections_renamed": [["Old docs", "Documentation"]],
+    "summary_reworded": True,
+    "site_name_changed": True,
+    "deployment_change": True,
+    "enhancement": "improved",
+}
+
+
+async def test_timeline_serializes_fully_typed_change_summary(engine):
+    await seed_site(engine, host="example.com")
+    await seed_version(
+        engine,
+        "example.com",
+        number=1,
+        text="a\n",
+        change_summary=FULL_CHANGE_SUMMARY,
+    )
+
+    async with api_client(engine) as client:
+        item = (await client.get("/api/sites/example.com/versions")).json()["versions"][0]
+
+    assert item["change_summary"] == FULL_CHANGE_SUMMARY
+    assert "schema_version" not in item["change_summary"]
+
+
+async def test_version_endpoints_serialize_null_change_summary(engine):
+    await seed_site(engine, host="example.com")
+    await seed_version(engine, "example.com", number=1, text="a\n")
+
+    async with api_client(engine) as client:
+        timeline = (await client.get("/api/sites/example.com/versions")).json()["versions"][0]
+        detail = (await client.get("/api/sites/example.com/versions/1")).json()
+
+    assert timeline["change_summary"] is None
+    assert detail["change_summary"] is None
+
+
+async def test_change_summary_accepts_future_schema_and_drops_unknown_keys(engine):
+    stored = {
+        "schema": 2,
+        "entries_added": {
+            "count": 1,
+            "urls": ["https://example.com/a"],
+            "future_nested": "ignored",
+        },
+        "sections_added": ["Guides"],
+        "future_top_level": {"ignored": True},
+    }
+    await seed_site(engine, host="example.com")
+    await seed_version(
+        engine,
+        "example.com",
+        number=1,
+        text="a\n",
+        change_summary=stored,
+    )
+
+    async with api_client(engine) as client:
+        summary = (await client.get("/api/sites/example.com/versions/1")).json()[
+            "change_summary"
+        ]
+
+    assert summary["schema"] == 2
+    assert summary["entries_added"] == {
+        "count": 1,
+        "urls": ["https://example.com/a"],
+    }
+    assert summary["sections_added"] == ["Guides"]
+    assert "schema_version" not in summary
+    assert "future_top_level" not in summary
+    assert "future_nested" not in summary["entries_added"]
+    assert summary["entries_removed"] is None
+    assert summary["enhancement"] is None
+
+
+@pytest.mark.parametrize(
+    "counted",
+    [
+        {"count": 0, "urls": ["https://example.com/a"]},
+        {"count": 1, "urls": []},
+        {"count": 2, "urls": ["https://example.com/a"]},
+        {
+            "count": 21,
+            "urls": [f"https://example.com/{index}" for index in range(19)],
+        },
+        {
+            "count": 21,
+            "urls": [f"https://example.com/{index}" for index in range(21)],
+        },
+    ],
+)
+def test_change_summary_rejects_invalid_counted_url_samples(counted):
+    with pytest.raises(ValidationError):
+        sites.ChangeSummary.model_validate({"schema": 1, "entries_added": counted})
+
+
+@pytest.mark.parametrize(
+    "change_summary",
+    [
+        {"schema": "2"},
+        {"schema": 1, "deployment_change": "false"},
+        {"schema": 1, "summary_reworded": 1},
+        {
+            "schema": 1,
+            "entries_added": {
+                "count": "1",
+                "urls": ["https://example.com/a"],
+            },
+        },
+    ],
+)
+async def test_change_summary_rejects_coercible_known_types_at_endpoint(
+    engine, change_summary
+):
+    await seed_site(engine, host="example.com")
+    await seed_version(
+        engine,
+        "example.com",
+        number=1,
+        text="a\n",
+        change_summary=change_summary,
+    )
+
+    async with api_client(engine) as client:
+        with pytest.raises(ValidationError):
+            await client.get("/api/sites/example.com/versions/1")
+
+
 async def test_timeline_newest_first_with_current_marked(engine):
     await seed_site(engine, host="example.com")
     v1 = await seed_version(engine, "example.com", number=1, text="a\n", trigger="initial")
@@ -1602,6 +1745,22 @@ async def test_timeline_projects_trigger_generator_and_degraded_reason(engine):
 # ===========================================================================
 # Version detail
 # ===========================================================================
+
+async def test_version_detail_reads_change_summary_without_a_check_join(engine):
+    await seed_site(engine, host="example.com")
+    await seed_version(
+        engine,
+        "example.com",
+        number=1,
+        text="a\n",
+        change_summary=FULL_CHANGE_SUMMARY,
+    )
+
+    async with api_client(engine) as client:
+        detail = (await client.get("/api/sites/example.com/versions/1")).json()
+
+    assert detail["change_summary"] == FULL_CHANGE_SUMMARY
+
 
 async def test_version_detail_maps_manifest_to_sections(engine):
     manifest = {

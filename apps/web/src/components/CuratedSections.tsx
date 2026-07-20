@@ -2,17 +2,14 @@
 
 import { useEffect, useState } from "react";
 
-import { api } from "@/lib/api/client";
-import type { components } from "@/lib/api/schema";
+import { api, type VersionDetailResponse } from "@/lib/api/client";
 import { curatedCopy } from "@/lib/copy";
 import { btnSecondary, cardGrid, Command } from "@/lib/ui";
-
-type VersionDetail = components["schemas"]["VersionDetail"];
 
 type State =
   | { status: "loading" }
   | { status: "error" }
-  | { status: "loaded"; detail: VersionDetail };
+  | { status: "loaded"; detail: VersionDetailResponse };
 
 // The curated page list for one version: its sections exactly as the generator
 // grouped them, under the tree caption. An optional entry is only marked in

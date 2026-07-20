@@ -2,17 +2,15 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { components } from "@/lib/api/schema";
+import type { VersionDetailResponse } from "@/lib/api/client";
 import { curatedCopy } from "@/lib/copy";
 
 import { CuratedSections } from "./CuratedSections";
 
-type VersionDetail = components["schemas"]["VersionDetail"];
-
 const { getMock } = vi.hoisted(() => ({ getMock: vi.fn() }));
 vi.mock("@/lib/api/client", () => ({ api: { GET: getMock } }));
 
-function detail(overrides: Partial<VersionDetail> = {}): VersionDetail {
+function detail(overrides: Partial<VersionDetailResponse> = {}): VersionDetailResponse {
   return {
     number: 2,
     created_at: "2026-07-18T12:00:00Z",
@@ -20,6 +18,7 @@ function detail(overrides: Partial<VersionDetail> = {}): VersionDetail {
     generator_version: "1.0.0",
     degraded_reason: null,
     is_current: true,
+    change_summary: null,
     site_name: "Example Docs",
     summary: "A short summary.",
     sections: [

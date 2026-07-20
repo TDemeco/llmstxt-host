@@ -5,14 +5,12 @@ import { CuratedSections } from "@/components/CuratedSections";
 import { DiffPanel } from "@/components/DiffPanel";
 import { SubmitForm } from "@/components/SubmitForm";
 import { VersionTimeline } from "@/components/VersionTimeline";
+import type { VersionDetailResponse } from "@/lib/api/client";
 import { serverApi } from "@/lib/api/server";
 import { degradedText, filePanelCopy, historicalCopy, siteCopy } from "@/lib/copy";
-import type { components } from "@/lib/api/schema";
 import { LlmsTxt } from "@/lib/renderLlmsTxt";
 import { bracketHost } from "@/lib/submit";
 import { Command, Notice } from "@/lib/ui";
-
-type VersionDetail = components["schemas"]["VersionDetail"];
 
 type VersionPageProps = {
   params: Promise<{ domain: string; number: string }>;
@@ -109,7 +107,7 @@ function HistoricalFile({
 }: {
   host: string;
   number: number;
-  detail: VersionDetail;
+  detail: VersionDetailResponse;
   fileText: string;
 }) {
   const degraded = detail.degraded_reason ? degradedText(detail.degraded_reason) : null;

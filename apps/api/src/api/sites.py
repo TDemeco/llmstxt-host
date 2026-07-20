@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -30,6 +30,7 @@ from api.orm import Check, JobProgress, Site, Version, utcnow
 from api.replay import load_replay_fetcher
 from api.store import canonical_host
 from llmstxt_core.fetch import CrawlLimits, Fetcher, FetchFailure, ProbeResult
+from llmstxt_core.manifest_diff import URL_SAMPLE_LIMIT
 
 router = APIRouter()
 
@@ -950,6 +951,43 @@ class ChangeCounts(BaseModel):
     rendered_bytes_delta: int | None
 
 
+class CountedUrls(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    count: StrictInt = Field(gt=0)
+    urls: list[str] = Field(min_length=1, max_length=URL_SAMPLE_LIMIT)
+
+    @model_validator(mode="after")
+    def sample_matches_count(self) -> "CountedUrls":
+        if len(self.urls) != min(self.count, URL_SAMPLE_LIMIT):
+            raise ValueError("URL sample length does not match count")
+        return self
+
+
+class ChangeSummary(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    # `schema` is the API key, while the attribute avoids shadowing BaseModel.schema().
+    schema_version: StrictInt = Field(alias="schema")
+    entries_added: CountedUrls | None = None
+    entries_removed: CountedUrls | None = None
+    entries_renamed: CountedUrls | None = None
+    notes_changed: CountedUrls | None = None
+    optional_flips: CountedUrls | None = None
+    entries_moved: CountedUrls | None = None
+    sections_added: list[str] | None = None
+    sections_removed: list[str] | None = None
+    sections_renamed: list[tuple[str, str]] | None = None
+    summary_reworded: StrictBool | None = None
+    site_name_changed: StrictBool | None = None
+    deployment_change: StrictBool | None = None
+    enhancement: Literal["improved", "reverted"] | None = None
+
+
+def _change_summary(value: dict[str, Any] | None) -> ChangeSummary | None:
+    return ChangeSummary.model_validate(value) if value is not None else None
+
+
 class VersionTimelineItem(BaseModel):
     number: int
     created_at: datetime
@@ -958,6 +996,7 @@ class VersionTimelineItem(BaseModel):
     degraded_reason: str | None
     is_current: bool
     change: ChangeCounts | None
+    change_summary: ChangeSummary | None
 
 
 class VersionTimeline(BaseModel):
@@ -1014,6 +1053,7 @@ async def get_versions(
                     rendered_bytes_delta=detail.get("rendered_bytes_delta"),
                 )
             ),
+            change_summary=_change_summary(version.change_summary),
         )
         for version, detail in rows
     ]
@@ -1042,6 +1082,7 @@ class VersionDetail(BaseModel):
     site_name: str
     summary: str
     sections: list[SectionOut]
+    change_summary: ChangeSummary | None
 
 
 @router.get(
@@ -1103,6 +1144,7 @@ async def get_version_detail(
         site_name=manifest["site_name"],
         summary=manifest["summary"],
         sections=sections,
+        change_summary=_change_summary(version.change_summary),
     )
 
 

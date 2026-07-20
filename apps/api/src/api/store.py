@@ -18,6 +18,7 @@ from api.enhancement import RenderCandidate, Source
 from api.orm import Check, Page, Site, Version, utcnow
 from llmstxt_core.classify import ClassifyResult
 from llmstxt_core.discover import CrawlResult, PermanentLoss
+from llmstxt_core.manifest_diff import diff_manifests
 from llmstxt_core.pipeline import GENERATOR_VERSION, PIPELINE_VERSION
 
 logger = logging.getLogger(__name__)
@@ -274,11 +275,29 @@ async def close_run(
             await _replace_inventory(session, site_id, run, descriptions, sources, held_hashes)
             version: Version | None = None
             if decision.publish:
+                manifest = asdict(candidate.manifest)
+                change_summary = None
+                if current is not None:
+                    change_summary = diff_manifests(current.render_manifest, manifest)
+                    if (
+                        len(change_summary) == 1
+                        and (
+                            current.generator_version != GENERATOR_VERSION
+                            or current.pipeline_version != PIPELINE_VERSION
+                        )
+                    ):
+                        change_summary["deployment_change"] = True
+                    enhancement = _enhancement_change(
+                        current.enhancement_state,
+                        candidate.enhancement_state,
+                    )
+                    if enhancement is not None:
+                        change_summary["enhancement"] = enhancement
                 version = Version(
                     site_id=site_id,
                     number=1 if current is None else current.number + 1,
                     rendered_text=candidate.text,
-                    render_manifest=asdict(candidate.manifest),
+                    render_manifest=manifest,
                     trigger=trigger,
                     generator_version=GENERATOR_VERSION,
                     pipeline_version=PIPELINE_VERSION,
@@ -286,6 +305,7 @@ async def close_run(
                     enhancement_detail=candidate.enhancement_detail,
                     degraded_reason=candidate.degraded_reason,
                     thin_share=run.classify_result.thin_density_share,
+                    change_summary=change_summary,
                 )
                 session.add(version)
                 await session.flush()
@@ -313,6 +333,12 @@ async def close_run(
             return CloseoutResult(
                 "committed", "changed" if decision.publish else "unchanged", run.reason
             )
+
+
+def _enhancement_change(old: str, new: str) -> Literal["improved", "reverted"] | None:
+    if old == new:
+        return None
+    return "improved" if _STATE_RANK[new] > _STATE_RANK[old] else "reverted"
 
 
 def _provenance_improves(current: Version, candidate: RenderCandidate) -> bool:
