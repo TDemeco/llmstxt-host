@@ -275,9 +275,11 @@ describe("change summary copy", () => {
         }),
       ),
     ).toBe("enhancement restored, 1 page added, 1 page removed");
-    expect(changeSummaryLine(summary({ enhancement: "reverted" }))).toBe(
-      "enhancement unavailable",
-    );
+    expect(
+      changeSummaryLine(
+        summary({ enhancement: "reverted", notes_changed: { count: 1, urls: [] } }),
+      ),
+    ).toBe("enhancement reduced, 1 description changed");
   });
 
   it("uses dedicated lines when no content changes are listed", () => {
@@ -292,6 +294,9 @@ describe("change summary copy", () => {
     expect(
       changeSummaryLine(summary({ enhancement: "improved", deployment_change: true })),
     ).toBe("enhancement restored, republished after a formatting or pipeline update");
+    expect(
+      changeSummaryLine(summary({ enhancement: "reverted", deployment_change: true })),
+    ).toBe("enhancement reduced, republished after a formatting or pipeline update");
     expect(
       changeSummaryClauses(summary({ enhancement: "improved", deployment_change: true })).map(
         (clause) => clause.entityCount,
