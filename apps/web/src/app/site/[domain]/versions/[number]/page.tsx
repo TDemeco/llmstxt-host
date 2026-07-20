@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
 
+import { ChangeSummary } from "@/components/ChangeSummary";
 import { CuratedSections } from "@/components/CuratedSections";
 import { DiffPanel } from "@/components/DiffPanel";
 import { SubmitForm } from "@/components/SubmitForm";
@@ -85,6 +86,8 @@ export default async function VersionPage({ params }: VersionPageProps) {
       </div>
 
       <HistoricalFile host={host} number={number} detail={detail} fileText={fileText} />
+
+      <ChangeSummary summary={detail.change_summary} />
 
       <CuratedSections host={host} number={number} />
 

@@ -583,10 +583,29 @@ async def test_initial_run_publishes_version_one(engine):
     assert rows[0].generator_version == GENERATOR_VERSION
     assert rows[0].change_summary is None
     check = (await checks(engine, site_id))[-1]
+    assert check.trigger == "initial"
     assert check.outcome == "changed"
     assert check.detail["publish_reason"] == "initial"
     assert check.detail["pages_added"] == len(site_pages())
     assert check.version_id == rows[0].id
+
+
+async def test_manual_first_run_records_manual_trigger(engine):
+    site_id = await new_site(engine)
+    await close_run(
+        engine,
+        site_id,
+        make_run(text="one"),
+        started_at=utcnow(),
+        trigger_override="manual",
+    )
+
+    row = (await versions(engine, site_id))[0]
+    check = (await checks(engine, site_id))[-1]
+    assert row.number == 1
+    assert row.trigger == "manual"
+    assert check.trigger == "manual"
+    assert check.version_id == row.id
 
 
 async def test_closeout_writes_thin_share_on_published_version(engine):
@@ -618,7 +637,27 @@ async def test_identical_render_does_not_publish_or_compute_summary(engine, monk
     assert last.version_id is None
 
 
-async def test_changed_render_publishes_version_two(engine):
+async def test_manual_unchanged_run_records_manual_trigger(engine):
+    site_id = await new_site(engine)
+    await close_run(engine, site_id, make_run(text="same"), started_at=utcnow())
+    await backdate(engine, site_id)
+
+    await close_run(
+        engine,
+        site_id,
+        make_run(text="same"),
+        started_at=utcnow(),
+        trigger_override="manual",
+    )
+
+    assert [v.number for v in await versions(engine, site_id)] == [1]
+    check = (await checks(engine, site_id))[-1]
+    assert check.trigger == "manual"
+    assert check.outcome == "unchanged"
+    assert check.version_id is None
+
+
+async def test_changed_render_uses_scheduled_and_manual_triggers(engine):
     site_id = await new_site(engine)
     await close_run(engine, site_id, make_run(text="one"), started_at=utcnow())
     await backdate(engine, site_id)
@@ -628,7 +667,25 @@ async def test_changed_render_publishes_version_two(engine):
     assert [v.number for v in rows] == [1, 2]
     assert rows[1].rendered_text == "two"
     assert rows[1].trigger == "scheduled"
-    assert (await checks(engine, site_id))[-1].detail["publish_reason"] == "rendered_text"
+    check = (await checks(engine, site_id))[-1]
+    assert check.trigger == "scheduled"
+    assert check.detail["publish_reason"] == "rendered_text"
+
+    await backdate(engine, site_id)
+    await close_run(
+        engine,
+        site_id,
+        make_run(text="three"),
+        started_at=utcnow(),
+        trigger_override="manual",
+    )
+
+    rows = await versions(engine, site_id)
+    assert [v.number for v in rows] == [1, 2, 3]
+    assert rows[2].trigger == "manual"
+    check = (await checks(engine, site_id))[-1]
+    assert check.trigger == "manual"
+    assert check.version_id == rows[2].id
 
 
 async def test_semantic_publication_stores_the_manifest_diff(engine):
@@ -966,6 +1023,23 @@ async def test_render_invalid_writes_failed_check_and_leaves_state(engine):
     assert last.outcome == "failed"
     assert last.reason == "render_invalid"
     assert last.version_id is None
+
+
+async def test_manual_failed_run_records_manual_trigger(engine):
+    site_id = await new_site(engine)
+    await close_run(
+        engine,
+        site_id,
+        failed_run(outcome="render_invalid"),
+        started_at=utcnow(),
+        trigger_override="manual",
+    )
+
+    assert await versions(engine, site_id) == []
+    check = (await checks(engine, site_id))[-1]
+    assert check.trigger == "manual"
+    assert check.outcome == "failed"
+    assert check.version_id is None
 
 
 async def test_partial_crawl_without_version_publishes_flagged(engine):
@@ -1417,6 +1491,31 @@ async def test_changed_input_model_failure_starts_pending_episode(engine, monkey
     assert datetime.fromisoformat(last.detail["pending_since"]) == last.finished_at
 
 
+async def test_manual_pending_run_records_manual_trigger(engine):
+    site_id = await new_site(engine)
+    await _seed_full_version(engine, site_id)
+    await backdate(engine, site_id)
+
+    await close_run(
+        engine,
+        site_id,
+        make_run(
+            text="brand new deterministic",
+            state="none",
+            degraded="llm_failed",
+            generation_changed=True,
+        ),
+        started_at=utcnow(),
+        trigger_override="manual",
+    )
+
+    assert [v.number for v in await versions(engine, site_id)] == [1]
+    check = (await checks(engine, site_id))[-1]
+    assert check.trigger == "manual"
+    assert check.outcome == "update_pending"
+    assert check.version_id is None
+
+
 async def test_byte_identical_enhancement_upgrade_publishes(engine):
     site_id = await new_site(engine)
     # First a deterministic version, then a full one over identical bytes and
@@ -1866,4 +1965,30 @@ async def test_publication_clears_the_pending_marker(engine):
     check = await latest_check(engine, SITE_ID)
     assert check.outcome == "changed"
     assert "pending_since" not in check.detail
+    assert check.detail["forced_fallback"] == "confirmed_loss"
+
+
+async def test_manual_forced_fallback_records_manual_trigger(engine):
+    await seed_enhanced_version_and_pages(engine, urls=[ROOT, DOCS])
+    run = pending_run(
+        generation_changed=True,
+        pages=[ROOT],
+        permanent_losses=[PermanentLoss(url=DOCS, kind="http_404")],
+    )
+
+    await close_run(
+        engine,
+        SITE_ID,
+        run,
+        started_at=utcnow(),
+        settings=settings(),
+        trigger_override="manual",
+    )
+
+    published = await versions(engine, SITE_ID)
+    assert [v.number for v in published] == [1, 2]
+    assert published[1].trigger == "manual"
+    check = await latest_check(engine, SITE_ID)
+    assert check.trigger == "manual"
+    assert check.outcome == "changed"
     assert check.detail["forced_fallback"] == "confirmed_loss"

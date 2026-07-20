@@ -1,9 +1,9 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { VersionDetailResponse } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
-import { filePanelCopy, historicalCopy, siteCopy } from "@/lib/copy";
+import { changeSummaryCopy, filePanelCopy, historicalCopy, siteCopy } from "@/lib/copy";
 
 import VersionPage from "./page";
 
@@ -151,6 +151,34 @@ describe("VersionPage", () => {
     // The curated list and the diff panel compose below the file.
     expect(screen.getByTestId("curated")).toBeInTheDocument();
     expect(screen.getByTestId("diff")).toBeInTheDocument();
+  });
+
+  it("places the change summary between the historical file and supporting details", async () => {
+    mockRoute({
+      site: { data: siteInfo({ current_version: versionInfo({ number: 3 }) }), status: 200 },
+      detail: {
+        data: versionDetail({
+          number: 2,
+          change_summary: {
+            schema: 1,
+            entries_added: {
+              count: 1,
+              urls: ["https://example.com/new-page"],
+            },
+          },
+        }),
+        status: 200,
+      },
+      file: { data: "# Example v2\n", status: 200 },
+    });
+
+    render(await VersionPage(pageProps("example.com", "2")));
+
+    const summary = screen.getByRole("region", { name: changeSummaryCopy.regionLabel });
+    expect(within(summary).getByText("1 page added")).toBeInTheDocument();
+    expect(summary.previousElementSibling).toContainElement(screen.getByText("# Example v2"));
+    expect(summary.nextElementSibling).toBe(screen.getByTestId("curated"));
+    expect(screen.getByTestId("curated").nextElementSibling).toBe(screen.getByTestId("diff"));
   });
 
   it("names no current version number in the banner, whatever the site fetch reports as current", async () => {

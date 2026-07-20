@@ -202,6 +202,17 @@ async def test_defer_sets_both_locks_on_the_job_row():
         assert rows[0].task_name == "run_pipeline"
         assert rows[0].lock == "site:7"
         assert rows[0].queueing_lock == "site:7"
+        assert rows[0].task_kwargs == {"site_id": 7}
+
+
+async def test_defer_records_manual_trigger_on_the_job_row():
+    with tasks.app.replace_connector(InMemoryConnector()) as app:
+        assert await tasks.defer_run_pipeline(app, 7, trigger="manual") is True
+        rows = list(await app.job_manager.list_jobs_async(lock="site:7"))
+        assert len(rows) == 1
+        assert rows[0].lock == "site:7"
+        assert rows[0].queueing_lock == "site:7"
+        assert rows[0].task_kwargs == {"site_id": 7, "trigger": "manual"}
 
 
 async def test_defer_returns_false_on_queued_duplicate():
@@ -218,7 +229,8 @@ async def test_defer_admission_skips_a_running_job():
         # admission check, not the lock, is what keeps a second defer out.
         worker_id = await app.job_manager.register_worker()
         await app.job_manager.fetch_job(queues=None, worker_id=worker_id)
-        assert await tasks.defer_run_pipeline(app, 7) is False
+        assert await tasks.defer_run_pipeline(app, 7, trigger="manual") is False
+        assert len(list(await app.job_manager.list_jobs_async(lock="site:7"))) == 1
 
 
 # --- scheduler --------------------------------------------------------------

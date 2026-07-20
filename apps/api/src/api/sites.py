@@ -426,11 +426,16 @@ async def _upsert_and_defer(
     return SubmitAccepted(host=host, action="in_progress")
 
 
-async def _defer(site_id: int) -> bool | JSONResponse:
+async def _defer(
+    site_id: int,
+    trigger: Literal["manual"] | None = None,
+) -> bool | JSONResponse:
     # The row is committed already, so a queue that cannot take the job leaves a
     # site that is due now for the scheduler to heal on its next tick.
     try:
-        return await tasks.defer_run_pipeline(tasks.app, site_id)
+        if trigger is None:
+            return await tasks.defer_run_pipeline(tasks.app, site_id)
+        return await tasks.defer_run_pipeline(tasks.app, site_id, trigger=trigger)
     except Exception:
         return _error(503, "queue_unavailable", "The job queue is unavailable, the site will be retried.")
 
@@ -530,7 +535,7 @@ async def check_now(
             # guard both let the run through instead of discarding it.
             site.next_check_at = utcnow()
 
-    deferred = await _defer(site_id)
+    deferred = await _defer(site_id, trigger="manual")
     if isinstance(deferred, JSONResponse):
         return deferred
     # False means a twin was enqueued between the commit and the defer. The
