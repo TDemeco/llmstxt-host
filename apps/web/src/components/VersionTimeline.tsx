@@ -5,10 +5,16 @@ import { useEffect, useState } from "react";
 
 import { api, type VersionTimelineItem } from "@/lib/api/client";
 import type { components } from "@/lib/api/schema";
-import { degradedText, generatedAtText, timelineCopy } from "@/lib/copy";
+import {
+  changeSummaryLine,
+  degradedText,
+  generatedAtText,
+  timelineCopy,
+  triggerText,
+} from "@/lib/copy";
 import { btnSecondary, Command } from "@/lib/ui";
 
-type ChangeCounts = components["schemas"]["ChangeCounts"];
+type ChangeSummaryValue = components["schemas"]["ChangeSummary"];
 
 type State =
   | { status: "loading" }
@@ -86,22 +92,10 @@ export function VersionTimeline({
   );
 }
 
-// Color by the net change, so a version that both added and removed still reads
-// as grow or shrink rather than washing out to neutral. The byte delta decides
-// the sign when it is known, since it captures growth a page count can miss.
-// Version 1 rows carry no byte delta, so they fall back to the net page count.
-function deltaClass(change: ChangeCounts): string {
-  const net =
-    change.rendered_bytes_delta ?? (change.pages_added ?? 0) - (change.pages_removed ?? 0);
-  if (net > 0) return "text-accent";
-  if (net < 0) return "text-error";
-  return "text-mute";
-}
-
 function RowMeta({ item }: { item: VersionTimelineItem }) {
   return (
     <span className="min-w-0 flex-1 text-[13px] text-mute">
-      {item.trigger}
+      {triggerText(item.trigger)}
       <span className="text-faint"> · {generatedAtText(item.created_at)}</span>
       {item.degraded_reason ? (
         <span className="ml-2 text-[11px] text-warn" title={degradedText(item.degraded_reason)}>
@@ -121,12 +115,9 @@ function TimelineRow({
   item: VersionTimelineItem;
   activeNumber?: number;
 }) {
-  const change = timelineCopy.changeLine(item.change);
+  const summary = changeSummaryLine(item.change_summary as ChangeSummaryValue | null);
   const label = `v${item.number}`;
-  const delta =
-    change && item.change ? (
-      <span className={`text-[12px] ${deltaClass(item.change)}`}>{change}</span>
-    ) : null;
+  const summaryLine = <span className="text-[12px] text-mute">{summary}</span>;
   const isActive = activeNumber !== undefined && item.number === activeNumber;
 
   // The version being viewed sits here, so its row is static and pinned with a
@@ -139,7 +130,7 @@ function TimelineRow({
           <RowMeta item={item} />
         </div>
         <div className="flex items-baseline gap-4">
-          {delta}
+          {summaryLine}
           <span className="text-[11px] font-bold text-accent">{timelineCopy.viewing}</span>
         </div>
       </li>
@@ -158,7 +149,7 @@ function TimelineRow({
             <RowMeta item={item} />
           </div>
           <div className="flex items-baseline gap-4">
-            {delta}
+            {summaryLine}
             <span className="text-[11px] font-bold text-accent">{timelineCopy.current}</span>
           </div>
         </li>
@@ -176,7 +167,7 @@ function TimelineRow({
             <RowMeta item={item} />
           </div>
           <div className="flex items-baseline gap-4">
-            {delta}
+            {summaryLine}
             <span className="text-[11px] font-bold text-accent">{timelineCopy.current}</span>
           </div>
         </Link>
@@ -199,7 +190,7 @@ function TimelineRow({
           <RowMeta item={item} />
         </div>
         <div className="flex items-baseline gap-4">
-          {delta}
+          {summaryLine}
           <span className="text-[12px] text-faint">{timelineCopy.view}</span>
         </div>
       </Link>

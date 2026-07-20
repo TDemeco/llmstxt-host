@@ -149,24 +149,50 @@ describe("VersionTimeline", () => {
     expect(await screen.findByText(timelineCopy.degraded)).toBeInTheDocument();
   });
 
-  it("renders a change line where one exists and none where change is null", async () => {
+  it("renders the change summary instead of page and byte counts", async () => {
     getMock.mockResolvedValue({
       data: {
         versions: [
           item({
             number: 2,
             is_current: true,
-            change: { pages_added: 2, pages_removed: 1, rendered_bytes_delta: 12 },
+            change: { pages_added: 9, pages_removed: 4, rendered_bytes_delta: 12 },
+            change_summary: {
+              schema: 1,
+              entries_added: { count: 2, urls: [] },
+              notes_changed: { count: 1, urls: [] },
+            },
           }),
-          item({ number: 1, is_current: false, change: null }),
         ],
       },
     });
     render(<VersionTimeline host="example.com" />);
 
-    const rows = await screen.findAllByRole("listitem");
-    expect(within(rows[0]).getByText("2 pages added, 1 page removed, +12 bytes")).toBeInTheDocument();
-    expect(within(rows[1]).queryByText(/pages added/)).toBeNull();
+    const row = (await screen.findAllByRole("listitem"))[0];
+    expect(within(row).getByText("2 pages added, 1 description changed")).toBeInTheDocument();
+    expect(within(row).queryByText(/9 pages added/)).toBeNull();
+    expect(within(row).queryByText(/bytes/)).toBeNull();
+  });
+
+  it("renders only the initial line when the summary is null", async () => {
+    getMock.mockResolvedValue({
+      data: {
+        versions: [
+          item({
+            number: 1,
+            is_current: true,
+            change: { pages_added: 12, pages_removed: 0, rendered_bytes_delta: 900 },
+            change_summary: null,
+          }),
+        ],
+      },
+    });
+    render(<VersionTimeline host="example.com" />);
+
+    const row = (await screen.findAllByRole("listitem"))[0];
+    expect(within(row).getByText("initial version")).toBeInTheDocument();
+    expect(within(row).queryByText(/12 pages added/)).toBeNull();
+    expect(within(row).queryByText(/bytes/)).toBeNull();
   });
 
   it("shows the error copy and recovers on retry after a resolved 5xx", async () => {

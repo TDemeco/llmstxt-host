@@ -417,9 +417,136 @@ export const curatedCopy = {
 };
 
 type ChangeCounts = components["schemas"]["ChangeCounts"];
+type ChangeSummary = components["schemas"]["ChangeSummary"];
+type CountedUrls = components["schemas"]["CountedUrls"];
+
+export type ChangeClause = {
+  text: string;
+  entityCount: number;
+  urls?: string[];
+};
+
+function noun(count: number, singular: string, plural: string): string {
+  return count === 1 ? singular : plural;
+}
+
+function countedClause(
+  value: CountedUrls | null | undefined,
+  singular: string,
+  plural: string,
+  action: string,
+): ChangeClause | null {
+  if (!value) return null;
+  return {
+    text: `${value.count} ${noun(value.count, singular, plural)} ${action}`,
+    entityCount: value.count,
+    urls: value.urls,
+  };
+}
+
+function sectionClause(
+  values: readonly unknown[] | null | undefined,
+  action: string,
+): ChangeClause | null {
+  if (!values || values.length === 0) return null;
+  return {
+    text: `${values.length} ${noun(values.length, "section", "sections")} ${action}`,
+    entityCount: values.length,
+  };
+}
+
+export const changeSummaryCopy = {
+  heading: "$ git show --summary",
+  regionLabel: "Changes in this version",
+  listLabel: "Change summary",
+  showing: (shown: number, total: number) => `showing ${shown} of ${total}`,
+};
+
+export function changeSummaryClauses(summary: ChangeSummary | null): ChangeClause[] {
+  if (summary === null) {
+    return [{ text: "initial version", entityCount: 1 }];
+  }
+
+  const clauses: ChangeClause[] = [];
+
+  if (summary.enhancement) {
+    clauses.push({
+      text:
+        summary.enhancement === "improved"
+          ? "enhancement restored"
+          : "enhancement unavailable",
+      entityCount: 1,
+    });
+  }
+
+  const semantic = [
+    countedClause(summary.entries_added, "page", "pages", "added"),
+    countedClause(summary.entries_removed, "page", "pages", "removed"),
+    countedClause(summary.entries_renamed, "page", "pages", "renamed"),
+    countedClause(summary.notes_changed, "description", "descriptions", "changed"),
+    countedClause(
+      summary.optional_flips,
+      "page",
+      "pages",
+      "moved between primary and Optional",
+    ),
+    countedClause(summary.entries_moved, "page", "pages", "moved"),
+    sectionClause(summary.sections_added, "added"),
+    sectionClause(summary.sections_removed, "removed"),
+    sectionClause(summary.sections_renamed, "renamed"),
+  ];
+  for (const clause of semantic) {
+    if (clause) clauses.push(clause);
+  }
+
+  if (summary.summary_reworded) {
+    clauses.push({ text: "summary reworded", entityCount: 1 });
+  }
+  if (summary.site_name_changed) {
+    clauses.push({ text: "site name changed", entityCount: 1 });
+  }
+  if (summary.deployment_change) {
+    clauses.push({
+      text: "republished after a formatting or pipeline update",
+      entityCount: 1,
+    });
+  }
+
+  if (clauses.length > 0) return clauses;
+  return [
+    {
+      text:
+        summary.schema === 1
+          ? "republished with improved generation quality"
+          : "change details use a newer summary format",
+      entityCount: 1,
+    },
+  ];
+}
+
+export function changeSummaryLine(summary: ChangeSummary | null): string {
+  const clauses = changeSummaryClauses(summary);
+  const visible = clauses.slice(0, 3).map((clause) => clause.text);
+  if (clauses.length <= 3) return visible.join(", ");
+
+  const omitted = clauses
+    .slice(3)
+    .reduce((total, clause) => total + clause.entityCount, 0);
+  return `${visible.join(", ")}, and ${omitted} more ${noun(omitted, "change", "changes")}`;
+}
+
+export const triggerCopy: Record<string, string> = {
+  initial: "initial",
+  scheduled: "scheduled",
+  manual: "manual",
+};
+
+export function triggerText(trigger: string): string {
+  return triggerCopy[trigger] ?? trigger;
+}
 
 function pageWord(count: number): string {
-  return count === 1 ? "page" : "pages";
+  return noun(count, "page", "pages");
 }
 
 // The version history list. changeLine turns the coarse change counts into one
