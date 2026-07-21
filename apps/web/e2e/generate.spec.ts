@@ -4,7 +4,7 @@ import { expect, test } from "@playwright/test";
 // run is deterministic and never touches the network. See docker/compose.e2e.yml.
 const SITE_URL = "https://harborlight.test/";
 
-test("generates and shows the llms.txt for the replayed site", async ({ page }) => {
+test("generates and shows the llms.txt for the replayed site", async ({ page, request }) => {
   await page.goto("/");
 
   await page.getByRole("textbox", { name: "Website address" }).fill(SITE_URL);
@@ -22,4 +22,8 @@ test("generates and shows the llms.txt for the replayed site", async ({ page }) 
   const file = page.locator("pre");
   await expect(file).toBeVisible();
   await expect(file).toContainText("#");
+
+  const missing = await request.get("/site/harborlight.test/versions/999999");
+  expect(missing.status()).toBe(404);
+  expect(await missing.text()).toContain("Historical version not found.");
 });

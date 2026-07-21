@@ -109,7 +109,10 @@ export function ReadyFileView({ host, initialSite, initialFileText }: ReadyFileV
       <div className="flex w-full flex-col gap-8">
         <PendingUpdateBanner update={update} />
         <FilePanel site={loaded.site} fileText={loaded.fileText} />
-        <ThinContentNotice thinShare={loaded.site.current_version?.thin_share} />
+        <ThinContentNotice
+          thinShare={loaded.site.current_version?.thin_share}
+          enhancementState={loaded.site.enhancement?.state}
+        />
         <CheckNow
           host={host}
           update={loaded.site.update}

@@ -15,12 +15,30 @@ type State =
 // grouped them, under the tree caption. An optional entry is only marked in
 // place, never lifted into a section of its own.
 export function CuratedSections({ host, number }: { host: string; number: number }) {
+  const [retryGeneration, setRetryGeneration] = useState(0);
+  return (
+    <CuratedSectionsRequest
+      key={JSON.stringify([host, number, retryGeneration])}
+      host={host}
+      number={number}
+      onRetry={() => setRetryGeneration((value) => value + 1)}
+    />
+  );
+}
+
+function CuratedSectionsRequest({
+  host,
+  number,
+  onRetry,
+}: {
+  host: string;
+  number: number;
+  onRetry: () => void;
+}) {
   const [state, setState] = useState<State>({ status: "loading" });
-  const [reload, setReload] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
-    setState({ status: "loading" });
     async function load() {
       try {
         const { data, error } = await api.GET("/api/sites/{host}/versions/{number}", {
@@ -42,7 +60,7 @@ export function CuratedSections({ host, number }: { host: string; number: number
     return () => {
       cancelled = true;
     };
-  }, [host, number, reload]);
+  }, [host, number]);
 
   if (state.status === "loading") {
     return <CuratedSkeleton />;
@@ -54,7 +72,7 @@ export function CuratedSections({ host, number }: { host: string; number: number
         <p className="text-[13px] text-mute">{curatedCopy.error}</p>
         <button
           type="button"
-          onClick={() => setReload((n) => n + 1)}
+          onClick={onRetry}
           className={`${btnSecondary} self-start`}
         >
           {curatedCopy.retry}

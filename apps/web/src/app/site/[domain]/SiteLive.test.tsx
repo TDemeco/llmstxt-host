@@ -48,6 +48,14 @@ vi.mock("@/components/VersionTimeline", () => ({
   VersionTimeline: ({ host }: { host: string }) => <div data-testid="timeline">timeline {host}</div>,
 }));
 
+const fullEnhancement = {
+  degraded_reasons: [],
+  generated_at: "2026-07-18T12:01:00Z",
+  pipeline_version: "pipe-2",
+  source_crawl_started_at: "2026-07-18T12:00:00Z",
+  state: "full",
+} satisfies NonNullable<SiteInfo["enhancement"]>;
+
 function siteInfo(overrides: Partial<SiteInfo> = {}): SiteInfo {
   return {
     host: "example.com",
@@ -60,6 +68,18 @@ function siteInfo(overrides: Partial<SiteInfo> = {}): SiteInfo {
     last_check: null,
     enhancement: null,
     update: { state: "current" },
+    ...overrides,
+  };
+}
+
+function versionInfo(overrides: Partial<VersionInfo> = {}): VersionInfo {
+  return {
+    number: 1,
+    created_at: "2026-07-18T12:00:00Z",
+    generator_version: "1.0.0",
+    trigger: "submit",
+    degraded_reason: null,
+    thin_share: null,
     ...overrides,
   };
 }
@@ -81,14 +101,7 @@ function siteProgress(overrides: Partial<SiteProgress> = {}): SiteProgress {
 // hand, so the check now control shows. Progress state is overridable so a test
 // can hold the recheck mid run or land it on a terminal state.
 async function renderReady(progress: Partial<SiteProgress> = {}) {
-  const version: VersionInfo = {
-    number: 1,
-    created_at: "2026-07-18T12:00:00Z",
-    generator_version: "1.0.0",
-    trigger: "submit",
-    degraded_reason: null,
-    thin_share: null,
-  };
+  const version = versionInfo();
   getMock.mockImplementation((path: string) => {
     if (path === "/api/sites/{host}") {
       return Promise.resolve({ data: siteInfo({ current_version: version }) });
@@ -451,37 +464,48 @@ describe("SiteLive", () => {
     expect(await screen.findByText(checkNowCopy.generic)).toBeInTheDocument();
   });
 
-  it("flags a thin site but leaves a text rich one unmarked", async () => {
-    const textRich: VersionInfo = {
-      number: 1,
-      created_at: "2026-07-18T12:00:00Z",
-      generator_version: "1.0.0",
-      trigger: "submit",
-      degraded_reason: null,
-      thin_share: 0.4,
-    };
-    getMock.mockImplementation((path: string) => {
-      if (path === "/api/sites/{host}") {
-        return Promise.resolve({ data: siteInfo({ current_version: textRich }) });
-      }
-      return Promise.resolve({ data: "# Docs" });
-    });
-    useSiteProgressMock.mockReturnValue(siteProgress({ versionReady: true }));
-    const { unmount } = render(<SiteLive host="example.com" initialSite={siteInfo()} />);
+  it("explains a fully enhanced file from a thin source", () => {
+    const version = versionInfo({ thin_share: 0.8 });
+    render(
+      <ReadyFileView
+        host="example.com"
+        initialSite={siteInfo({
+          current_version: version,
+          enhancement: fullEnhancement,
+        })}
+        initialFileText="# Docs"
+      />,
+    );
 
-    expect(await screen.findByText("# Docs")).toBeInTheDocument();
+    expect(screen.getByText(thinContentCopy.fullBody)).toBeInTheDocument();
+  });
+
+  it("keeps the conservative warning when enhancement data is absent", () => {
+    const version = versionInfo({ thin_share: 0.8 });
+    render(
+      <ReadyFileView
+        host="example.com"
+        initialSite={siteInfo({ current_version: version, enhancement: null })}
+        initialFileText="# Docs"
+      />,
+    );
+
+    expect(screen.getByText(thinContentCopy.limitedBody)).toBeInTheDocument();
+  });
+
+  it("hides the thin source notice at the threshold", () => {
+    const version = versionInfo({ thin_share: 0.5 });
+    render(
+      <ReadyFileView
+        host="example.com"
+        initialSite={siteInfo({
+          current_version: version,
+          enhancement: fullEnhancement,
+        })}
+        initialFileText="# Docs"
+      />,
+    );
+
     expect(screen.queryByText(thinContentCopy.heading)).not.toBeInTheDocument();
-    unmount();
-
-    const thin: VersionInfo = { ...textRich, thin_share: 0.8 };
-    getMock.mockImplementation((path: string) => {
-      if (path === "/api/sites/{host}") {
-        return Promise.resolve({ data: siteInfo({ current_version: thin }) });
-      }
-      return Promise.resolve({ data: "# Docs" });
-    });
-    render(<SiteLive host="example.com" initialSite={siteInfo()} />);
-
-    expect(await screen.findByText(thinContentCopy.heading)).toBeInTheDocument();
   });
 });

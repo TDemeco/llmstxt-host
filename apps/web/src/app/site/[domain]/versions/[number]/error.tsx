@@ -3,9 +3,8 @@
 import { historicalErrorCopy } from "@/lib/copy";
 import { btnSecondary, Notice } from "@/lib/ui";
 
-// The server fetches for a historical version can fail on a real outage. This
-// boundary catches that and offers a retry rather than leaving a dead page. The
-// two 404 paths are handled inline in the route, so they never reach here.
+// Missing or invalid versions use not-found.tsx. Other failures land here so
+// the user can retry.
 export default function VersionRouteError({
   reset,
 }: {

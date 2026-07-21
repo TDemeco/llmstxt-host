@@ -32,12 +32,30 @@ export function VersionTimeline({
   host: string;
   activeNumber?: number;
 }) {
+  const [retryGeneration, setRetryGeneration] = useState(0);
+  return (
+    <VersionTimelineRequest
+      key={JSON.stringify([host, retryGeneration])}
+      host={host}
+      activeNumber={activeNumber}
+      onRetry={() => setRetryGeneration((value) => value + 1)}
+    />
+  );
+}
+
+function VersionTimelineRequest({
+  host,
+  activeNumber,
+  onRetry,
+}: {
+  host: string;
+  activeNumber?: number;
+  onRetry: () => void;
+}) {
   const [state, setState] = useState<State>({ status: "loading" });
-  const [reload, setReload] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
-    setState({ status: "loading" });
     async function load() {
       try {
         const { data, error } = await api.GET("/api/sites/{host}/versions", {
@@ -59,7 +77,7 @@ export function VersionTimeline({
     return () => {
       cancelled = true;
     };
-  }, [host, reload]);
+  }, [host]);
 
   if (state.status === "loading") {
     return <TimelineSkeleton />;
@@ -71,7 +89,7 @@ export function VersionTimeline({
         <p className="text-[13px] text-mute">{timelineCopy.error}</p>
         <button
           type="button"
-          onClick={() => setReload((n) => n + 1)}
+          onClick={onRetry}
           className={`${btnSecondary} self-start`}
         >
           {timelineCopy.retry}

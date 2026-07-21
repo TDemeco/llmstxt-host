@@ -15,12 +15,10 @@ type VersionInfo = components["schemas"]["VersionInfo"];
 // the sites we ran ourselves while testing across the real web.
 const GALLERY_HOSTS = [
   "developer.mozilla.org",
-  "kubernetes.io",
   "nextjs.org",
   "angular.dev",
   "tc39.es",
   "www.mkdocs.org",
-  "www.wikipedia.org",
   "virtis.app",
 ];
 

@@ -1,4 +1,4 @@
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -9,6 +9,14 @@ import { CuratedSections } from "./CuratedSections";
 
 const { getMock } = vi.hoisted(() => ({ getMock: vi.fn() }));
 vi.mock("@/lib/api/client", () => ({ api: { GET: getMock } }));
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 
 function detail(overrides: Partial<VersionDetailResponse> = {}): VersionDetailResponse {
   return {
@@ -87,15 +95,87 @@ describe("CuratedSections", () => {
     expect(within(optList).getByRole("link", { name: "C" })).toHaveAttribute("href", "https://x/c");
   });
 
-  it("shows the error copy and recovers on retry after a resolved 5xx", async () => {
+  it("loads each request identity independently and ignores a late stale response", async () => {
+    const firstA = deferred<{ data: VersionDetailResponse }>();
+    const requestB = deferred<{ data: VersionDetailResponse }>();
+    const secondA = deferred<{ data: VersionDetailResponse }>();
+    getMock
+      .mockReturnValueOnce(firstA.promise)
+      .mockReturnValueOnce(requestB.promise)
+      .mockReturnValueOnce(secondA.promise);
+    const { rerender } = render(<CuratedSections host="a.test" number={1} />);
+
+    await act(async () => {
+      firstA.resolve({
+        data: detail({
+          sections: [
+            {
+              name: "First A",
+              entries: [{ url: "https://a.test/first", name: "First", note: null, optional: false }],
+            },
+          ],
+        }),
+      });
+      await firstA.promise;
+    });
+    expect(screen.getByText("First A")).toBeInTheDocument();
+
+    rerender(<CuratedSections host="b.test" number={2} />);
+    rerender(<CuratedSections host="a.test" number={1} />);
+
+    expect(document.querySelector(".animate-pulse")).toBeInTheDocument();
+    expect(screen.queryByText("First A")).not.toBeInTheDocument();
+
+    await act(async () => {
+      secondA.resolve({
+        data: detail({
+          sections: [
+            {
+              name: "Second A",
+              entries: [
+                { url: "https://a.test/second", name: "Second", note: null, optional: false },
+              ],
+            },
+          ],
+        }),
+      });
+      await secondA.promise;
+    });
+    expect(screen.getByText("Second A")).toBeInTheDocument();
+
+    await act(async () => {
+      requestB.resolve({
+        data: detail({
+          sections: [
+            {
+              name: "Late B",
+              entries: [{ url: "https://b.test", name: "B", note: null, optional: false }],
+            },
+          ],
+        }),
+      });
+      await requestB.promise;
+    });
+    expect(screen.getByText("Second A")).toBeInTheDocument();
+    expect(screen.queryByText("Late B")).not.toBeInTheDocument();
+  });
+
+  it("shows loading while retrying and recovers after a resolved 5xx", async () => {
+    const retry = deferred<{ data: VersionDetailResponse }>();
     getMock.mockResolvedValueOnce({ data: undefined, error: { message: "boom" } });
-    getMock.mockResolvedValueOnce({ data: detail() });
+    getMock.mockReturnValueOnce(retry.promise);
     const user = userEvent.setup();
     render(<CuratedSections host="example.com" number={2} />);
 
     expect(await screen.findByText(curatedCopy.error)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: curatedCopy.retry }));
-    expect(await screen.findByText("Documentation")).toBeInTheDocument();
+    expect(document.querySelector(".animate-pulse")).toBeInTheDocument();
+
+    await act(async () => {
+      retry.resolve({ data: detail() });
+      await retry.promise;
+    });
+    expect(screen.getByText("Documentation")).toBeInTheDocument();
   });
 
   it("shows the error copy when the fetch rejects", async () => {

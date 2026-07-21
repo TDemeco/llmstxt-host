@@ -68,16 +68,22 @@ function stubFetch(replies: Record<string, HostReply>) {
 // must never be requested again.
 const GALLERY_HOSTS = [
   "developer.mozilla.org",
-  "kubernetes.io",
   "nextjs.org",
   "angular.dev",
   "tc39.es",
   "www.mkdocs.org",
-  "www.wikipedia.org",
   "virtis.app",
 ];
 
-const REMOVED_HOSTS = ["react.dev", "vuejs.org", "docs.python.org", "en.wikipedia.org", "example.com"];
+const REMOVED_HOSTS = [
+  "kubernetes.io",
+  "www.wikipedia.org",
+  "react.dev",
+  "vuejs.org",
+  "docs.python.org",
+  "en.wikipedia.org",
+  "example.com",
+];
 
 function requestedHosts(fetchMock: ReturnType<typeof stubFetch>): string[] {
   return fetchMock.mock.calls.map(([url]) =>
@@ -91,7 +97,7 @@ afterEach(() => {
 });
 
 describe("Gallery", () => {
-  it("requests every configured host in order and renders exactly eight cards", async () => {
+  it("requests every configured host in order and renders exactly six cards", async () => {
     const replies: Record<string, HostReply> = {};
     for (const host of GALLERY_HOSTS) {
       replies[host] = { kind: "ready", site: siteInfo(host) };
@@ -109,6 +115,7 @@ describe("Gallery", () => {
     const cardLinks = screen
       .getAllByRole("link", { name: /^View the site page for / })
       .map((link) => link.getAttribute("href"));
+    expect(cardLinks).toHaveLength(6);
     expect(cardLinks).toEqual(GALLERY_HOSTS.map((host) => `/site/${host}`));
   });
 
@@ -137,42 +144,42 @@ describe("Gallery", () => {
   it("skips a host that 404s or errors without dropping the others", async () => {
     stubFetch({
       "developer.mozilla.org": { kind: "ready", site: siteInfo("developer.mozilla.org") },
-      "kubernetes.io": { kind: "error", status: 500 },
-      "nextjs.org": { kind: "throw" },
+      "angular.dev": { kind: "error", status: 500 },
+      "tc39.es": { kind: "throw" },
     });
 
     render(await Gallery());
 
     expect(screen.getByText("developer.mozilla.org")).toBeInTheDocument();
-    expect(screen.queryByText("kubernetes.io")).toBeNull();
-    expect(screen.queryByText("nextjs.org")).toBeNull();
+    expect(screen.queryByText("angular.dev")).toBeNull();
+    expect(screen.queryByText("tc39.es")).toBeNull();
   });
 
-  it("skips a host whose fetch times out without dropping the others", async () => {
+  it("isolates an aborted fetch without dropping the others", async () => {
     stubFetch({
       "developer.mozilla.org": { kind: "ready", site: siteInfo("developer.mozilla.org") },
-      "kubernetes.io": { kind: "abort" },
+      "nextjs.org": { kind: "abort" },
     });
 
     render(await Gallery());
 
     expect(screen.getByText("developer.mozilla.org")).toBeInTheDocument();
-    expect(screen.queryByText("kubernetes.io")).toBeNull();
+    expect(screen.queryByText("nextjs.org")).toBeNull();
   });
 
   it("skips a host that has no current version", async () => {
     stubFetch({
       "developer.mozilla.org": { kind: "ready", site: siteInfo("developer.mozilla.org") },
-      "kubernetes.io": {
+      "nextjs.org": {
         kind: "ready",
-        site: siteInfo("kubernetes.io", { current_version: null }),
+        site: siteInfo("nextjs.org", { current_version: null }),
       },
     });
 
     render(await Gallery());
 
     expect(screen.getByText("developer.mozilla.org")).toBeInTheDocument();
-    expect(screen.queryByText("kubernetes.io")).toBeNull();
+    expect(screen.queryByText("nextjs.org")).toBeNull();
   });
 
   it("renders nothing when every host fails", async () => {

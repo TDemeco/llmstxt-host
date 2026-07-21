@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { redirect } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 
 import { ChangeSummary } from "@/components/ChangeSummary";
 import { CuratedSections } from "@/components/CuratedSections";
@@ -26,7 +26,7 @@ export default async function VersionPage({ params }: VersionPageProps) {
   const number = Number(numberParam);
   const validNumber = /^\d+$/.test(numberParam) && Number.isSafeInteger(number) && number > 0;
   if (!validNumber) {
-    return <UnknownVersion host={host} label={numberParam} />;
+    notFound();
   }
 
   const { data: site, response: siteResponse } = await serverApi.GET("/api/sites/{host}", {
@@ -49,7 +49,7 @@ export default async function VersionPage({ params }: VersionPageProps) {
     if (detailResponse.status !== 404) {
       throw new Error(`Failed to load version ${number} for ${host}: ${detailResponse.status}`);
     }
-    return <UnknownVersion host={host} label={String(number)} />;
+    notFound();
   }
 
   // The current file lives on the site page with its live metadata. Never dress
@@ -164,26 +164,6 @@ function HistoricalFile({
           </a>
         </p>
       </div>
-    </div>
-  );
-}
-
-// Shown when a version number has no version behind it, and for a segment that is
-// not a positive integer. Links back to the current version, where the timeline
-// lists the versions that do exist.
-function UnknownVersion({ host, label }: { host: string; label: string }) {
-  return (
-    <div className="mx-auto max-w-[860px] px-[clamp(20px,5vw,40px)] pt-[clamp(44px,8vw,72px)] pb-20">
-      <Command className="mb-5">{siteCopy.prompt}</Command>
-      <h1 className="mb-5 text-[clamp(22px,5vw,30px)] font-bold leading-[1.15] tracking-[-0.02em] text-hi">
-        {historicalCopy.versionNotFound(label)}
-      </h1>
-      <Link
-        href={`/site/${encodeURIComponent(host)}`}
-        className="text-[13px] text-accent hover:text-accent-hover"
-      >
-        {historicalCopy.backToCurrent}
-      </Link>
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -9,6 +9,14 @@ import { VersionTimeline } from "./VersionTimeline";
 
 const { getMock } = vi.hoisted(() => ({ getMock: vi.fn() }));
 vi.mock("@/lib/api/client", () => ({ api: { GET: getMock } }));
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 
 function item(overrides: Partial<VersionTimelineItem> = {}): VersionTimelineItem {
   return {
@@ -216,17 +224,58 @@ describe("VersionTimeline", () => {
     expect(within(row).queryByText(/bytes/)).toBeNull();
   });
 
-  it("shows the error copy and recovers on retry after a resolved 5xx", async () => {
-    getMock.mockResolvedValueOnce({ data: undefined, error: { message: "boom" } });
-    getMock.mockResolvedValueOnce({
-      data: { versions: [item({ number: 1, is_current: true })] },
+  it("loads each request identity independently and ignores a late stale response", async () => {
+    const firstA = deferred<{ data: { versions: VersionTimelineItem[] } }>();
+    const requestB = deferred<{ data: { versions: VersionTimelineItem[] } }>();
+    const secondA = deferred<{ data: { versions: VersionTimelineItem[] } }>();
+    getMock
+      .mockReturnValueOnce(firstA.promise)
+      .mockReturnValueOnce(requestB.promise)
+      .mockReturnValueOnce(secondA.promise);
+    const { rerender } = render(<VersionTimeline host="a.test" />);
+
+    await act(async () => {
+      firstA.resolve({ data: { versions: [item({ number: 1, is_current: true })] } });
+      await firstA.promise;
     });
+    expect(screen.getByText("v1")).toBeInTheDocument();
+
+    rerender(<VersionTimeline host="b.test" />);
+    rerender(<VersionTimeline host="a.test" />);
+
+    expect(document.querySelector(".animate-pulse")).toBeInTheDocument();
+    expect(screen.queryByText("v1")).not.toBeInTheDocument();
+
+    await act(async () => {
+      secondA.resolve({ data: { versions: [item({ number: 3, is_current: true })] } });
+      await secondA.promise;
+    });
+    expect(screen.getByText("v3")).toBeInTheDocument();
+
+    await act(async () => {
+      requestB.resolve({ data: { versions: [item({ number: 8, is_current: true })] } });
+      await requestB.promise;
+    });
+    expect(screen.getByText("v3")).toBeInTheDocument();
+    expect(screen.queryByText("v8")).not.toBeInTheDocument();
+  });
+
+  it("shows loading while retrying and recovers after a resolved 5xx", async () => {
+    const retry = deferred<{ data: { versions: VersionTimelineItem[] } }>();
+    getMock.mockResolvedValueOnce({ data: undefined, error: { message: "boom" } });
+    getMock.mockReturnValueOnce(retry.promise);
     const user = userEvent.setup();
     render(<VersionTimeline host="example.com" />);
 
     expect(await screen.findByText(timelineCopy.error)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: timelineCopy.retry }));
-    expect(await screen.findByText("v1")).toBeInTheDocument();
+    expect(document.querySelector(".animate-pulse")).toBeInTheDocument();
+
+    await act(async () => {
+      retry.resolve({ data: { versions: [item({ number: 1, is_current: true })] } });
+      await retry.promise;
+    });
+    expect(screen.getByText("v1")).toBeInTheDocument();
   });
 
   it("shows the error copy when the fetch rejects", async () => {

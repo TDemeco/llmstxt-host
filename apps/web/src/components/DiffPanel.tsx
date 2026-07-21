@@ -34,13 +34,31 @@ function lineClass(line: string): string {
 // A first version has no predecessor, and a byte identical republish has one but
 // an empty diff, so both read as a plain sentence rather than an empty box.
 export function DiffPanel({ host, number }: { host: string; number: number }) {
+  const [retryGeneration, setRetryGeneration] = useState(0);
+  return (
+    <DiffPanelRequest
+      key={JSON.stringify([host, number, retryGeneration])}
+      host={host}
+      number={number}
+      onRetry={() => setRetryGeneration((value) => value + 1)}
+    />
+  );
+}
+
+function DiffPanelRequest({
+  host,
+  number,
+  onRetry,
+}: {
+  host: string;
+  number: number;
+  onRetry: () => void;
+}) {
   const [state, setState] = useState<State>({ status: "loading" });
-  const [reload, setReload] = useState(0);
   const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
-    setState({ status: "loading" });
     async function load() {
       try {
         const { data, error } = await api.GET("/api/sites/{host}/versions/{number}/diff", {
@@ -62,7 +80,7 @@ export function DiffPanel({ host, number }: { host: string; number: number }) {
     return () => {
       cancelled = true;
     };
-  }, [host, number, reload]);
+  }, [host, number]);
 
   if (state.status === "loading") {
     return <DiffSkeleton />;
@@ -74,7 +92,7 @@ export function DiffPanel({ host, number }: { host: string; number: number }) {
         <p className="text-[13px] text-mute">{diffCopy.error}</p>
         <button
           type="button"
-          onClick={() => setReload((n) => n + 1)}
+          onClick={onRetry}
           className={`${btnSecondary} self-start`}
         >
           {diffCopy.retry}
