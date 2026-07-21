@@ -1,22 +1,14 @@
 # llms.txt platform
 
-Generates a curated, spec conformant llms.txt for a website, with change
-detection that recrawls on a schedule and publishes a new version only when the
-rendered file actually changes. The
-project is growing into a platform: a monorepo with a FastAPI service and a
-shared pipeline that crawls a site and renders its llms.txt, run both from the
-command line and as a background queue task.
+Paste a website URL into [llmstxt.host](https://llmstxt.host) to generate a curated, spec conformant `llms.txt`, host it at a stable address, and keep it fresh as the source site changes.
 
-When a model provider is configured, a bounded enhancement step writes a short
-description for each page and groups the pages into named sections. Without a
-provider, or once the day's budget is spent, the pipeline publishes a fully
-deterministic file built from page metadata, so a run always produces valid
-output whether or not a model is in the loop.
+The platform crawls public pages, extracts and curates useful routes, optionally improves descriptions and organization with a bounded model pass, validates the result, and publishes immutable versions only when the rendered file or its generation provenance changes. Visitors can watch a run, inspect the current file, trigger a recheck, browse version history, open pinned historical files, and compare each publication with the one before it.
 
-Right now the API serves a health endpoint and three site endpoints (submit a
-URL, read a site's state, fetch its current llms.txt), the pipeline runs from the
-command line through `crawl-preview`, and the same pipeline runs as a queue task
-that stores each crawl as an immutable version in the database.
+<a href="https://llmstxt.host/site/www.mkdocs.org">
+  <img src="assets/generated-site-mkdocs.png" alt="Generated llms.txt page for www.mkdocs.org with enhanced output and curated sections" width="900">
+</a>
+
+Without a configured provider, generation publishes a deterministic file from extracted page data. Crawling, validation, monitoring, hosted files, and version history remain available without model traffic.
 
 ## Layout
 
@@ -28,11 +20,20 @@ that stores each crawl as an immutable version in the database.
   generated from the committed OpenAPI schema.
 - `docker/` : the container stack (Postgres, migrations, API, worker, web).
 
+## Prerequisites
+
+- Python 3.13
+- uv
+- Node 24
+- pnpm 11.13.1
+- Docker with the Compose plugin
+
 ## Setup
 
 Install the workspace for local development:
 
-    uv sync --all-packages
+    uv sync --all-packages --locked
+    (cd apps/web && pnpm install --frozen-lockfile)
 
 ## Running the stack
 
@@ -418,16 +419,7 @@ denial or a non HTML root is refused with an explanation on the site page rather
 than failing silently, and a domain that does not resolve is refused at submit
 time before any run starts.
 
-Counting outcomes across the roughly forty sites tried: thirty two produced a
-published file and the rest were refused with an explanation, as intended for
-the hostile cases among them. Eight of the thirty two cleared the strictest
-bar, an accurate summary plus at least one promoted section whose entries a
-reader would actually want to open. Most of the rest were valid files whose
-entries all landed in the Optional section with less structure, and one site's
-file missed its real content entirely (a crawl of Wikipedia surfaced its
-internal project pages rather than articles).
-These counts come from a single pass over a hand picked corpus, so they
-describe that corpus and not the web.
+The product was exercised against a hand picked corpus spanning the cases above. Most targets produced a published file, while hostile roots were refused with an explanation. The landing page shows six manually inspected outputs chosen to clear a high bar for the public gallery. These results describe that corpus, not the web.
 
 ### Known limitations
 
@@ -606,18 +598,18 @@ failed validation. argparse keeps its own 2 for usage errors.
 ## Web app
 
 The frontend lives in `apps/web`. For local development, bring up just the API
-and its dependencies (compose pulls in `migrate` and `postgres`), then start the
-dev server:
+and its dependencies (Compose pulls in `migrate` and `postgres`), then start the
+dev server from the repository root:
 
-    docker compose -f docker/compose.yml up -d --wait api
-    cd apps/web
-    pnpm install
-    pnpm dev
+    docker compose -p llmstxt-readme-web -f docker/compose.yml up -d --wait api
+    (cd apps/web && pnpm install --frozen-lockfile)
+    (cd apps/web && pnpm dev)
 
-It serves on http://localhost:3000 and shows the API health status. The browser
-fetches `/api/health`, which a dev proxy forwards to the API. The proxy target
-defaults to http://localhost:8000; override it with the `API_ORIGIN` environment
-variable.
+It serves on http://localhost:3000. The web app submits sites, follows live crawl progress, renders the hosted current file, lets a visitor request a manual recheck, shows monitored update holds, and exposes immutable version history with pinned files, semantic summaries, curated sections, and text diffs. Browser requests use the same-origin `/api/*` path, which the Next development rewrite forwards to the API. The proxy target defaults to http://localhost:8000 and can be changed with `API_ORIGIN`.
+
+After stopping the dev server, tear down only this stack:
+
+    docker compose -p llmstxt-readme-web -f docker/compose.yml down -v
 
 The typed client is generated from the API's OpenAPI schema, not written by
 hand. Regenerate it after any route change:
@@ -640,26 +632,58 @@ on both, which switches the submit probe and the crawl over to reading their
 bytes from the recording. The switch is off by default, so dev and prod always
 fetch the live internet.
 
-Boot the overlay stack, install the browser once, and run the test:
+Boot the overlay stack, install the browser once, and run the test from the
+repository root:
 
-    docker compose -f docker/compose.yml -f docker/compose.e2e.yml up -d --build --wait
-    cd apps/web
-    pnpm install
-    pnpm exec playwright install --with-deps chromium
-    pnpm e2e
+    (cd apps/web && pnpm install --frozen-lockfile)
+    (cd apps/web && pnpm exec playwright install --with-deps chromium)
+    docker compose -p llmstxt-readme-e2e -f docker/compose.yml -f docker/compose.e2e.yml up -d --build --wait
+    (cd apps/web && pnpm e2e)
 
 It drives http://localhost:3000 by default; point it elsewhere with the
-`E2E_BASE_URL` environment variable. Tear the stack down with
-`docker compose -f docker/compose.yml -f docker/compose.e2e.yml down -v`.
+`E2E_BASE_URL` environment variable. Tear down only this stack:
 
-## Tests
+    docker compose -p llmstxt-readme-e2e -f docker/compose.yml -f docker/compose.e2e.yml down -v
 
-The API suite runs from the repo root:
+## Local verification
 
+Install the locked dependencies first, then run the repository gates below. The Python, OpenAPI drift, web, and smoke groups mirror CI. Lock and Compose checks are additional local checks.
+
+### Python
+
+    docker compose -p llmstxt-readme-python -f docker/compose.yml up -d --wait postgres
+    uv run ruff check .
+    (cd apps/api && uv run mypy)
     (cd apps/api && uv run pytest)
+    docker compose -p llmstxt-readme-python -f docker/compose.yml down -v
 
-On pushes to main and on every pull request, GitHub Actions runs the suite against a
-Postgres service and adds a type check, a lint pass, an OpenAPI drift check, a
-web build, and a smoke test that boots the full stack, probes the health
-endpoint through the web proxy, and drives the browser end to end flow described
-above against the replay overlay.
+### OpenAPI and generated client drift
+
+    (cd apps/api && uv run export-openapi)
+    (cd apps/web && pnpm generate:client)
+    git ls-files --error-unmatch apps/api/openapi.json apps/web/src/lib/api/schema.d.ts > /dev/null
+    git diff --exit-code -- apps/api/openapi.json apps/web/src/lib/api/schema.d.ts
+
+### Web
+
+    (cd apps/web && pnpm lint)
+    (cd apps/web && pnpm typecheck)
+    (cd apps/web && pnpm test)
+    (cd apps/web && pnpm build)
+
+### Lock and Compose configuration
+
+    uv lock --check
+    docker compose -f docker/compose.yml config --quiet
+    POSTGRES_PASSWORD=validation-only docker compose -f docker/compose.yml -f docker/compose.prod.yml config --quiet
+    docker compose -f docker/compose.yml -f docker/compose.e2e.yml config --quiet
+
+### Smoke
+
+    (cd apps/web && pnpm exec playwright install --with-deps chromium)
+    docker compose -p llmstxt-readme-e2e -f docker/compose.yml -f docker/compose.e2e.yml up -d --build --wait
+    curl -fsS http://localhost:3000/api/health | grep '"ok"'
+    (cd apps/web && pnpm e2e)
+    docker compose -p llmstxt-readme-e2e -f docker/compose.yml -f docker/compose.e2e.yml down -v
+
+The inline validation value is used only for Compose interpolation and is never written to a file.

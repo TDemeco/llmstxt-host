@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -11,6 +11,14 @@ type VersionDiff = components["schemas"]["VersionDiff"];
 
 const { getMock } = vi.hoisted(() => ({ getMock: vi.fn() }));
 vi.mock("@/lib/api/client", () => ({ api: { GET: getMock } }));
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 
 function diff(overrides: Partial<VersionDiff> = {}): VersionDiff {
   return {
@@ -111,15 +119,61 @@ describe("DiffPanel", () => {
     expect(screen.queryByRole("button", { name: diffCopy.show })).not.toBeInTheDocument();
   });
 
-  it("shows the error copy and recovers on retry after a resolved 5xx", async () => {
+  it("loads each request identity independently and resets expansion", async () => {
+    const firstA = deferred<{ data: VersionDiff }>();
+    const requestB = deferred<{ data: VersionDiff }>();
+    const secondA = deferred<{ data: VersionDiff }>();
+    getMock
+      .mockReturnValueOnce(firstA.promise)
+      .mockReturnValueOnce(requestB.promise)
+      .mockReturnValueOnce(secondA.promise);
+    const user = userEvent.setup();
+    const { rerender } = render(<DiffPanel host="a.test" number={2} />);
+
+    await act(async () => {
+      firstA.resolve({ data: diff({ diff: "-first A\n+first A replacement" }) });
+      await firstA.promise;
+    });
+    await user.click(screen.getByRole("button", { name: diffCopy.show }));
+    expect(screen.getByText("+first A replacement")).toBeInTheDocument();
+
+    rerender(<DiffPanel host="b.test" number={3} />);
+    rerender(<DiffPanel host="a.test" number={2} />);
+
+    expect(document.querySelector(".animate-pulse")).toBeInTheDocument();
+    expect(screen.queryByText("+first A replacement")).not.toBeInTheDocument();
+
+    await act(async () => {
+      secondA.resolve({ data: diff({ diff: "-second A\n+second A replacement" }) });
+      await secondA.promise;
+    });
+    await user.click(screen.getByRole("button", { name: diffCopy.show }));
+    expect(screen.getByText("+second A replacement")).toBeInTheDocument();
+
+    await act(async () => {
+      requestB.resolve({ data: diff({ number: 3, diff: "-late B\n+late B replacement" }) });
+      await requestB.promise;
+    });
+    expect(screen.getByText("+second A replacement")).toBeInTheDocument();
+    expect(screen.queryByText("+late B replacement")).not.toBeInTheDocument();
+  });
+
+  it("shows loading while retrying and recovers after a resolved 5xx", async () => {
+    const retry = deferred<{ data: VersionDiff }>();
     getMock.mockResolvedValueOnce({ data: undefined, error: { message: "boom" } });
-    getMock.mockResolvedValueOnce({ data: diff() });
+    getMock.mockReturnValueOnce(retry.promise);
     const user = userEvent.setup();
     render(<DiffPanel host="example.com" number={2} />);
 
     expect(await screen.findByText(diffCopy.error)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: diffCopy.retry }));
-    expect(await screen.findByRole("button", { name: diffCopy.show })).toBeInTheDocument();
+    expect(document.querySelector(".animate-pulse")).toBeInTheDocument();
+
+    await act(async () => {
+      retry.resolve({ data: diff() });
+      await retry.promise;
+    });
+    expect(screen.getByRole("button", { name: diffCopy.show })).toBeInTheDocument();
   });
 
   it("shows the error copy when the fetch rejects", async () => {

@@ -397,11 +397,14 @@ export const enhancementCopy: Record<EnhancementState, string> = {
   full: "",
 };
 
-// Shown when most crawled pages held little extractable text relative to their
-// markup size. It states only what the crawl measured, never why.
+// Fully enhanced output can still come from sparse source pages. Other results
+// keep the cautious wording.
 export const thinContentCopy = {
   heading: "Pages had little text for their size",
-  body: "When we crawled this site, most pages carried very little extractable text relative to their size, so the generated file reflects what the server sent.",
+  fullBody:
+    "Most crawled pages contained little extractable text relative to their size. The final descriptions and organization were enhanced from the usable content.",
+  limitedBody:
+    "Most crawled pages contained little extractable text relative to their size, so this file reflects limited source material.",
 };
 
 // The curated page list for one version. Kept copy free like the rest of the
@@ -594,9 +597,6 @@ export const diffCopy = {
   retry: "Try again",
 };
 
-// The read only view of a past version. The banner names which version this is
-// and when it was made, and the fallback line answers a number that has no
-// version behind it.
 export const historicalCopy = {
   backToCurrent: "back to current →",
   // The static meta line under the historical file header. The bytes are pinned to
@@ -612,9 +612,13 @@ export const historicalCopy = {
   banner(number: number, createdAt: string): string {
     return `historical version ${number} · generated ${formatUtc(createdAt)} UTC`;
   },
-  versionNotFound(label: string): string {
-    return `Version ${label} was not found for this site.`;
-  },
+};
+
+export const historicalNotFoundCopy = {
+  prompt: "~/web $",
+  heading: "Historical version not found.",
+  body: "That version does not exist or is no longer available.",
+  home: "Back to homepage",
 };
 
 // The error boundary for the historical version route. A retry runs the

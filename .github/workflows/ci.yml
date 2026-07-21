@@ -80,6 +80,8 @@ jobs:
           cache-dependency-path: apps/web/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
         working-directory: apps/web
+      - run: pnpm lint
+        working-directory: apps/web
       - run: pnpm typecheck
         working-directory: apps/web
       - run: pnpm test

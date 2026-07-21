@@ -10,11 +10,14 @@ import VersionPage from "./page";
 type SiteInfo = components["schemas"]["SiteInfo"];
 type VersionInfo = components["schemas"]["VersionInfo"];
 
-const { getMock, redirectMock } = vi.hoisted(() => ({
+const { getMock, redirectMock, notFoundMock } = vi.hoisted(() => ({
   getMock: vi.fn(),
   redirectMock: vi.fn((url: string) => {
     // The real redirect halts rendering by throwing, so mirror that here.
     throw new Error(`REDIRECT:${url}`);
+  }),
+  notFoundMock: vi.fn(() => {
+    throw new Error("NEXT_NOT_FOUND");
   }),
 }));
 
@@ -22,6 +25,7 @@ vi.mock("@/lib/api/server", () => ({ serverApi: { GET: getMock } }));
 vi.mock("@/lib/api/client", () => ({ api: { GET: vi.fn(), POST: vi.fn() } }));
 vi.mock("next/navigation", () => ({
   redirect: redirectMock,
+  notFound: notFoundMock,
   useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
 }));
 // The curated list and the diff fetch their own data in an effect. Stand them in
@@ -211,27 +215,29 @@ describe("VersionPage", () => {
 
     expect(screen.getByText(siteCopy.notFoundHeading)).toBeInTheDocument();
     expect(screen.getByRole("textbox")).toHaveValue("missing.example");
+    expect(notFoundMock).not.toHaveBeenCalled();
   });
 
-  it("reports an unknown version number for a tracked host", async () => {
+  it("enters the not-found boundary for a missing version under a tracked host", async () => {
     mockRoute({
       site: { data: siteInfo(), status: 200 },
       detail: { data: null, status: 404 },
     });
 
-    render(await VersionPage(pageProps("example.com", "2")));
-
-    expect(screen.getByText(historicalCopy.versionNotFound("2"))).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: historicalCopy.backToCurrent })).toHaveAttribute(
-      "href",
-      "/site/example.com",
+    await expect(VersionPage(pageProps("example.com", "2"))).rejects.toThrow(
+      "NEXT_NOT_FOUND",
     );
+    expect(notFoundMock).toHaveBeenCalledOnce();
+    expect(getMock).toHaveBeenCalledTimes(2);
   });
 
-  it("treats a non-numeric version segment as unknown without fetching", async () => {
-    render(await VersionPage(pageProps("example.com", "abc")));
-
-    expect(screen.getByText(historicalCopy.versionNotFound("abc"))).toBeInTheDocument();
+  it("enters the not-found boundary for a non-positive or invalid version segment", async () => {
+    for (const value of ["abc", "0", "-1", "9007199254740992"]) {
+      await expect(VersionPage(pageProps("example.com", value))).rejects.toThrow(
+        "NEXT_NOT_FOUND",
+      );
+    }
+    expect(notFoundMock).toHaveBeenCalledTimes(4);
     expect(getMock).not.toHaveBeenCalled();
   });
 
@@ -245,11 +251,34 @@ describe("VersionPage", () => {
       "REDIRECT:/site/example.com",
     );
     expect(redirectMock).toHaveBeenCalledWith("/site/example.com");
+    expect(notFoundMock).not.toHaveBeenCalled();
   });
 
   it("throws so the error boundary catches a 5xx on the site fetch", async () => {
     mockRoute({ site: { data: null, status: 500 } });
 
     await expect(VersionPage(pageProps("example.com", "2"))).rejects.toThrow();
+    expect(notFoundMock).not.toHaveBeenCalled();
+  });
+
+  it("throws so the error boundary catches a 5xx on the version fetch", async () => {
+    mockRoute({
+      site: { data: siteInfo(), status: 200 },
+      detail: { data: null, status: 500 },
+    });
+
+    await expect(VersionPage(pageProps("example.com", "2"))).rejects.toThrow();
+    expect(notFoundMock).not.toHaveBeenCalled();
+  });
+
+  it("throws when the historical file response has no string body", async () => {
+    mockRoute({
+      site: { data: siteInfo(), status: 200 },
+      detail: { data: versionDetail(), status: 200 },
+      file: { data: null, status: 200 },
+    });
+
+    await expect(VersionPage(pageProps("example.com", "2"))).rejects.toThrow();
+    expect(notFoundMock).not.toHaveBeenCalled();
   });
 });
