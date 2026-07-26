@@ -643,7 +643,7 @@ export const chromeCopy: {
   nav: [
     { label: "generate", href: "/" },
     { label: "removal", href: "/removal" },
-    { label: "github ↗", href: "https://github.com/TDemeco/llms-txt-tobias-demeco", external: true },
+    { label: "github ↗", href: "https://github.com/TDemeco/llmstxt-host", external: true },
   ],
   footerLeft: "llmstxt.host · unofficial, machine generated files",
   footerRight: "removal@llmstxt.host",
